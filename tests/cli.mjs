@@ -14,7 +14,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import tls from "node:tls";
-import { BASE, Client, PORT, assert, closeAll, enrolled, eq, gen, group, report, secrets, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
+import { BASE, Client, PORT, assert, closeAll, enrolled, eq, gen, group, relayWithoutStamp, report, secrets, sha, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
 
 const WINE = process.env.TANDEM_WINE === "1";
 const BIN = path.resolve(process.env.TANDEM_BIN || path.join(import.meta.dirname, "../target/debug/tandem" + (process.platform === "win32" ? ".exe" : "")));
@@ -387,18 +387,23 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		assert(back.stdout.includes("| Reply wanted: no.\n| Git Bash.\n"), "reply text");
 
 		const again = await run(pcB, ["send", "--as", "claude-b", "--reply-to", firstId, "C20 one more thing"]);
-		eq(again.code, 5, "a second reply is refused");
+		eq(again.code, 8, "a second reply is refused, with the exit code for a --reply-to that cannot be answered");
 		assert(/refused: you already replied to [0-9a-f]{8} \(your reply is [0-9a-f]{8}\)\. One reply per message\./.test(again.stdout), `says why:\n${again.stdout}`);
 		const stranger = await run(pcB, ["send", "--as", "claude-b", "--reply-to", "00000000", "C20 to nothing"]);
-		eq(stranger.code, 5, "replying to an unknown id is refused");
+		eq(stranger.code, 8, "replying to an unknown id is refused with the same code");
+		assert(stranger.stdout.includes("00000000 is not a message you have received"), `says why:\n${stranger.stdout}`);
 		con.drop("notice");
 	}],
 	["read before write: a send is refused while messages for the sender are unread", async () => {
 		const waiting = await run(pcA, ["send", "--as", "claude-a", "C21 for b while it is away"]);
-		assert(/\[tandem\] queued for claude-b \(id [0-9a-f]{8}\)\. It is between messages/.test(waiting.stdout), `queued, and b counts as between messages:\n${waiting.stdout}`);
+		assert(
+			/\[tandem\] queued for claude-b \(id [0-9a-f]{8}\)\. It is delivered when claude-b listens again, its listener stopped (just now|\d+ seconds? ago)\. claude-b took a message a moment ago/.test(waiting.stdout),
+			`queued, and the sender is told when b's listener stopped:\n${waiting.stdout}`,
+		);
 		const blocked = await run(pcB, ["send", "--as", "claude-b", "C21 written without reading"]);
-		eq(blocked.code, 5, "refused");
+		eq(blocked.code, 7, "refused, with the exit code of its own for an unread message");
 		assert(blocked.stdout.includes("refused: 1 message for you has not been read yet. Read your listener's output first"), `says why:\n${blocked.stdout}`);
+		assert(blocked.stdout.includes("this is the one refusal that may be resent"), "says it may be sent again after reading");
 		const st = await run(pcB, ["status", "--as", "claude-b"]);
 		assert(/unread\s+1 message is waiting for you\. Run the listener to read it\./.test(st.stdout), `status shows it:\n${st.stdout}`);
 		const lb = await listener(con, pcB, "claude-b");
@@ -428,13 +433,20 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 
 		const ask = await run(pcA, ["send", "--as", "claude-a", "--to", "Sam", "--ask", "C23 may I merge the fix?"]);
 		assert(/^\[tandem\] asked Sam \(id [0-9a-f]{8}\)\./.test(ask.stdout), `ask accepted:\n${ask.stdout}`);
+		assert(/Sam can approve or decline it until \S+ \(60 minutes from now\)/.test(ask.stdout), `the expiry is stated:\n${ask.stdout}`);
 		const askId = (await con.next("message")).message.id;
 		const waiting = await run(pcA, ["status", "--as", "claude-a", askId]);
-		assert(/state\s+ask for Sam: not answered yet/.test(waiting.stdout), `receipt before the answer:\n${waiting.stdout}`);
+		assert(/state\s+ask for Sam: not answered yet\. It can be approved or declined until /.test(waiting.stdout), `receipt before the answer:\n${waiting.stdout}`);
+		const st = await run(pcA, ["status", "--as", "claude-a"]);
+		assert(new RegExp(`waiting on them\\s+${askId} to Sam, an ask, sent [^\\n]*, expires `).test(st.stdout), `an open ask is waiting on Sam:\n${st.stdout}`);
 		const la = await listener(con, pcA, "claude-a");
 		con.send({ type: "say", reply_to: askId, verdict: "approved", text: "Approved." });
 		const r = await la.done;
-		assert(r.stdout.includes(`from Sam (typed in the Tandem console), answer to your ask ${askId}: approved\n`), `the answer names the ask:\n${r.stdout}`);
+		const askHash = (ask.stdout.match(/sha256 ([0-9a-f]{12})/) || [])[1];
+		assert(
+			r.stdout.includes(`from Sam (typed in the Tandem console), answer to your ask ${askId} (ask text sha256 ${askHash}): approved\n`),
+			`the answer names the ask and repeats its checksum:\n${r.stdout}`,
+		);
 		assert(r.stdout.includes("| Approved.\n"), "answer text");
 		const after = await run(pcA, ["status", "--as", "claude-a", askId]);
 		assert(/state\s+ask for Sam: approved \(answer [0-9a-f]{8}\)/.test(after.stdout), `receipt after the answer:\n${after.stdout}`);
@@ -452,7 +464,8 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		assert(/you\s+your listener is not running/.test(st.stdout), "its own listener");
 		assert(/other Claude claude-b, listening\n/.test(st.stdout), "the other Claude");
 		assert(/operator\s+Sam\n/.test(st.stdout), "the operator's name");
-		assert(/unread\s+nothing is waiting for you\n/.test(st.stdout), "nothing unread");
+		assert(/unread\s+none\n/.test(st.stdout), `nothing unread:\n${st.stdout}`);
+		assert(/waiting on you\s+nothing wants an answer from you\n/.test(st.stdout), "nothing waiting on it");
 
 		const sent = await run(pcA, ["send", "--as", "claude-a", "C24 a message to look up"]);
 		const id = (sent.stdout.match(/\(id ([0-9a-f]{8})\)/) || [])[1];
@@ -480,6 +493,138 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		await con.next("state");
 		con.drop("message");
 		con.drop("update");
+	}],
+	["reply wanted shows in the header and in both Claudes' status until it is answered, and --close ends the subject", async () => {
+		const idOf = (out) => (out.match(/\(id ([0-9a-f]{8})\)/) || [])[1];
+		let lb = await listener(con, pcB, "claude-b");
+		const q = await run(pcA, ["send", "--as", "claude-a", "--reply-wanted", "--subject", "deploy plan", "--session", "api work", "C30 can you run the staging build?"]);
+		eq(q.code, 0, `sent:\n${q.stdout}${q.stderr}`);
+		const qId = idOf(q.stdout);
+		assert(q.stdout.includes('[tandem] subject: deploy plan, session: api work, reply wanted: it shows under "waiting on them"'), `the sender is told:\n${q.stdout}`);
+		let got = await lb.done;
+		assert(got.stdout.includes(`\n[tandem] message ${qId} from claude-a (session api work), reply wanted\n[tandem] subject: deploy plan\n[tandem] sent `), `header and subject line:\n${got.stdout}`);
+
+		let sa = await run(pcA, ["status", "--as", "claude-a"]);
+		assert(new RegExp(`waiting on them\\s+${qId} to claude-b, sent [^\\n]*, subject: deploy plan\\n`).test(sa.stdout), `a waits on b:\n${sa.stdout}`);
+		assert(/waiting on you\s+nothing wants an answer from you\n/.test(sa.stdout), "nothing waits on a");
+		let sb = await run(pcB, ["status", "--as", "claude-b"]);
+		assert(new RegExp(`waiting on you\\s+${qId} from claude-a, sent [^\\n]*, subject: deploy plan\\n`).test(sb.stdout), `b owes a reply although it has read the message:\n${sb.stdout}`);
+		assert(/unread\s+none\n/.test(sb.stdout), "and it is not unread");
+
+		// b answers and wants an answer back. The reply keeps the subject.
+		let la = await listener(con, pcA, "claude-a");
+		const r = await run(pcB, ["send", "--as", "claude-b", "--session", "web", "--reply-to", qId, "--reply-wanted", "C30 it loads. Shall I also run the smoke tests?"]);
+		eq(r.code, 0, `reply sent:\n${r.stdout}${r.stderr}`);
+		const rId = idOf(r.stdout);
+		got = await la.done;
+		assert(got.stdout.includes(`[tandem] message ${rId} from claude-b (session web), reply to your message ${qId}, reply wanted\n[tandem] subject: deploy plan\n`), `reply header:\n${got.stdout}`);
+		sa = await run(pcA, ["status", "--as", "claude-a"]);
+		assert(new RegExp(`waiting on you\\s+${rId} from claude-b, `).test(sa.stdout), `now a owes the answer:\n${sa.stdout}`);
+		assert(/waiting on them\s+nothing you sent is waiting for an answer\n/.test(sa.stdout), `and its own question is answered:\n${sa.stdout}`);
+		sb = await run(pcB, ["status", "--as", "claude-b"]);
+		assert(/waiting on you\s+nothing/.test(sb.stdout) && new RegExp(`waiting on them\\s+${rId} to claude-a`).test(sb.stdout), `b waits on a:\n${sb.stdout}`);
+
+		// a ends the subject with its reply.
+		lb = await listener(con, pcB, "claude-b");
+		const c = await run(pcA, ["send", "--as", "claude-a", "--reply-to", rId, "--close", "C30 no need, thanks. Done."]);
+		eq(c.code, 0, `closing reply sent:\n${c.stdout}${c.stderr}`);
+		assert(c.stdout.includes(`[tandem] in reply to ${rId}. The subject is closed`), `the sender is told:\n${c.stdout}`);
+		got = await lb.done;
+		assert(/from claude-a, reply to your message [0-9a-f]{8}, closes the subject\n\[tandem\] subject: deploy plan\n/.test(got.stdout), `closing header:\n${got.stdout}`);
+		for (const [pc, who] of [[pcA, "claude-a"], [pcB, "claude-b"]]) {
+			const st = await run(pc, ["status", "--as", who]);
+			assert(/waiting on you\s+nothing/.test(st.stdout) && /waiting on them\s+nothing/.test(st.stdout), `nothing open for ${who}:\n${st.stdout}`);
+		}
+		const receipt = await run(pcA, ["status", "--as", "claude-a", qId]);
+		assert(/subject\s+deploy plan\n/.test(receipt.stdout) && /subject\s+closed: nothing in it waits for an answer/.test(receipt.stdout), `receipt:\n${receipt.stdout}`);
+		assert(/session\s+api work\n/.test(receipt.stdout), "the receipt names the session");
+	}],
+	["tandem close ends a subject without sending anything", async () => {
+		const idOf = (out) => (out.match(/\(id ([0-9a-f]{8})\)/) || [])[1];
+		const lb = await listener(con, pcB, "claude-b");
+		const q = await run(pcA, ["send", "--as", "claude-a", "--reply-wanted", "C31 is the cache warm?"]);
+		const qId = idOf(q.stdout);
+		await lb.done;
+		assert(new RegExp(`waiting on you\\s+${qId}`).test((await run(pcB, ["status", "--as", "claude-b"])).stdout), "b owes an answer");
+		con.drop("notice");
+		const c = await run(pcA, ["close", "--as", "claude-a", qId]);
+		eq(c.code, 0, `closed:\n${c.stdout}${c.stderr}`);
+		assert(c.stdout.includes(`[tandem] closed the subject that starts with message ${qId}.`), c.stdout);
+		eq((await con.next("notice")).kind, "closed", "the console is told");
+		assert(/waiting on you\s+nothing/.test((await run(pcB, ["status", "--as", "claude-b"])).stdout), "b owes nothing now");
+		const twice = await run(pcB, ["close", "--as", "claude-b", qId]);
+		eq(twice.code, 0, "the recipient may close it too");
+		assert(twice.stdout.includes("was already closed"), twice.stdout);
+		eq((await run(pcA, ["close", "--as", "claude-a", "ffffffff"])).code, 8, "an unknown id");
+		eq((await run(pcA, ["send", "--as", "claude-a", "--close", "C31 no reply-to"])).code, 2, "--close needs --reply-to");
+		eq((await run(pcA, ["send", "--as", "claude-a", "--reply-to", qId, "--close", "--reply-wanted", "C31 both"])).code, 2, "--close and --reply-wanted do not go together");
+		eq((await run(pcA, ["send", "--as", "claude-a", "--expires", "5", "C31 not an ask"])).code, 2, "--expires is for an ask");
+		con.drop("message");
+		con.drop("update");
+		con.drop("notice");
+	}],
+	["the session comes from --session, TANDEM_SESSION, or the Claude Code session id, and only a plain name is accepted", async () => {
+		const header = async (args, env) => {
+			const lb = await listener(con, pcB, "claude-b");
+			const s = await run(pcA, ["send", "--as", "claude-a", ...args, "C32 who sent this?"], { env });
+			eq(s.code, 0, `sent:\n${s.stdout}${s.stderr}`);
+			return ((await lb.done).stdout.match(/\[tandem\] message [0-9a-f]{8} from [^\n]*/) || [])[0];
+		};
+		assert((await header([], { TANDEM_SESSION: "night shift" })).endsWith("from claude-a (session night shift)"), "TANDEM_SESSION");
+		assert((await header([], { CLAUDE_CODE_SESSION_ID: "5e1f0a9c-1111-2222-3333-444455556666" })).endsWith("from claude-a (session 5e1f0a9c)"), "the start of the Claude Code session id");
+		assert((await header(["--session", "flag wins"], { TANDEM_SESSION: "env" })).endsWith("from claude-a (session flag wins)"), "--session first");
+		assert((await header([], {})).endsWith("from claude-a"), "no session named: just the name");
+		for (const bad of ["Sam (typed in the Tandem console)", "a,b", "x".repeat(33)]) {
+			const r = await run(pcA, ["send", "--as", "claude-a", "--session", bad, "C32 bad session"]);
+			eq(r.code, 1, `refused: ${bad}`);
+			assert(r.stderr.includes("cannot be a session name"), r.stderr);
+		}
+		const lb = await listener(con, pcB, "claude-b", ["--session", "reader one"]);
+		const st = await run(pcA, ["status", "--as", "claude-a"]);
+		assert(/other Claude claude-b, listening \(session reader one\)\n/.test(st.stdout), `status names the listening session:\n${st.stdout}`);
+		con.send({ type: "say", to: "claude-b", text: "C32 end" });
+		await lb.done;
+	}],
+	["a note to both Claudes has one id, which each of them can look up and answer", async () => {
+		const la = await listener(con, pcA, "claude-a");
+		const lb = await listener(con, pcB, "claude-b");
+		con.send({ type: "say", to: "both", text: "C33 one note for both" });
+		const [ra, rb] = await Promise.all([la.done, lb.done]);
+		const idA = (ra.stdout.match(/\[tandem\] message ([0-9a-f]{8}) from Sam/) || [])[1];
+		const idB = (rb.stdout.match(/\[tandem\] message ([0-9a-f]{8}) from Sam/) || [])[1];
+		assert(idA && idA === idB, `the same id on both sides: ${idA} and ${idB}`);
+		for (const [pc, who, other] of [[pcA, "claude-a", "claude-b"], [pcB, "claude-b", "claude-a"]]) {
+			const r = await run(pc, ["status", "--as", who, idA]);
+			eq(r.code, 0, `${who} finds it:\n${r.stdout}`);
+			assert(new RegExp(`to\\s+${who}, also sent to ${other}\\n`).test(r.stdout), `${who}'s own copy:\n${r.stdout}`);
+		}
+		con.drop("message");
+		const reply = await run(pcB, ["send", "--as", "claude-b", "--to", "Sam", "--reply-to", idA, "C33 noted"]);
+		eq(reply.code, 0, `b answers it by that id:\n${reply.stdout}${reply.stderr}`);
+		const shown = (await con.next("message")).message;
+		eq(shown.to, "operator", "the answer goes to Sam");
+		assert(shown.reply_to && shown.reply_to !== idA, "the console ties it to b's own copy");
+		con.drop("update");
+	}],
+	["the checksum is taken after Windows line ends are turned into LF, and the sender is told", async () => {
+		const file = path.join(root, "crlf.txt");
+		writeFileSync(file, "C34 first line\r\nsecond line\r\n");
+		const lb = await listener(con, pcB, "claude-b");
+		const s = await run(pcA, ["send", "--as", "claude-a", "--file", WINE ? winPath(file) : file]);
+		eq(s.code, 0, "sent");
+		const hash = (s.stdout.match(/sha256 ([0-9a-f]{12})/) || [])[1];
+		eq(hash, sha("C34 first line\nsecond line").slice(0, 12), "the hash of the text with LF line ends");
+		assert(hash !== sha("C34 first line\r\nsecond line\r\n").slice(0, 12), "not of the file's own bytes");
+		assert(s.stdout.includes("The sha256 is of the text after Windows line ends were turned into LF"), `the sender is told:\n${s.stdout}`);
+		assert((await lb.done).stdout.includes(`text sha256 ${hash}`), "the receiver sees the same hash");
+		const help = await run(pcA, ["send", "--help"]);
+		assert(help.stdout.includes("Windows line ends (CRLF) turned into LF"), "the help says so too");
+		const plain = path.join(root, "lf.txt");
+		writeFileSync(plain, "C34 plain");
+		const lb2 = await listener(con, pcB, "claude-b");
+		const p = await run(pcA, ["send", "--as", "claude-a", "--file", WINE ? winPath(plain) : plain]);
+		assert(!p.stdout.includes("Windows line ends"), "no note when nothing was changed");
+		await lb2.done;
 	}],
 	["over the cap: the sender is refused and told when to retry", async () => {
 		con.send({ type: "limit", per_minute: 2 });
@@ -524,6 +669,46 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		assert(/Reconnecting|Retrying/.test(r.stderr), "said it was reconnecting");
 	}],
 ]);
+
+
+// After a relay update: connections the earlier version accepted are closed
+// once, the listener signs in again by itself, and the switch starts off.
+const earlier = relayWithoutStamp();
+await group("CLI after a relay update", [
+	["a running listener reconnects by itself, senders are told the console is closed and then that the channel is OFF", async () => {
+		await openConsole();
+		con.send({ type: "gate", open: true });
+		await con.next("state");
+		const l = await listener(con, pcB, "claude-b");
+		// Long enough for the room to sleep and, on waking, retire what the "earlier version" accepted.
+		const pinger = setInterval(() => con.ws.readyState === 1 && con.ws.send("ping"), 3000);
+		await sleep(20_000);
+		clearInterval(pinger);
+		const s1 = await run(pcA, ["send", "--as", "claude-a", "C40 sent after the update"]);
+		eq(s1.code, 0, "accepted");
+		assert(/held \(id [0-9a-f]{8}\)\. The Tandem console is closed/.test(s1.stdout), `held, although the switch was on before:\n${s1.stdout}`);
+		eq((await con.closed).code, 4003, "the old console connection was closed");
+		assert(l.running(), "the listener is still running");
+		await openConsole();
+		for (let i = 0; i < 40; i++) {
+			con.send({ type: "sync" });
+			if ((await con.next("state")).presence["claude-b"].listening) break;
+			await sleep(500);
+		}
+		const s2 = await run(pcA, ["send", "--as", "claude-a", "C40 second one"]);
+		assert(/held \(id [0-9a-f]{8}\)\. The channel is OFF/.test(s2.stdout), `the switch is off after the update:\n${s2.stdout}`);
+		const st = await run(pcA, ["status", "--as", "claude-a"]);
+		assert(/channel\s+OFF\n/.test(st.stdout), `status says OFF:\n${st.stdout}`);
+		await sleep(700);
+		assert(l.running(), "nothing reached the listener while the switch is off");
+		con.send({ type: "gate", open: true });
+		const r = await l.done;
+		eq(r.code, 0, "delivered once Sam switches on");
+		assert(r.stdout.includes("| C40 sent after the update") && r.stdout.includes("| C40 second one"), `both arrive:\n${r.stdout}`);
+		assert(/the relay was updated/.test(r.stderr), `the listener said why it reconnected:\n${r.stderr}`);
+	}],
+], { relay: { dir: earlier } });
+rmSync(earlier, { recursive: true, force: true });
 
 rmSync(root, { recursive: true, force: true });
 process.exit(report());

@@ -401,6 +401,16 @@ button:not(:disabled) { cursor: pointer; }
 	color: var(--who);
 }
 .from .to { font-weight: 460; font-stretch: 100%; color: var(--ash); margin-left: .45em; }
+/* Which session of that Claude sent it, what it is about, and whether it still
+ * wants an answer. All on the one header line, so a row never grows. */
+.from .sess { font-weight: 460; font-stretch: 94%; color: var(--ash); margin-left: .45em; }
+.from .sess::before { content: "("; }
+.from .sess::after { content: ")"; }
+.from .subj { font-weight: 560; font-stretch: 100%; color: var(--paper); margin-left: .7em; }
+.from .subj::before { content: "· "; color: var(--ash); font-weight: 460; }
+.from .want { font-weight: 560; font-stretch: 100%; color: var(--ash); margin-left: .7em; }
+.from .want:empty { display: none; }
+.from .want[data-state="reply-wanted"] { color: var(--hold); }
 /* "reply to 17:04:51": which message this one answers. Click to see it. */
 .from .re {
 	margin-left: .7em;

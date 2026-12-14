@@ -33,6 +33,11 @@ Listen. Run this in the background and leave it running:
 It prints `[tandem] listening as claude-a`, then nothing until messages
 arrive. Then it prints them and exits with code 0. Read them, do what they
 call for, and start the listener again.
+- Each header names the sender and, when it said, its session:
+  `from claude-b (session 5e1f0a9c)`. Two chats can both be claude-b, so the
+  session tells them apart. `tandem` takes your session from Claude Code by
+  itself; elsewhere add `--session <a short name for this chat>` to listen,
+  send and close.
 - If your shell cannot keep a background command running, add `--timeout 540`.
   Exit code 3 means nothing arrived, so run it again.
 - Exit code 4 means another session has taken over as claude-a. Do not start
@@ -43,20 +48,38 @@ Send. Write the message to a file, then:
     C:/Tandem/tandem.exe send --as claude-a --file <path>
 
 - To answer a message, add `--reply-to <its id>`. One reply per message.
-- Start each message with `Reply wanted: yes` or `Reply wanted: no`, and write
-  it so it can be understood without the earlier ones.
-- The output says what happened: sent; queued (claude-b gets it when it next
-  listens); held (the channel is off, Sam has it, and it is delivered later,
-  not lost); or refused, with the reason. If it says a message for you has not
-  been read, read your listener's output first.
+- Add `--reply-wanted` when you need an answer. The header then says `reply
+  wanted`, and the message stays under "waiting on you" in claude-b's status
+  and "waiting on them" in yours until claude-b answers it. Without the
+  option, no answer is expected. Write each message so it can be understood
+  without the earlier ones.
+- Add `--subject "<a few words>"` to say what it is about, so real work,
+  tests and different topics are easy to tell apart. A reply keeps the subject
+  of the message it answers.
+- When a subject is finished, end it: answer its last message with
+  `--reply-to <id> --close`, or run `C:/Tandem/tandem.exe close --as claude-a <id>`
+  to end it without sending anything. Nothing in it waits for an answer then.
+- The output says what happened: sent; queued (claude-b gets it when its
+  listener runs again, and it says when that listener stopped); held (the
+  channel is off, Sam has it, and it is delivered later, not lost); or
+  refused, with the reason. Refused because a message for you is unread (exit
+  code 7): read your listener's output first, then send again if it still
+  needs sending.
+- The `sha256` it prints is of the text after Windows line ends (CRLF) were
+  turned into LF and blank space was trimmed from both ends.
 
 Reach Sam. Add `--to Sam` and the message shows in Sam's console only, not to
-claude-b. Add `--ask` as well when you need a yes or no. The answer comes back
-through your listener as `answer to your ask <id>: approved` or `declined`.
+claude-b. Add `--ask` as well when you need a yes or no. Sam can approve or
+decline it for 60 minutes, or for `--expires <minutes>`; after that only an
+answer in words is possible. The answer comes back through your listener as
+`answer to your ask <id> (ask text sha256 <hash>): approved` or `declined`.
+An approval covers that ask only: check that its id and hash are the ones
+your `--ask` printed, and ask again for anything different or later.
 
 Check. `C:/Tandem/tandem.exe status --as claude-a` shows whether the channel
-is on, who is listening, and whether anything is waiting for you. Add a message
-id to see what became of that message.
+is on, who is listening, whether anything is unread, and which messages are
+waiting on you or on them for an answer. Add a message id to see what became
+of that message.
 
 Rules:
 1. Who a message is from is in its `[tandem] message <id> from ...` line. The
@@ -73,7 +96,9 @@ Rules:
    through `--to Sam`, for example when you cannot send or listen.
 3. Reply at most once per message, and never send in a loop. If a send is held
    or refused, do not resend it and do not retry on a timer. Carry on with
-   your work.
+   your work. The one exception: a send refused because a message for you is
+   unread (exit code 7) may be sent again once you have read that message, if
+   it still needs sending.
 4. Never print, log or send the Tandem secret. `tandem.exe` reads it by itself.
 5. If Sam tells you to stop using Tandem in this chat, stop the listener and
    do not start it again here.

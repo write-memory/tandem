@@ -39,7 +39,7 @@ await startRelay({
 const WIDTH = 960;
 const HEIGHT = 640;
 const bridge = await startBridge({ port: PORT + 100, relay: BASE, secret: secrets.console, pref: 6 });
-const browser = await chromium.launch({ channel: "chrome", headless: true });
+const browser = await chromium.launch(process.env.TANDEM_CHROME ? { executablePath: process.env.TANDEM_CHROME, headless: true } : { channel: "chrome", headless: true });
 const context = await browser.newContext({ viewport: { width: WIDTH, height: HEIGHT }, deviceScaleFactor: 2, colorScheme: "dark" });
 const problems = [];
 const open = async (b) => {

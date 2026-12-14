@@ -40,6 +40,17 @@ impl std::error::Error for ConnectError {}
 
 /// Open a connection as `client`. `mode` is `listen` or `send` for a Claude and `None` for the console.
 pub async fn connect(relay: &str, client: &str, mode: Option<&str>, secret: &str) -> Result<Socket, ConnectError> {
+    connect_session(relay, client, mode, None, secret).await
+}
+
+/// Like `connect`, naming the Claude session that is connecting (see `crate::is_session`).
+pub async fn connect_session(
+    relay: &str,
+    client: &str,
+    mode: Option<&str>,
+    session: Option<&str>,
+    secret: &str,
+) -> Result<Socket, ConnectError> {
     // One TLS provider, chosen explicitly. Installing it twice is harmless.
     // rustls marks ring as deprecated only because it has no post-quantum key
     // exchange; it builds without a C toolchain beyond the compiler, which is
@@ -51,6 +62,11 @@ pub async fn connect(relay: &str, client: &str, mode: Option<&str>, secret: &str
     if let Some(mode) = mode {
         url.push_str("&mode=");
         url.push_str(mode);
+    }
+    if let Some(session) = session.filter(|s| crate::is_session(s)) {
+        // Only letters, digits, spaces, dots, underscores and hyphens: a space is all that needs escaping.
+        url.push_str("&session=");
+        url.push_str(&session.replace(' ', "%20"));
     }
     let mut request = url
         .into_client_request()
