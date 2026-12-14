@@ -3111,7 +3111,7 @@ dependencies = [
 
 [[package]]
 name = "tandem"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3124,7 +3124,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-console"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -3137,7 +3137,7 @@ dependencies = [
 
 [[package]]
 name = "tandem-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "anyhow",
  "argon2",
