@@ -417,6 +417,18 @@
 	function warnStale() {
 		if (!state.online) return;
 		const now = Date.now();
+		// A Claude whose listener has been stopped this long, said once per stop:
+		// nothing reaches it until its chat starts the listener again.
+		for (const claude of [state.names.a, state.names.b]) {
+			const p = state.presence[claude];
+			if (!claude || !p || p.listening || !p.stopped_at) continue;
+			if (p.between_until && p.between_until + state.skew > now) continue;
+			const since = p.stopped_at + state.skew;
+			const key = `${claude}@${p.stopped_at}`;
+			if (now - since < staleAfterMs() || state.staleWarned.has(key)) continue;
+			state.staleWarned.add(key);
+			switchNote(`${claude} has not been listening since ${shortClock.format(new Date(since))}${stopHow(p)}. Nothing reaches it until its chat starts the listener again.`);
+		}
 		for (const m of state.messages.values()) {
 			if (state.staleWarned.has(m.id) || m.to === OPERATOR || labelOf(m) !== "queued") continue;
 			if (now - (m.at + state.skew) < staleAfterMs()) continue;
@@ -426,6 +438,36 @@
 			state.staleWarned.add(m.id);
 			const last = p.stopped_at ? ` Its listener last ran until ${shortClock.format(new Date(p.stopped_at + state.skew))}${stopHow(p)}.` : "";
 			switchNote(`${person(m.to)} is not listening. The message ${person(m.from)} sent it at ${shortClock.format(new Date(m.at + state.skew))} has waited ${Math.round((now - m.at - state.skew) / 60_000)} min.${last}`);
+		}
+	}
+
+	/**
+	 * A Claude is working when its listener handed it a message and it has not
+	 * sent anything since. Shown as three dots beside its name, until it sends
+	 * something or WORKING_MS have passed.
+	 */
+	const WORKING_MS = 20 * 60_000;
+	function workingOn(claude) {
+		let last = null;
+		let spoke = 0;
+		for (const m of state.messages.values()) {
+			if (m.to === claude && m.state === "delivered" && m.resolved_at && (!last || m.resolved_at > last.resolved_at)) last = m;
+			if (m.from === claude && m.at > spoke) spoke = m.at;
+		}
+		if (!last || spoke >= last.resolved_at) return null;
+		if (Date.now() - (last.resolved_at + state.skew) > WORKING_MS) return null;
+		return last;
+	}
+
+	function renderTyping() {
+		for (const end of ui.channel.querySelectorAll(".end")) {
+			const claude = end.dataset.claude;
+			const dots = end.querySelector(".typing");
+			if (!dots) continue;
+			const m = state.online && claude ? workingOn(claude) : null;
+			dots.hidden = !m;
+			end.classList.toggle("working", !!m);
+			dots.title = m ? `${claude} is working on ${person(m.from)}'s ${shortClock.format(new Date(m.at + state.skew))} message. It took it at ${shortClock.format(new Date(m.resolved_at + state.skew))}.` : "";
 		}
 	}
 
@@ -486,7 +528,7 @@
 			// A reply in words leaves the ask open for a yes or no.
 			return m.answer.verdict || "you replied";
 		}
-		if (m.state === "delivered") return "sent";
+		if (m.state === "delivered") return "received";
 		if (m.state === "discarded") return "discarded";
 		return m.released || (state.online && state.gate.open) ? "queued" : "held";
 	}
@@ -655,9 +697,9 @@
 		const copies = copiesOf(row);
 		// A note to both shows how far its least advanced copy has got.
 		const labels = copies.map(labelOf);
-		const label = copies.length > 1 ? ["queued", "sent", "discarded"].find((l) => labels.includes(l)) || labels[0] : labelOf(m);
+		const label = copies.length > 1 ? ["queued", "received", "discarded"].find((l) => labels.includes(l)) || labels[0] : labelOf(m);
 		const toMe = m.to === OPERATOR;
-		for (const name of ["held", "queued", "sent", "discarded"]) row.classList.toggle(`is-${name}`, !toMe && name === label);
+		for (const name of ["held", "queued", "received", "discarded"]) row.classList.toggle(`is-${name}`, !toMe && name === label);
 		row.classList.toggle("is-note", toMe);
 		row.classList.toggle("is-ask", label === "asks you");
 		row.classList.toggle("is-expired", toMe && expired(m) && !m.answer?.verdict);
@@ -678,6 +720,7 @@
 				? copies.map((c) => `${c.to}: ${labelOf(c)}`).join(", ")
 				: {
 						queued: `Cleared to go. Waiting for ${m.to} to listen.`,
+						received: m.resolved_at ? `${m.to}'s listener took it at ${clock.format(new Date(m.resolved_at + state.skew))}.` : "",
 						held: "Waiting for you. Nothing was sent.",
 						"for you": "Only you see this. It was not sent to the other Claude.",
 						"asks you": m.expires_at
@@ -1123,6 +1166,7 @@
 	setInterval(() => {
 		renderMeters();
 		renderPresence();
+		renderTyping();
 		warnStale();
 		// An ask that has just expired loses its Approve and Decline.
 		let lapsed = false;

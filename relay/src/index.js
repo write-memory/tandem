@@ -404,13 +404,13 @@ export class TandemRoom extends DurableObject {
 	}
 
 	/** Remember when a Claude's listener stopped, so a sender can be told. */
-	stopped(att, how) {
+	stopped(att, how, at = Date.now()) {
 		if (!att || att.mode !== "listen" || !this.claudes.includes(att.client)) return;
 		try {
 			this.sql.exec(
 				"INSERT INTO listeners (claude, stopped_at, session, how) VALUES (?, ?, ?, ?) ON CONFLICT(claude) DO UPDATE SET stopped_at = excluded.stopped_at, session = excluded.session, how = excluded.how",
 				att.client,
-				Date.now(),
+				at,
 				att.session ?? null,
 				how,
 			);
@@ -420,12 +420,12 @@ export class TandemRoom extends DurableObject {
 	}
 
 	/** Mark a connection as no longer ours and close it. */
-	retire(ws, code, reason) {
+	retire(ws, code, reason, lastSeen) {
 		try {
 			const att = ws.deserializeAttachment();
 			if (att && !att.dead) {
 				ws.serializeAttachment({ ...att, dead: true });
-				this.stopped(att, code === 4001 ? "replaced" : code === CLOSE_UPDATED ? "updated" : "dropped");
+				this.stopped(att, code === 4001 ? "replaced" : code === CLOSE_UPDATED ? "updated" : "dropped", lastSeen);
 			}
 		} catch {
 			// already detached
@@ -449,7 +449,8 @@ export class TandemRoom extends DurableObject {
 			const pinged = this.ctx.getWebSocketAutoResponseTimestamp(ws);
 			const seen = Math.max(att.at || 0, att.seen || 0, pinged ? pinged.getTime() : 0);
 			if (now - seen > leaseMs) {
-				this.retire(ws, 4002, "no heartbeat");
+				// It went quiet when it last pinged, not now that this is noticed.
+				this.retire(ws, 4002, "no heartbeat", seen);
 				continue;
 			}
 			if (att.at > bestAt) {

@@ -148,7 +148,7 @@ await test("Send delivers it at once, and the row becomes sent", async () => {
 	const got = await listenerB.take();
 	timings["Send clicked -> delivered to the listener"] = got._at - t0;
 	eq(got[0].text, "T3 first held message", "delivered text");
-	await waitStatus(page, "T3 first", "sent");
+	await waitStatus(page, "T3 first", "received");
 	eq((await visibleActs(page, "T3 first")).length, 0, "no buttons on a sent row");
 	eq(await page.textContent("#held-text"), "Nothing is held", "strip");
 });
@@ -169,7 +169,7 @@ await test("Edit: the edited text is what gets delivered, and the original stays
 	const got = await listenerB.take();
 	eq(got[0].text, "T5 shortened by Sam", "delivered text");
 	eq(got[0].edited, true, "edited flag");
-	await waitStatus(page, "T5 shortened", "sent, edited");
+	await waitStatus(page, "T5 shortened", "received, edited");
 	eq(await page.textContent("#send"), "Send", "compose back to normal");
 	eq(await page.inputValue("#draft"), "", "draft cleared");
 	eq(await boxHeight(), 56, "the box is back to two lines");
@@ -189,7 +189,7 @@ await test("Edit to something much longer: still delivered in full, row is clipp
 	await page.press("#draft", "Enter");
 	const got = await listenerB.take();
 	eq(got[0].text, long, "delivered text");
-	await waitStatus(page, "T6 edited", "sent, edited");
+	await waitStatus(page, "T6 edited", "received, edited");
 	assert(await row(page, "T6 edited").evaluate((r) => r.classList.contains("clipped")), "row is clipped");
 	eq((await visibleActs(page, "T6 edited")).join(","), "Open", "Open visible");
 });
@@ -219,10 +219,10 @@ await test("switch on: messages pass with no click, in both directions", async (
 	const r = await say("claude-a", "T9 straight through");
 	eq(r.state, "queued", "relay state");
 	eq((await listenerB.take())[0].text, "T9 straight through", "delivered to claude-b");
-	await waitStatus(page, "T9 straight", "sent");
+	await waitStatus(page, "T9 straight", "received");
 	await say("claude-b", "T9 and back again");
 	eq((await listenerA.take())[0].text, "T9 and back again", "delivered to claude-a");
-	await waitStatus(page, "T9 and back", "sent");
+	await waitStatus(page, "T9 and back", "received");
 	assert(await row(page, "T9 and back").evaluate((r) => r.classList.contains("lane-b")), "claude-b's message is on claude-b's side");
 	await shot(page, "ui-03-on");
 });
@@ -236,7 +236,7 @@ await test("switch on, other Claude away: queued, then delivered when it listens
 	assert((await page.textContent("#held-text")).includes("1 queued"), "strip says one is queued");
 	listenerB = await Client.connect("claude-b", "listen");
 	eq((await listenerB.take())[0].text, "T10 while claude-b is away", "delivered on reconnect");
-	await waitStatus(page, "T10 while", "sent");
+	await waitStatus(page, "T10 while", "received");
 });
 
 await test("switch off again: the next message is held", async () => {
@@ -251,7 +251,7 @@ await test("switch off again: the next message is held", async () => {
 await test("switching on releases what was still held", async () => {
 	await page.click("#switch");
 	eq((await listenerA.take())[0].text, "T11 held after switching off", "released on ON");
-	await waitStatus(page, "T11 held", "sent");
+	await waitStatus(page, "T11 held", "received");
 	await page.click("#switch");
 	await page.waitForSelector(".channel:not(.open)");
 });
@@ -263,7 +263,7 @@ await test("Sam's own message goes through with the switch off, to one Claude or
 	const got = await listenerB.take();
 	eq(got[0].from, "operator", "from");
 	eq(got[0].text, "T13 from Sam to claude-b", "text");
-	await waitStatus(page, "T13 from Sam", "sent");
+	await waitStatus(page, "T13 from Sam", "received");
 	assert(await row(page, "T13 from Sam").evaluate((r) => r.classList.contains("lane-op")), "Sam's message is in the middle");
 	eq(await row(page, "T13 from Sam").locator(".from").textContent(), "Samto claude-b", "header says who it is for");
 	await page.click('#targets button[data-to="both"]');
@@ -271,10 +271,10 @@ await test("Sam's own message goes through with the switch off, to one Claude or
 	await page.click("#send");
 	eq((await listenerA.take())[0].text, "T13 to both", "claude-a copy");
 	eq((await listenerB.take())[0].text, "T13 to both", "claude-b copy");
-	await waitStatus(page, "T13 to both", "sent");
+	await waitStatus(page, "T13 to both", "received");
 	eq(await row(page, "T13 to both").count(), 1, "one row for the note, not one per copy");
 	eq(await row(page, "T13 to both").locator(".from").textContent(), "Samto both", "header says it went to both");
-	eq(await row(page, "T13 to both").locator(".status").getAttribute("title"), "claude-a: sent, claude-b: sent", "hovering the status shows each copy");
+	eq(await row(page, "T13 to both").locator(".status").getAttribute("title"), "claude-a: received, claude-b: received", "hovering the status shows each copy");
 
 	// With one Claude away, the note to both waits for it and can still be taken back.
 	await listenerB.close();
@@ -283,11 +283,11 @@ await test("Sam's own message goes through with the switch off, to one Claude or
 	await page.click("#send");
 	eq((await listenerA.take())[0].text, "T13 both, one away", "the listening Claude gets its copy");
 	await waitStatus(page, "T13 both, one away", "queued");
-	eq(await row(page, "T13 both, one away").locator(".status").getAttribute("title"), "claude-a: sent, claude-b: queued", "one sent, one waiting");
+	eq(await row(page, "T13 both, one away").locator(".status").getAttribute("title"), "claude-a: received, claude-b: queued", "one sent, one waiting");
 	eq((await visibleActs(page, "T13 both, one away")).join(","), "Discard", "the waiting copy can be discarded");
 	await row(page, "T13 both, one away").locator(".act-discard").click();
-	await page.waitForFunction(() => [...document.querySelectorAll(".msg")].some((r) => r.querySelector(".text").textContent === "T13 both, one away" && r.querySelector(".status").title === "claude-a: sent, claude-b: discarded"));
-	eq(await statusOf(page, "T13 both, one away"), "sent", "the row shows what did go out");
+	await page.waitForFunction(() => [...document.querySelectorAll(".msg")].some((r) => r.querySelector(".text").textContent === "T13 both, one away" && r.querySelector(".status").title === "claude-a: received, claude-b: discarded"));
+	eq(await statusOf(page, "T13 both, one away"), "received", "the row shows what did go out");
 	listenerB = await Client.connect("claude-b", "listen");
 	await page.waitForSelector(".end-b.listening");
 	await listenerB.none("deliver", 300);
@@ -341,7 +341,7 @@ await test("a Claude's note for you shows only here, and Reply sends your answer
 	eq(got.from, "operator", "from you");
 	eq(got.reply_to, note.id, "tied to the note");
 	eq(got.verdict, null, "a reply in words carries no verdict");
-	await waitStatus(page, "T20 thanks, noted", "sent");
+	await waitStatus(page, "T20 thanks, noted", "received");
 	assert(/^Samto claude-areply to \d\d:\d\d:\d\d$/.test(await row(page, "T20 thanks, noted").locator(".from").textContent()), "your reply names the message it answers");
 	eq(await page.textContent("#send"), "Send", "the box is back to normal");
 	await listenerB.none("deliver", 200);
@@ -380,7 +380,7 @@ await test("a Claude's reply shows which message it answers", async () => {
 	await listenerB.take();
 	await say("claude-b", "T22 Git Bash", { reply_to: first.id });
 	await listenerA.take();
-	await waitStatus(page, "T22 Git Bash", "sent");
+	await waitStatus(page, "T22 Git Bash", "received");
 	const head = await row(page, "T22 Git Bash").locator(".from").textContent();
 	assert(/^claude-breply to \d\d:\d\d:\d\d$/.test(head), `header: ${head}`);
 	await row(page, "T22 Git Bash").locator(".re").click();
@@ -398,7 +398,7 @@ await test("a Claude's session, subject and reply wanted show on its row, and an
 	const q = await say("claude-a", "T23 can you run the staging build?", { reply_wanted: true, subject: "deploy plan" }, { session: "api work" });
 	eq(q.type, "accepted", "sent");
 	await listenerB.take();
-	await waitStatus(page, "T23 can you run", "sent");
+	await waitStatus(page, "T23 can you run", "received");
 	const head = row(page, "T23 can you run").locator(".from");
 	eq(await head.locator(".sess").textContent(), "api work", "the session beside the name");
 	eq(await head.locator(".subj").textContent(), "deploy plan", "the subject");
@@ -545,6 +545,18 @@ await test("a short drop puts the switch back on and says so; a long one leaves 
 	eq(await page.getAttribute("#switch", "aria-checked"), "true", "a Space typed after clicking the switch does not flip it");
 });
 
+await test("three dots show while a Claude works on what it was handed, and go when it sends something", async () => {
+	await page.click('#targets button[data-to="claude-b"]');
+	await page.fill("#draft", "T29 can you look at this?");
+	await page.click("#send");
+	eq((await listenerB.take())[0].text, "T29 can you look at this?", "delivered");
+	await waitStatus(page, "T29 can you look", "received");
+	await page.waitForSelector(".end-b .typing:not([hidden])");
+	assert((await page.getAttribute(".end-b .typing", "title")).startsWith("claude-b is working on Sam's"), "the dots say what it works on");
+	await say("claude-b", "T29 looked, all fine", { to: "Sam" });
+	await page.waitForSelector(".end-b .typing[hidden]", { state: "attached" });
+});
+
 await test("a message that waits on a Claude that is not listening is pointed out once, and its presence says since when", async () => {
 	if ((await page.getAttribute("#switch", "aria-checked")) !== "true") {
 		await page.click("#switch");
@@ -560,8 +572,10 @@ await test("a message that waits on a Claude that is not listening is pointed ou
 	const r = await say("claude-a", "T27 waits for b");
 	eq(r.state, "queued", "cleared to go");
 	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.startsWith("claude-b is not listening. The message claude-a sent it")), null, { timeout: 10000 });
+	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.startsWith("claude-b has not been listening since")));
 	await sleep(2500);
 	eq(await page.locator(".switch-note", { hasText: "claude-b is not listening" }).count(), 1, "said once");
+	eq(await page.locator(".switch-note", { hasText: "claude-b has not been listening" }).count(), 1, "the stopped listener is said once too");
 	await page.evaluate(() => delete window.__tandemStaleMs);
 	listenerB = await Client.connect("claude-b", "listen");
 	eq((await listenerB.take())[0].text, "T27 waits for b", "delivered once b listens");

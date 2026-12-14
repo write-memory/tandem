@@ -223,6 +223,14 @@ button:not(:disabled) { cursor: pointer; }
 .sub { display: flex; align-items: center; gap: 8px; font-size: var(--small); color: var(--smoke); white-space: nowrap; }
 .sub-b { justify-content: flex-end; }
 .sub .presence { min-width: 112px; }
+/* Three dots beside a Claude's name while it works on what it was handed. */
+.typing { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 9px; margin: 0 10px; border-radius: 11px; background: var(--frame); vertical-align: middle; }
+.typing[hidden] { display: none; }
+.typing i { width: 6px; height: 6px; border-radius: 50%; background: var(--paper); opacity: .35; animation: typing-dot 1.2s infinite ease-in-out; }
+.typing i:nth-child(2) { animation-delay: .2s; }
+.typing i:nth-child(3) { animation-delay: .4s; }
+@keyframes typing-dot { 0%, 60%, 100% { opacity: .35; transform: translateY(0); } 30% { opacity: 1; transform: translateY(-3px); } }
+@media (prefers-reduced-motion: reduce) { .typing i { animation: none; opacity: .8; } }
 .sub-b .presence { text-align: right; }
 .sub.listening .presence { color: var(--paper); font-weight: 560; }
 /* Between messages: its listener handed over a message a moment ago and has

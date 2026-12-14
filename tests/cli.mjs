@@ -298,7 +298,9 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		const r = await l.done;
 		eq(r.code, 3, "listener exit code");
 		assert(!r.stdout.includes("C8"), "text not printed");
-		assert(/no message for claude-b in 5 s/.test(r.stdout), "says nothing arrived");
+		assert(/no message for claude-b in 5 s\. This is normal: start the listener again now/.test(r.stdout), `says nothing arrived, and to start again:\n${r.stdout}`);
+		const help = await run(pcB, ["listen", "--help"]);
+		assert(/Default 1500 \(25 minutes\)/.test(help.stdout) && /\[default: 1500\]/.test(help.stdout), `the listener ends by itself after 25 minutes by default:\n${help.stdout}`);
 	}],
 	["console closed: the sender is told, and nothing arrives", async () => {
 		con.send({ type: "gate", open: true });

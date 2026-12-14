@@ -45,6 +45,11 @@ const SEND_NOTES: &str = concat!(
 );
 
 
+/// How long a listener waits by default before it ends with exit code 3. Claude
+/// Code stops background commands after a time limit (30 minutes by default),
+/// without a word; ending cleanly before that wakes the Claude to start it again.
+const DEFAULT_LISTEN_SECONDS: u64 = 1500;
+
 const PING_EVERY: Duration = Duration::from_secs(25);
 const SILENCE_LIMIT: Duration = Duration::from_secs(70);
 /// After a delivery the listener waits this long for more before it exits, so
@@ -106,9 +111,9 @@ enum Command {
         /// Which session of this Claude is listening (see send --session)
         #[arg(long, value_name = "NAME")]
         session: Option<String>,
-        /// Give up after this many seconds (exit code 3). Without it, wait until a message arrives
-        #[arg(long, value_name = "SECONDS")]
-        timeout: Option<u64>,
+        /// Stop after this many seconds with nothing delivered (exit code 3; start it again). Default 1500 (25 minutes), which keeps it under the time limit some hosts put on background commands. 0 waits forever
+        #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_LISTEN_SECONDS)]
+        timeout: u64,
         /// Print each text's whole sha256 in its header, not only the first 12 characters
         #[arg(long = "full-sha256")]
         full_sha256: bool,
@@ -206,7 +211,9 @@ async fn run(command: Command) -> Result<i32> {
             println!("{}", secret::require(&client)?.fingerprint());
             Ok(0)
         }
-        Command::Listen { client, session, timeout, full_sha256 } => listen(&claude(client)?, session_name(session)?, timeout, full_sha256).await,
+        Command::Listen { client, session, timeout, full_sha256 } => {
+            listen(&claude(client)?, session_name(session)?, (timeout > 0).then_some(timeout), full_sha256).await
+        }
         Command::Send { client, reply_to, to, ask, expires, reply_wanted, close, subject, session, file, full_sha256, text } => {
             let how = Outgoing { reply_to, to, ask, expires, reply_wanted, close, subject, session: session_name(session)?, full_sha256 };
             send(&claude(client)?, how, file, text).await
@@ -545,17 +552,16 @@ fn past(deadline: Option<Instant>) -> bool {
 }
 
 fn timed_out(client: &str, timeout: Option<u64>) -> i32 {
-    println!(
-        "[tandem] no message for {client} in {} s. Run the listener again to keep waiting.",
-        timeout.unwrap_or(0)
-    );
+    let secs = timeout.unwrap_or(0);
+    let span = if secs >= 120 && secs.is_multiple_of(60) { format!("{} minutes", secs / 60) } else { format!("{secs} s") };
+    println!("[tandem] no message for {client} in {span}. This is normal: start the listener again now, so you keep receiving messages.");
     EXIT_TIMEOUT
 }
 
 /// The last lines of a run that delivered something.
 fn footer(client: &str, printed: u64) {
     println!(
-        "\n[tandem] {} delivered in this run. To answer one: tandem send --as {client} --reply-to <id> --file <path>  (one reply per message; add --reply-wanted if you need an answer back, or --close to end the subject). Then run the listener again.",
+        "\n[tandem] {} delivered in this run. Start the listener again now, before anything else, so nothing waits for you. To answer one: tandem send --as {client} --reply-to <id> --file <path>  (one reply per message; add --reply-wanted if you need an answer back, or --close to end the subject).",
         plural(printed, "message", "messages")
     );
     let _ = std::io::stdout().flush();
