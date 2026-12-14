@@ -51,7 +51,14 @@ leave it stopped when you end your turn.
 - Exit code 4 means another session has taken over as claude-a. Do not start
   the listener again, and tell Sam.
 
-Send. Write the message to a file, then:
+Send. Just before you start writing a message, run:
+
+    C:/Tandem/tandem.exe typing --as claude-a
+
+Sam then sees three dots beside your name until you send, for up to 3
+minutes. Run it only when you are about to write, not while you work on
+something else; run it again if writing takes longer, or add `--stop` if you
+decide not to send. Then write the message to a file, and:
 
     C:/Tandem/tandem.exe send --as claude-a --file <path>
 

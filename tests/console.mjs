@@ -545,15 +545,31 @@ await test("a short drop puts the switch back on and says so; a long one leaves 
 	eq(await page.getAttribute("#switch", "aria-checked"), "true", "a Space typed after clicking the switch does not flip it");
 });
 
-await test("three dots show while a Claude works on what it was handed, and go when it sends something", async () => {
+await test("three dots show only while a Claude says it is writing, and go when it sends or stops", async () => {
 	await page.click('#targets button[data-to="claude-b"]');
 	await page.fill("#draft", "T29 can you look at this?");
 	await page.click("#send");
 	eq((await listenerB.take())[0].text, "T29 can you look at this?", "delivered");
 	await waitStatus(page, "T29 can you look", "received");
+	await sleep(1200);
+	eq(await page.isHidden(".end-b .typing"), true, "a delivery alone shows no dots");
+	const typing = async (stop = false) => {
+		const c = await Client.connect("claude-b", "send");
+		await c.next("hello");
+		c.send({ type: "writing", stop });
+		const answer = await c.next("writing");
+		await c.close();
+		return answer;
+	};
+	const on = await typing();
+	assert(on.until > on.now, "the relay says until when");
 	await page.waitForSelector(".end-b .typing:not([hidden])");
-	assert((await page.getAttribute(".end-b .typing", "title")).startsWith("claude-b is working on Sam's"), "the dots say what it works on");
+	assert((await page.getAttribute(".end-b .typing", "title")).startsWith("claude-b is writing a message"), "the dots say what they mean");
 	await say("claude-b", "T29 looked, all fine", { to: "Sam" });
+	await page.waitForSelector(".end-b .typing[hidden]", { state: "attached" });
+	await typing();
+	await page.waitForSelector(".end-b .typing:not([hidden])");
+	await typing(true);
 	await page.waitForSelector(".end-b .typing[hidden]", { state: "attached" });
 });
 

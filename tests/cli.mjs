@@ -543,6 +543,17 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		assert(/text sha256\s+[0-9a-f]{64}\n/.test(receipt.stdout), "the receipt shows the whole sha256");
 		assert(/session\s+api work\n/.test(receipt.stdout), "the receipt names the session");
 	}],
+	["tandem typing shows the console three dots until the Claude sends or stops", async () => {
+		con.drop("state");
+		const t = await run(pcA, ["typing", "--as", "claude-a"]);
+		eq(t.code, 0, `typing:\n${t.stdout}${t.stderr}`);
+		assert(t.stdout.includes("[tandem] the console shows claude-a writing for 3 minutes, or until you send."), t.stdout);
+		assert((await con.next("state")).presence["claude-a"].writing_until > 0, "the console is told");
+		const s = await run(pcA, ["typing", "--as", "claude-a", "--stop"]);
+		eq(s.code, 0, "stop works");
+		assert(s.stdout.includes("[tandem] the console no longer shows claude-a writing."), s.stdout);
+		eq((await con.next("state")).presence["claude-a"].writing_until, null, "the dots go");
+	}],
 	["tandem close ends a subject without sending anything", async () => {
 		const idOf = (out) => (out.match(/\(id ([0-9a-f]{8})\)/) || [])[1];
 		const lb = await listener(con, pcB, "claude-b");

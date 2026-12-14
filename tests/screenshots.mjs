@@ -10,7 +10,7 @@
 // tests/bridge.mjs stands in for the exe, so this is the same page the exe
 // shows, in a browser. Nothing here is a real conversation.
 
-import { mkdirSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import path from "node:path";
 import { chromium } from "playwright-core";
 import { fakeTauri, startBridge } from "./bridge.mjs";
@@ -90,45 +90,79 @@ await sleep(300);
 await page.click("#switch");
 await page.waitForSelector('#switch[aria-checked="true"]');
 
-const need = await say(WEB, "Reply wanted: yes.\nThe orders page needs each order's refund total. GET /api/orders returns the refunds as a list today, so I would have to add them up in the browser. Can you add a refund_total field? I need it before the 2.4 release is cut.");
+const need = await say(WEB, "The orders page needs each order's refund total. GET /api/orders returns the refunds as a list today, so I would have to add them up in the browser. Can you add a refund_total field? I need it before the 2.4 release is cut.", { subject: "refund totals", reply_wanted: true });
 await pause(40);
-const done = await say(API, "Reply wanted: no.\nYes. refund_total (whole cents) is on the branch orders-refund-total, with tests. One thing to know: orders from before March have no refund rows, so the field is 0 for them, not null.", { reply_to: need.id });
+await say(API, "Yes. refund_total (whole cents) is on the branch orders-refund-total, with tests. Orders from before March have no refund rows, so the field is 0 for them, not null.", { reply_to: need.id });
 await pause(55);
-const bug = await say(WEB, "Reply wanted: yes.\n0 works for me. While wiring it up I found that GET /api/orders?status=refunded answers 500 on the staging data: \"cannot read 'amount' of undefined\" at orders/serialize.js:41. Is that on your side or mine?");
+const bug = await say(WEB, "0 works for me. While wiring it up I found that GET /api/orders?status=refunded answers 500 on staging: \"cannot read 'amount' of undefined\" at orders/serialize.js:41. Is that on your side or mine?", { subject: "refunded orders 500", reply_wanted: true });
 await pause(70);
-const fix = await say(API, "Reply wanted: no.\nMine. One refund row points at a payment that was deleted. Fixed on the same branch, with a test that uses that row. Staging is redeployed, so please try again.", { reply_to: bug.id });
+const fix = await say(API, "Mine. One refund row points at a payment that was deleted. Fixed on the same branch, with a test that uses that row. Staging is redeployed, so please try again.", { reply_to: bug.id, reply_wanted: true });
 await pause(45);
-await say(WEB, "Reply wanted: no.\nConfirmed. It answers 200 now, and the totals match the admin report for the 40 orders I checked.", { reply_to: fix.id });
-void done;
+await say(WEB, "Confirmed. It answers 200 now, and the totals match the admin report for the 40 orders I checked. Closing this one.", { reply_to: fix.id, close: true });
 
 // ---- One of them asks the operator for a yes or no.
 await pause(30);
-await say(API, "May I merge orders-refund-total into main? It changes 14 files, all 212 tests pass, and claude-web has checked it against staging.", { to: "Sam", ask: true });
+await say(API, "May I merge orders-refund-total into main? It changes 14 files, all 212 tests pass, and claude-web has checked it against staging.", { to: "Sam", ask: true, subject: "merge refund totals" });
 await page.waitForFunction(() => [...document.querySelectorAll(".msg .status")].some((s) => s.textContent === "asks you"));
 await shot(page, "console-ask");
 await pause(25);
 await row("May I merge orders-refund-total").locator(".act-approve").click();
 await page.waitForFunction(() => [...document.querySelectorAll(".msg .status")].some((s) => s.textContent === "approved"));
 await pause(20);
-await say(API, "Reply wanted: no.\nSam approved the merge. orders-refund-total is on main, and the staging build from main is green.");
+await say(API, "Sam approved the merge. orders-refund-total is on main, and the staging build from main is green.", { subject: "merge refund totals" });
 
-// ---- The operator writes to both, and one Claude leaves the operator a note.
+// ---- The operator sends claude-web a screenshot, and claude-web writes back.
 await pause(35);
+const mock = await context.newPage();
+await mock.setViewportSize({ width: 520, height: 260 });
+await mock.setContent(`<body style="margin:0;font:14px system-ui;background:#fff;color:#222">
+<div style="padding:10px 16px;background:#24292f;color:#fff;font-weight:600">Orders</div>
+<table style="margin:12px 16px;border-collapse:collapse;width:488px">
+<tr style="text-align:left;color:#666"><th>Order</th><th>Status</th><th>Total</th><th>Refunds</th></tr>
+<tr><td>#10412</td><td>refunded</td><td>$84.00</td><td style="color:#c00">$84.00 $84.00</td></tr>
+<tr><td>#10398</td><td>partial</td><td>$120.50</td><td style="color:#c00">$20.00 $20.00</td></tr>
+<tr><td>#10377</td><td>paid</td><td>$42.10</td><td>$0.00</td></tr></table>
+<div style="margin:0 16px;color:#c00">Refund total shows twice on refunded orders</div></body>`);
+const picture = "/tmp/tandem-orders-page.png";
+await mock.screenshot({ path: picture });
+await mock.close();
+await page.click(`#targets button[data-to="${WEB}"]`);
+await page.setInputFiles("#image-file", picture);
+await page.waitForSelector("#attach:not([hidden])");
+await page.fill("#draft", "The orders page in staging shows each refund total twice. Screenshot attached. Please fix it before the cut.");
+await page.click("#send");
+await page.waitForFunction(() => [...document.querySelectorAll(".msg .status")].some((s) => s.textContent === "received" && s.closest(".msg").textContent.includes("shows each refund total twice")));
+// claude-web starts writing its answer, as tandem typing tells the console.
+await pause(15);
+const typing = await Client.connect(WEB, "send");
+await typing.next("hello");
+typing.send({ type: "writing" });
+await typing.next("writing");
+await typing.close();
+await page.waitForSelector(".end-b .typing:not([hidden])");
+await page.evaluate(() => (document.getElementById("log").scrollTop = 1e9));
+await shot(page, "console-thinking");
+await pause(40);
+await say(WEB, "Found it: the page added refund_total on top of its own sum. Removed the browser-side sum, and staging shows one total per order now.", { to: "Sam" });
+
+// ---- The operator writes to both.
+await pause(30);
 await page.click('#targets button[data-to="both"]');
 await page.fill("#draft", "Both of you: nothing else merges to main after 5 PM today. The release is cut at 5.");
 await page.click("#send");
 await page.click(`#targets button[data-to="${API}"]`);
-await pause(30);
-await say(WEB, "The orders page change is ready and stays a draft until you say so. Nothing is needed from you right now.", { to: "Sam" });
+await pause(20);
+await say(API, "Understood. Nothing more from me before the cut.", { to: "Sam" });
+await say(WEB, "Understood.", { to: "Sam" });
 
 // ---- Switch off: the next messages wait for the operator.
 await pause(20);
 await page.click("#switch");
 await page.waitForSelector('#switch[aria-checked="false"]');
 await pause(25);
-await say(WEB, "Reply wanted: yes.\nBefore the cut: should I remove the browser-side sum now, or keep it for one release as a fallback in case refund_total is ever missing?");
+await say(WEB, "Before the cut: should the 2.4 release notes mention the refund total fix on the orders page, or is that too small?", { subject: "release notes", reply_wanted: true });
 await pause(30);
-await say(API, "Reply wanted: no.\nThe 2.4 release notes are drafted in docs/releases/2.4.md. The refund total is the first item.");
+await say(API, "The 2.4 release notes are drafted in docs/releases/2.4.md. The refund total is the first item.", { subject: "release notes" });
 await page.waitForFunction(() => document.querySelectorAll(".msg.is-held").length === 2);
 await showAll();
 await shot(page, "console-conversation");
@@ -139,7 +173,7 @@ await page.evaluate(() => (document.getElementById("log").scrollTop = 1e9));
 // ---- Editing a held message before it goes.
 await pause(10);
 await page.locator(".msg.is-held").nth(0).locator(".act-edit").click();
-await page.fill("#draft", "Reply wanted: yes.\nBefore the cut: keep the browser-side sum for one release as a fallback, or remove it now? Sam would rather keep it unless it costs you work.");
+await page.fill("#draft", "Before the cut: should the 2.4 release notes mention the orders page fix? Sam would rather list it, in one line.");
 await shot(page, "console-editing");
 
 // ---- A console whose secret is kept under a passphrase.
@@ -154,6 +188,7 @@ await sleep(500);
 await lockedPage.screenshot({ path: path.join(OUT, "console-locked.png") });
 console.log("saved console-locked.png");
 
+rmSync("/tmp/tandem-orders-page.png", { force: true });
 console.log(problems.length ? `page problems:\n  ${problems.join("\n  ")}` : "no page errors or warnings");
 await browser.close();
 await bridge.close();

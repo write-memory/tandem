@@ -110,6 +110,7 @@
 				state.presence = m.presence;
 				if (m.now) state.skew = Date.now() - m.now;
 				renderChannel();
+				renderTyping();
 				relabelAll();
 				return;
 			case "message":
@@ -442,21 +443,14 @@
 	}
 
 	/**
-	 * A Claude is working when its listener handed it a message and it has not
-	 * sent anything since. Shown as three dots beside its name, until it sends
-	 * something or WORKING_MS have passed.
+	 * A Claude is writing only when it said so itself (tandem typing). The relay
+	 * keeps that for a few minutes, and ends it as soon as the Claude sends
+	 * something or says it stopped. Nothing is guessed from deliveries.
 	 */
-	const WORKING_MS = 20 * 60_000;
-	function workingOn(claude) {
-		let last = null;
-		let spoke = 0;
-		for (const m of state.messages.values()) {
-			if (m.to === claude && m.state === "delivered" && m.resolved_at && (!last || m.resolved_at > last.resolved_at)) last = m;
-			if (m.from === claude && m.at > spoke) spoke = m.at;
-		}
-		if (!last || spoke >= last.resolved_at) return null;
-		if (Date.now() - (last.resolved_at + state.skew) > WORKING_MS) return null;
-		return last;
+	function writingOf(claude) {
+		const p = state.presence[claude];
+		if (!p?.writing_until) return null;
+		return p.writing_until + state.skew > Date.now() ? p : null;
 	}
 
 	function renderTyping() {
@@ -464,10 +458,10 @@
 			const claude = end.dataset.claude;
 			const dots = end.querySelector(".typing");
 			if (!dots) continue;
-			const m = state.online && claude ? workingOn(claude) : null;
-			dots.hidden = !m;
-			end.classList.toggle("working", !!m);
-			dots.title = m ? `${claude} is working on ${person(m.from)}'s ${shortClock.format(new Date(m.at + state.skew))} message. It took it at ${shortClock.format(new Date(m.resolved_at + state.skew))}.` : "";
+			const p = state.online && claude ? writingOf(claude) : null;
+			dots.hidden = !p;
+			end.classList.toggle("working", !!p);
+			dots.title = p ? `${claude} is writing a message. It said so at ${shortClock.format(new Date(p.writing_since + state.skew))}.` : "";
 		}
 	}
 
