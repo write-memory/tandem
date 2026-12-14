@@ -437,6 +437,9 @@ button:not(:disabled) { cursor: pointer; }
 .acts { flex: none; display: flex; justify-content: flex-end; gap: 5px; width: 256px; }
 /* Your own notes only ever have Discard and Open, so their header has more room. */
 .msg.lane-op .acts { width: 124px; }
+/* A delivered or discarded row has no buttons left, so its header gets the room. */
+.msg.is-received:not(.clipped):not(.is-edited):not(.has-image) .acts,
+.msg.is-discarded:not(.clipped):not(.is-edited):not(.has-image) .acts { width: 0; }
 .acts button { height: 22px; padding: 0 10px; border-radius: 11px; visibility: hidden; }
 .acts .ghost { border-color: rgba(255, 255, 255, .55); }
 .acts .act-discard:not(:disabled):hover,

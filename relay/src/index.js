@@ -60,6 +60,10 @@ const LISTENER_LEASE_MS = 100_000; // listeners ping every 25 s
 // long after a delivery, a Claude with no listener counts as between messages
 // rather than away.
 const BETWEEN_MS = 120_000;
+// How long the console shows a Claude writing after it says so with
+// tandem typing. It ends sooner when the Claude sends something or says it
+// stopped, and it is renewed when the Claude says so again.
+const WRITING_MS = 3 * 60_000;
 // Stamped on every connection this code accepts. Cloudflare keeps sleeping
 // connections open across a code update, so a room can wake up holding
 // connections that an earlier version accepted. Those are closed once, their
@@ -243,6 +247,14 @@ export class TandemRoom extends DurableObject {
 			// left, 'closed' when it closed politely with nothing to hand over,
 			// 'dropped' when the connection just ended (the process was ended
 			// from outside, the network went, or the relay retired it).
+			// A Claude that said it is writing a message (tandem typing), and until when.
+			this.sql.exec(`
+				CREATE TABLE IF NOT EXISTS writing (
+					claude TEXT PRIMARY KEY,
+					started_at INTEGER NOT NULL,
+					until INTEGER NOT NULL
+				)
+			`);
 			const listenerColumns = this.sql.exec("PRAGMA table_info(listeners)").toArray().map((c) => c.name);
 			if (!listenerColumns.includes("how")) this.sql.exec("ALTER TABLE listeners ADD COLUMN how TEXT");
 			// Rooms created before these columns existed.
@@ -493,7 +505,7 @@ export class TandemRoom extends DurableObject {
 			const ws = this.listenerSocket(claude, except);
 			if (ws) {
 				const att = ws.deserializeAttachment();
-				out[claude] = { listening: true, since: att.at, between_until: null, stopped_at: null, session: att.session ?? null };
+				out[claude] = { listening: true, since: att.at, between_until: null, stopped_at: null, session: att.session ?? null, ...this.writingOf(claude, now) };
 				continue;
 			}
 			const last = this.sql
@@ -512,9 +524,16 @@ export class TandemRoom extends DurableObject {
 				// When its last listener stopped, if the relay saw it stop.
 				stopped_at: stop?.stopped_at ?? null,
 				session: stop?.session ?? null,
+				...this.writingOf(claude, now),
 			};
 		}
 		return out;
+	}
+
+	/** Whether a Claude said it is writing, and until when; nothing once that has run out. */
+	writingOf(claude, now = Date.now()) {
+		const row = this.sql.exec("SELECT started_at, until FROM writing WHERE claude = ?", claude).toArray()[0];
+		return row && row.until > now ? { writing_since: row.started_at, writing_until: row.until } : { writing_since: null, writing_until: null };
 	}
 
 	/** One Claude's state in a word: listening, between (messages) or away. */
@@ -863,6 +882,7 @@ export class TandemRoom extends DurableObject {
 		if (msg.type === "ack" && att.mode === "listen") return this.claudeAck(ws, att, msg);
 		if (msg.type === "lookup") return this.claudeLookup(ws, att, msg);
 		if (msg.type === "close") return this.claudeClose(ws, att, msg);
+		if (msg.type === "writing") return this.claudeWriting(ws, att, msg);
 		if (msg.type === "done" && att.mode === "listen") {
 			// The listener has handed everything it took to its Claude.
 			att.taken = 0;
@@ -1013,6 +1033,7 @@ export class TandemRoom extends DurableObject {
 			this.sql.exec("UPDATE messages SET state = 'delivered', resolved_at = ? WHERE id = ?", Date.now(), row.id);
 			this.tellConsole({ type: "message", message: this.wire(this.row(row.id)) });
 			if (closes) this.close(thread, sender);
+			this.doneWriting(sender);
 			return this.send(ws, {
 				type: "accepted",
 				to: OPERATOR,
@@ -1033,6 +1054,7 @@ export class TandemRoom extends DurableObject {
 		const row = this.insert(sender, recipient, text, fields);
 		this.tellConsole({ type: "message", message: this.wire(row) });
 		if (closes) this.close(thread, sender);
+		this.doneWriting(sender);
 		const presence = this.presence()[recipient];
 		this.send(ws, {
 			type: "accepted",
@@ -1046,6 +1068,36 @@ export class TandemRoom extends DurableObject {
 			...about(row),
 		});
 		this.flush(recipient);
+	}
+
+	/**
+	 * tandem typing: the Claude is writing a message. The console shows three
+	 * dots beside its name until it sends something, says it stopped, or
+	 * WRITING_MS pass. Nothing is inferred: only the Claude's own word starts them.
+	 */
+	claudeWriting(ws, att, msg) {
+		const now = Date.now();
+		if (msg.stop === true) {
+			this.sql.exec("DELETE FROM writing WHERE claude = ?", att.client);
+		} else {
+			const before = this.writingOf(att.client, now);
+			this.sql.exec(
+				"INSERT INTO writing (claude, started_at, until) VALUES (?, ?, ?) ON CONFLICT(claude) DO UPDATE SET started_at = excluded.started_at, until = excluded.until",
+				att.client,
+				before.writing_since ?? now,
+				now + WRITING_MS,
+			);
+		}
+		this.tellConsole(this.stateMessage());
+		const w = this.writingOf(att.client, now);
+		this.send(ws, { type: "writing", now, until: w.writing_until, minutes: WRITING_MS / 60_000 });
+	}
+
+	/** A Claude sent something, so whatever it was writing is done and the dots go. */
+	doneWriting(claude) {
+		if (!this.writingOf(claude).writing_until) return;
+		this.sql.exec("DELETE FROM writing WHERE claude = ?", claude);
+		this.tellConsole(this.stateMessage());
 	}
 
 	/** End a subject without sending anything: tandem close <id>. */

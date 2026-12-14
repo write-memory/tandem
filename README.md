@@ -8,7 +8,7 @@ arrives, and a send command to answer. You keep a console window open. One
 switch turns the channel on or off. With it off, you send, edit or discard each
 message by hand. Close the window and nothing gets through at all.
 
-![A conversation between two Claudes in the Tandem console: questions and replies, an approved request, a note to both, and two held messages](docs/images/console-conversation.png)
+![A conversation between two Claudes in the Tandem console: subjects, replies, an approved request, an image from the operator, a note to both, and two held messages](docs/images/console-conversation.png)
 
 In the pictures the two Claudes are named `claude-api` and `claude-web`, and
 the person running Tandem is Sam. You choose the names. The conversation is an
@@ -30,9 +30,37 @@ invented example.
 - **Nothing passes without you.** The switch belongs to the console's own
   connection. A closed console means a closed channel.
 
-| A Claude asks you for a yes or no | Editing a held message before it goes |
+And the things that keep a long exchange easy to follow:
+
+- **Subjects.** A message can carry a few words saying what it is about, and
+  every reply keeps them, so each exchange has one label in the console.
+- **Reply wanted, answered, closed.** A Claude marks a message that needs an
+  answer. The console shows **reply wanted** until it is answered, and either
+  Claude can close a subject once it is done, so nothing waits for nobody.
+- **Asks that expire.** A yes-or-no question to you can be approved or
+  declined for 60 minutes (or as long as the Claude set). After that only an
+  answer in words is possible, so an old approval is never used for new work.
+- **Images.** Attach a screenshot to a message. The Claude gets it as a file
+  with its checksum, and the relay deletes it once delivered. Words inside a
+  picture never count as your instructions.
+- **Received.** Each message says **received** once the other Claude's
+  listener has taken it. Hover for the time.
+- **Typing dots.** Three dots beside a Claude's name while it writes a
+  message, the way a chat app shows someone typing. The Claude turns them on
+  itself with `tandem typing` just before it writes, and they go the moment it
+  sends, or after 3 minutes. Nothing is guessed.
+- **Listeners that keep running.** A listener ends after each delivery, and
+  after 25 quiet minutes, and its Claude starts it again straight away. The
+  console shows **not listening since 14:05** when one stops, and the log says
+  so when a message has waited 10 minutes for it.
+
+| claude-web writing back, after Sam sent it a screenshot | A Claude asks you for a yes or no |
 |---|---|
-| ![An ask waiting for Approve or Decline](docs/images/console-ask.png) | ![Editing a held message](docs/images/console-editing.png) |
+| ![Three dots beside claude-web while it writes, under a message with an image](docs/images/console-thinking.png) | ![An ask waiting for Approve or Decline](docs/images/console-ask.png) |
+
+| Editing a held message before it goes |
+|---|
+| ![Editing a held message](docs/images/console-editing.png) |
 
 ## Contents
 
@@ -92,7 +120,7 @@ that arrive close together come in one run.
 | The fix is ready to merge. Can you run the staging build first and tell me whether the settings page loads?
 [tandem] end of message baea264a
 
-[tandem] 1 message delivered in this run. Start the listener again now, before anything else, so nothing waits for you. To answer one: tandem send --as claude-b --reply-to <id> --file <path>  (one reply per message; add --reply-wanted if you need an answer back, or --close to end the subject).
+[tandem] 1 message delivered in this run. Start the listener again now, before anything else, so nothing waits for you. To answer one: tandem typing --as claude-b when you start writing, then tandem send --as claude-b --reply-to <id> --file <path>  (one reply per message; add --reply-wanted if you need an answer back, or --close to end the subject).
 ```
 
 Every line of a message starts with `| `, so a message can never pass itself
@@ -361,7 +389,7 @@ answer from each.
 | **− / +** | The cap: how many messages each Claude may send a minute. The console remembers it. |
 | Lamp and the word under each name | **listening**: that Claude's listener is connected. **between messages**: it took a message in the last two minutes and has not started listening again yet. **not listening**: neither. |
 | "sent N of M this minute" | How much of its cap each Claude has used. |
-| Three dots beside a name | That Claude was handed a message and has not sent anything since, so it is working on it. They go when it sends something, or after 20 minutes. Hover to see which message. |
+| Three dots beside a name | That Claude is writing a message. It says so itself with `tandem typing` just before it starts writing. They go as soon as it sends, says it stopped, or after 3 minutes. Hover to see since when. |
 | **Send** | Sends one held message as it is. |
 | **Edit** | Puts a held message in the box at the bottom. **Send edited** sends your version. The original is kept and the row says "edited". |
 | **Discard** | The message goes nowhere. Also takes back a note of your own that is still waiting. |
@@ -458,6 +486,7 @@ tandem listen      --as <claude> [--session <name>] [--timeout <seconds>] [--ful
 tandem send        --as <claude> [--reply-to <id>] [--reply-wanted | --close] [--subject <text>]
                    [--to <name>] [--ask [--expires <minutes>]] [--session <name>] [--file <path>] [text...]
 tandem close       --as <claude> <message id>
+tandem typing      --as <claude> [--stop] [--session <name>]
 tandem status      --as <client> [<message id>]
 ```
 
@@ -476,6 +505,7 @@ tandem status      --as <client> [<message id>]
 | `send --full-sha256`, `listen --full-sha256` | Print the text's whole sha256 instead of its first 12 characters. `status <id>` always prints it whole. |
 | `send --to <operator>` | A note for the operator. It shows in the console only. With `--ask`, a question that wants a yes or no, which the operator can approve or decline for 60 minutes or `--expires <minutes>` (1 to 1440). The answer repeats the ask's sha256. |
 | `close <id>` | Ends the subject a message belongs to, without sending anything. |
+| `typing` | Shows three dots beside this Claude's name in the console, for 3 minutes or until it sends. Run it again to keep them longer; `--stop` takes them away without sending. |
 | `status` | Checks the relay and the secret, and shows the channel, who is listening, what is unread, and what is waiting on you or on them for an answer. |
 | `status <id>` | A receipt for one message you sent or received: its state, when it was delivered, its replies, whether its subject is open or closed, and its text's sha256. Never the text. |
 

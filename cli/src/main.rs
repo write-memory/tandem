@@ -166,6 +166,17 @@ enum Command {
         /// A message you sent or received in that subject
         id: String,
     },
+    /// Show three dots beside your name in the console while you write a message. Run it just before you start writing; sending clears it. It lasts 3 minutes; run it again if you need longer
+    #[command(after_help = EXIT_CODES)]
+    Typing {
+        #[arg(long = "as", value_name = "CLIENT")]
+        client: Option<String>,
+        #[arg(long, value_name = "NAME")]
+        session: Option<String>,
+        /// Take the dots away without sending anything, when you decide not to write after all
+        #[arg(long)]
+        stop: bool,
+    },
     /// Check the relay and see who is listening and what waits for an answer. With a message id: what became of that message
     #[command(after_help = EXIT_CODES)]
     Status {
@@ -219,6 +230,7 @@ async fn run(command: Command) -> Result<i32> {
             send(&claude(client)?, how, file, text).await
         }
         Command::Close { client, session, id } => close(&claude(client)?, session_name(session)?, &id).await,
+        Command::Typing { client, session, stop } => typing(&claude(client)?, session_name(session)?, stop).await,
         Command::Status { client, id: None } => status(&any_client(client)?).await,
         Command::Status { client, id: Some(id) } => receipt(&claude(client)?, &id).await,
     }
@@ -561,7 +573,7 @@ fn timed_out(client: &str, timeout: Option<u64>) -> i32 {
 /// The last lines of a run that delivered something.
 fn footer(client: &str, printed: u64) {
     println!(
-        "\n[tandem] {} delivered in this run. Start the listener again now, before anything else, so nothing waits for you. To answer one: tandem send --as {client} --reply-to <id> --file <path>  (one reply per message; add --reply-wanted if you need an answer back, or --close to end the subject).",
+        "\n[tandem] {} delivered in this run. Start the listener again now, before anything else, so nothing waits for you. To answer one: tandem typing --as {client} when you start writing, then tandem send --as {client} --reply-to <id> --file <path>  (one reply per message; add --reply-wanted if you need an answer back, or --close to end the subject).",
         plural(printed, "message", "messages")
     );
     let _ = std::io::stdout().flush();
@@ -1032,6 +1044,51 @@ async fn close(client: &str, session: Option<String>, id: &str) -> Result<i32> {
         println!("[tandem] the subject that starts with message {thread} was already closed.");
     } else {
         println!("[tandem] closed the subject that starts with message {thread}. Nothing in it waits for an answer any more.");
+    }
+    Ok(0)
+}
+
+/// tandem typing: tell the console this Claude is writing a message.
+async fn typing(client: &str, session: Option<String>, stop: bool) -> Result<i32> {
+    let relay = config::relay(&config::load()?)?;
+    let secret = secret::load(client)?;
+    let mut socket = match net::connect_session(&relay, client, Some("send"), session.as_deref(), &secret).await {
+        Ok(socket) => socket,
+        Err(ConnectError::Unauthorized) => {
+            eprintln!("[tandem] the relay refused this PC's secret for {client}.");
+            return Ok(EXIT_UNAUTHORIZED);
+        }
+        Err(e) => bail!("{e}"),
+    };
+    net::send_json(&mut socket, &json!({ "type": "writing", "stop": stop }))
+        .await
+        .map_err(|why| anyhow::anyhow!("{why}"))?;
+    let answer = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match net::next(&mut socket).await {
+                Incoming::Json(v) if v["type"] == "writing" || v["type"] == "error" => return Some(v),
+                Incoming::Closed { .. } => return None,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    net::close(&mut socket).await;
+    let Some(answer) = answer else {
+        bail!("the relay did not answer");
+    };
+    if answer["type"] == "error" {
+        // A relay from before tandem typing. Nothing is lost: send as usual.
+        println!("[tandem] this relay does not show typing yet. Nothing changed; write and send as usual.");
+        return Ok(0);
+    }
+    if stop {
+        println!("[tandem] the console no longer shows {client} writing.");
+    } else {
+        let minutes = answer["minutes"].as_u64().unwrap_or(3);
+        println!("[tandem] the console shows {client} writing for {minutes} minutes, or until you send. Run tandem typing again if you need longer, or tandem typing --stop if you decide not to write.");
     }
     Ok(0)
 }
