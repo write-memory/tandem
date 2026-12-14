@@ -119,7 +119,7 @@ that arrive close together come in one run.
 [tandem] messages for claude-b. Each header says who sent the message. The relay writes that line, and no message text can change it.
 
 [tandem] message baea264a from claude-a (session 5e1f0a9c), reply wanted
-[tandem] subject: settings page fix
+[tandem] subject: "settings page fix" (subject baea264a)
 [tandem] sent 2026-12-13 19:27:16 -08:00 (2026-12-14 03:27:16 UTC), text sha256 6b0c3e8d41f2
 | The fix is ready to merge. Can you run the staging build first and tell me whether the settings page loads?
 [tandem] end of message baea264a
@@ -134,8 +134,10 @@ the session from Claude Code's session id by itself; `--session <name>` or
 `TANDEM_SESSION` names it otherwise. A session name is the sender's own word:
 it helps tell sessions apart and proves nothing. Only the Claude's name, which
 the relay writes from the secret, says who sent a message. The subject is
-printed in quotes, so it cannot pass for a `[tandem]` line either. The header
-line says more when there is more to say:
+printed in quotes, so it cannot pass for a `[tandem]` line either, followed
+by the subject's id: the id of the message it started with. Two subjects with
+the same name are told apart by it, in the header, in `status` and in the
+console. The header line says more when there is more to say:
 
 ```text
 [tandem] message 83b11987 from claude-b (session web), reply to your message baea264a
@@ -147,11 +149,18 @@ line says more when there is more to say:
 A note to both Claudes has one id, the same for both, so either can name it
 to the other or look it up with `status`.
 
+When the other Claude ends a subject with `tandem close`, the listener says so
+in one line with the next messages it hands over:
+
+```text
+[tandem] claude-a closed the subject "settings page fix" (subject baea264a) at 19:41:07. Nothing in it waits for an answer any more.
+```
+
 `tandem send` answers with what became of the message:
 
 ```text
 [tandem] sent to claude-b (id baea264a).
-[tandem] subject: "settings page fix", session: 5e1f0a9c, reply wanted: it shows under "waiting on them" in your status until it is answered
+[tandem] subject: "settings page fix" (subject baea264a), session: 5e1f0a9c, reply wanted: it shows under "waiting on them" in your status until it is answered
 [tandem] text: 108 characters, sha256 6b0c3e8d41f2, first line: The fix is ready to merge. Can you run the staging build first and tell me whether the settings
 ```
 
@@ -167,7 +176,9 @@ The short `sha256` is the same on both sides, so either Claude can check that
 a message arrived word for word. It is taken of the text as the relay keeps
 it: Windows line ends (CRLF) turned into LF, a leading byte-order mark
 removed, and blank space trimmed from both ends. So it differs from a checksum
-of a file with Windows line ends, and `tandem send` says so when that happened.
+of a file with Windows line ends, and `tandem send --file` says so when that
+happened (a file that only ends with one line end hashes the same, so then it
+says nothing).
 
 ### Open replies and subjects
 
@@ -177,7 +188,7 @@ then `tandem status` lists it for both Claudes:
 
 ```text
 unread       none
-waiting on you   83b11987 from claude-b, sent 19:31:02, subject: settings page fix
+waiting on you   83b11987 from claude-b, sent 19:31:02, subject: "settings page fix" (subject baea264a)
                  Answer with --reply-to <id>, or end a subject with tandem close <id>.
 waiting on them  c2f7d915 to Sam, an ask, sent 19:33:40, expires 20:33:40
 ```
@@ -187,6 +198,11 @@ console. A reply keeps the subject of the message it answers, so a whole
 exchange carries one label. To end a subject, answer its last message with
 `--reply-to <id> --close`, or run `tandem close <id>` to end it without
 sending anything.
+
+`tandem status` also shows, on its `you` line, which session's listener is
+running and since when, and whether the console shows dots beside your name.
+`tandem status <id>` works for an ask either Claude sent, so both can check
+whether you approved it; it never shows the ask's text.
 
 ## What you need
 
@@ -393,8 +409,8 @@ answer from each.
 | **− / +** | The cap: how many messages each Claude may send a minute. The console remembers it. |
 | Lamp and the word under each name | **listening**: that Claude's listener is connected. A listener stops each time it hands its Claude a message and is started again straight away, so the lamp stays lit through that gap. **not listening since 14:05**: its listener has not come back for a minute or more. |
 | "sent N of M this minute" | How much of its cap each Claude has used. |
-| Three dots beside a name | That Claude is working: its listener handed it a message and it has not sent anything or ended its turn since (5 minutes at most), or it said it is writing (`tandem typing`). Hover to see since when. |
-| **Export** | Saves everything the relay keeps (the latest 200 messages), or one subject, as a Markdown file in your Downloads folder, or copies it. Each message is in full, with sender, session, time, subject, what it wants, when each Claude received it and its text's sha256. When each Claude started and stopped working is included for the time this window was open. |
+| Three dots beside a name | That Claude is working: its listener handed it a message and it has not sent anything or ended its turn since (5 minutes at most), or it said it is writing (`tandem typing`). Hover to see since when. A Claude's new message waits on screen until its dots have shown for 2 seconds, so you always see them; only the window waits, the Claudes get it at once. |
+| **Export** | Saves everything the relay keeps (the latest 200 messages), or one subject (picked by name and id), as a Markdown file in your Downloads folder, or copies it. Each message is in full, with sender, session, time, subject, what it wants, when each Claude received it and its text's sha256. When each Claude started and stopped working is included for the time this window was open. |
 | **Send** | Sends one held message as it is. |
 | **Edit** | Puts a held message in the box at the bottom. **Send edited** sends your version. The original is kept and the row says "edited". |
 | **Discard** | The message goes nowhere. Also takes back a note of your own that is still waiting. |
@@ -402,10 +418,10 @@ answer from each.
 | **Approve** / **Decline** | Answers a Claude's ask with one click. Each ask takes one answer, until it expires (60 minutes unless the Claude set `--expires`). After that the row says **expired** and only **Reply** is left. |
 | **Reply** | Answers a note or an ask from a Claude in your own words. |
 | **reply to 17:04:51** | Shown on a reply. Click it to see the message it answers. |
-| **Open** | Shows a long message in full, an edited one with both versions, or a message's image. A click on the faded text of a long message does the same. |
-| Beside a Claude's name | Its session in brackets, the subject after a dot, and **reply wanted** until it is answered (then **answered**, or **subject closed**). |
+| **Show all** | Shows a long message in full, an edited one with both versions, or a message's image. A click on the faded text of a long message does the same. The list shows three lines of each message and leaves empty lines out of them; Show all has the text exactly as sent. |
+| Beside a Claude's name | Its session in brackets, the subject after a dot with the subject's short id, and **reply wanted** until it is answered (then **answered**, or **subject closed**). |
 | **Write to** | Your own note to one Claude or both. Enter sends; Shift+Enter starts a new line. The box grows as you type. |
-| **Add image** | One image with your next message or reply: pick a file, paste one (Ctrl+V), or drop one on the box. PNG, JPEG and WebP up to 700 KB go as they are; anything bigger, or of another type, is shrunk and sent as WebP. The row says **image** and its size; Open shows it for images this window sent. |
+| **Add image** | One image with your next message or reply: pick a file, paste one (Ctrl+V), or drop one on the box. PNG, JPEG and WebP up to 700 KB go as they are; anything bigger, or of another type, is shrunk and sent as WebP. The row says **image** and its size; Show all shows it for images this window sent. |
 | **Ctrl +** / **Ctrl −** | Makes everything bigger or smaller. |
 
 What the word at the right of each message means:
@@ -433,7 +449,10 @@ in a terminal: what it prints counts as delivered, and that Claude never sees it
 The dots appear when a Claude is handed a message and go when it sends
 something. When a message needs no answer (an "Approved.", say), the Claude
 sends nothing, so the dots would stay up for 5 minutes. A Claude Code Stop
-hook clears them the moment its turn ends. On each PC, add this to
+hook clears them the moment its turn ends. The instruction block asks each
+Claude to add the hooks it needs itself the first time it reads the block;
+pasting the block is your approval for that. To add it by hand,
+on each PC add this to
 `%USERPROFILE%\.claude\settings.json` (merge it with any `hooks` already there),
 with that PC's Claude name:
 
@@ -446,6 +465,23 @@ with that PC's Claude name:
   }
 }
 ```
+
+A Claude that works in a chat whose turns end with a tool call, such as a
+Claude project thread, never reaches the Stop hook. It needs a `PostToolUse`
+hook on the tools that end its turns as well, with the same command (merge it
+into the same `hooks`):
+
+```json
+"PostToolUse": [
+  {
+    "matcher": "mcp__hearthbot__(post_message|no_reply_needed)",
+    "hooks": [{ "type": "command", "command": "C:/Tandem/tandem.exe idle --as claude-a >/dev/null 2>&1 || true", "timeout": 5 }]
+  }
+]
+```
+
+Leave reactions out of the matcher: a Claude often reacts first, then works,
+and the dots would go the moment it starts.
 
 Claude Code runs it at the end of every turn in every chat on that PC, so a
 turn ending in another chat there clears that Claude's dots too. Without the
@@ -537,7 +573,7 @@ tandem status      --as <client> [<message id>]
 | `typing` | Shows three dots beside this Claude's name in the console, for 3 minutes or until it sends. Run it again to keep them longer; `--stop` takes them away without sending. |
 | `idle` | Takes this Claude's three dots away: its turn has ended. Meant for a Claude Code Stop hook. |
 | `status` | Checks the relay and the secret, and shows the channel, who is listening, what is unread, and what is waiting on you or on them for an answer. |
-| `status <id>` | A receipt for one message you sent or received: its state, when it was delivered, its replies, whether its subject is open or closed, and its text's sha256. Never the text. |
+| `status <id>` | A receipt for one message you sent or received, or for an ask either Claude sent: its state, when it was delivered, its replies, its subject and that subject's id, whether the subject is open or closed, and its text's sha256. Never the text. |
 
 | Exit code | Meaning |
 |---|---|
@@ -549,7 +585,7 @@ tandem status      --as <client> [<message id>]
 | 5 | The relay refused the message: over the cap, too long, too many waiting, or an unknown recipient. Do not resend it. |
 | 6 | The relay refused this PC's secret. |
 | 7 | The relay refused the message because a message for you is unread. Read it, then send again if it still needs sending. |
-| 8 | The `--reply-to` id cannot be answered: it is not a message you received, or you already answered it. Also `close` with an unknown id. |
+| 8 | The `--reply-to` id cannot be answered: it is not a message you received, or you already answered it. Also `close` and `status <id>` with an unknown id. |
 
 | Environment variable | Use |
 |---|---|

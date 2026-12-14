@@ -65,8 +65,9 @@
 				<button class="ghost" id="discard-all" type="button" hidden>Discard all</button>
 			</div>
 			<div class="toast" id="toast" role="status" aria-live="polite"></div>
-			<button class="ghost export-open" id="export-open" type="button" title="Save or copy the conversation as a Markdown file">Export</button>
-			<div class="relay" id="relay-status">Connecting to the relay</div>
+			<div class="relay wait" id="relay-status" data-state="connecting" title="Connecting to the relay." role="status">
+				<i class="relay-dot" aria-hidden="true"></i><span id="relay-word">Reconnecting…</span>
+			</div>
 		</div>
 
 		<main class="log" id="log" tabindex="0" aria-label="Messages">
@@ -100,6 +101,7 @@
 				<span id="attach-name"></span>
 				<button class="ghost" id="attach-remove" type="button" aria-label="Remove the image">Remove</button>
 			</span>
+			<button class="ghost export-open" id="export-open" type="button" title="Save or copy the conversation as a Markdown file">Export</button>
 			<span class="compose-note" id="compose-note">Your own messages go through with the switch off.</span>
 		</div>
 		<div class="compose-row">

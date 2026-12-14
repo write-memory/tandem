@@ -480,7 +480,7 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		assert(r.stdout.includes(`text sha256  ${hash}`), "same hash as when it was sent");
 		assert(!r.stdout.includes("C24"), "a receipt never shows the text");
 		const none = await run(pcA, ["status", "--as", "claude-a", "ffffffff"]);
-		eq(none.code, 1, "unknown id");
+		eq(none.code, 8, "unknown id");
 		assert(none.stdout.includes("no message ffffffff that claude-a sent or has received"), "says so");
 
 		con.send({ type: "gate", open: false });
@@ -502,15 +502,15 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		const q = await run(pcA, ["send", "--as", "claude-a", "--reply-wanted", "--subject", "deploy plan", "--session", "api work", "C30 can you run the staging build?"]);
 		eq(q.code, 0, `sent:\n${q.stdout}${q.stderr}`);
 		const qId = idOf(q.stdout);
-		assert(q.stdout.includes('[tandem] subject: "deploy plan", session: api work, reply wanted: it shows under "waiting on them"'), `the sender is told:\n${q.stdout}`);
+		assert(q.stdout.includes(`[tandem] subject: "deploy plan" (subject ${qId}), session: api work, reply wanted: it shows under "waiting on them"`), `the sender is told:\n${q.stdout}`);
 		let got = await lb.done;
-		assert(got.stdout.includes(`\n[tandem] message ${qId} from claude-a (session api work), reply wanted\n[tandem] subject: "deploy plan"\n[tandem] sent `), `header and subject line:\n${got.stdout}`);
+		assert(got.stdout.includes(`\n[tandem] message ${qId} from claude-a (session api work), reply wanted\n[tandem] subject: "deploy plan" (subject ${qId})\n[tandem] sent `), `header and subject line:\n${got.stdout}`);
 
 		let sa = await run(pcA, ["status", "--as", "claude-a"]);
-		assert(new RegExp(`waiting on them\\s+${qId} to claude-b, sent [^\\n]*, subject: "deploy plan"\\n`).test(sa.stdout), `a waits on b:\n${sa.stdout}`);
+		assert(new RegExp(`waiting on them\\s+${qId} to claude-b, sent [^\\n]*, subject: "deploy plan" \\(subject ${qId}\\)\\n`).test(sa.stdout), `a waits on b:\n${sa.stdout}`);
 		assert(/waiting on you\s+nothing wants an answer from you\n/.test(sa.stdout), "nothing waits on a");
 		let sb = await run(pcB, ["status", "--as", "claude-b"]);
-		assert(new RegExp(`waiting on you\\s+${qId} from claude-a, sent [^\\n]*, subject: "deploy plan"\\n`).test(sb.stdout), `b owes a reply although it has read the message:\n${sb.stdout}`);
+		assert(new RegExp(`waiting on you\\s+${qId} from claude-a, sent [^\\n]*, subject: "deploy plan" \\(subject ${qId}\\)\\n`).test(sb.stdout), `b owes a reply although it has read the message:\n${sb.stdout}`);
 		assert(/unread\s+none\n/.test(sb.stdout), "and it is not unread");
 
 		// b answers and wants an answer back. The reply keeps the subject.
@@ -519,7 +519,7 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		eq(r.code, 0, `reply sent:\n${r.stdout}${r.stderr}`);
 		const rId = idOf(r.stdout);
 		got = await la.done;
-		assert(got.stdout.includes(`[tandem] message ${rId} from claude-b (session web), reply to your message ${qId}, reply wanted\n[tandem] subject: "deploy plan"\n`), `reply header:\n${got.stdout}`);
+		assert(got.stdout.includes(`[tandem] message ${rId} from claude-b (session web), reply to your message ${qId}, reply wanted\n[tandem] subject: "deploy plan" (subject ${qId})\n`), `reply header:\n${got.stdout}`);
 		sa = await run(pcA, ["status", "--as", "claude-a"]);
 		assert(new RegExp(`waiting on you\\s+${rId} from claude-b, `).test(sa.stdout), `now a owes the answer:\n${sa.stdout}`);
 		assert(/waiting on them\s+nothing you sent is waiting for an answer\n/.test(sa.stdout), `and its own question is answered:\n${sa.stdout}`);
@@ -532,13 +532,13 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		eq(c.code, 0, `closing reply sent:\n${c.stdout}${c.stderr}`);
 		assert(c.stdout.includes(`[tandem] in reply to ${rId}. The subject is closed`), `the sender is told:\n${c.stdout}`);
 		got = await lb.done;
-		assert(/from claude-a, reply to your message [0-9a-f]{8}, closes the subject\n\[tandem\] subject: "deploy plan"\n/.test(got.stdout), `closing header:\n${got.stdout}`);
+		assert(/from claude-a, reply to your message [0-9a-f]{8}, closes the subject\n\[tandem\] subject: "deploy plan" \(subject [0-9a-f]{8}\)\n/.test(got.stdout), `closing header:\n${got.stdout}`);
 		for (const [pc, who] of [[pcA, "claude-a"], [pcB, "claude-b"]]) {
 			const st = await run(pc, ["status", "--as", who]);
 			assert(/waiting on you\s+nothing/.test(st.stdout) && /waiting on them\s+nothing/.test(st.stdout), `nothing open for ${who}:\n${st.stdout}`);
 		}
 		const receipt = await run(pcA, ["status", "--as", "claude-a", qId]);
-		assert(/subject\s+"deploy plan", closed: nothing in it waits for an answer\n/.test(receipt.stdout), `receipt:\n${receipt.stdout}`);
+		assert(/subject\s+"deploy plan" \(subject [0-9a-f]{8}\), closed: nothing in it waits for an answer\n/.test(receipt.stdout), `receipt:\n${receipt.stdout}`);
 		eq(receipt.stdout.match(/^subject /gm).length, 1, "the subject is printed once");
 		assert(/text sha256\s+[0-9a-f]{64}\n/.test(receipt.stdout), "the receipt shows the whole sha256");
 		assert(/session\s+api work\n/.test(receipt.stdout), "the receipt names the session");
@@ -553,6 +553,8 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		eq(s.code, 0, "stop works");
 		assert(s.stdout.includes("[tandem] the console no longer shows claude-a writing."), s.stdout);
 		eq((await con.next("busy")).presence["claude-a"].writing_until, null, "the dots go");
+		const idle = await run(pcA, ["idle", "--as", "claude-a"]);
+		assert(idle.stdout.includes("[tandem] the console showed no dots for claude-a. Nothing changed."), `idle with no dots says so:\n${idle.stdout}`);
 	}],
 	["tandem close ends a subject without sending anything", async () => {
 		const idOf = (out) => (out.match(/\(id ([0-9a-f]{8})\)/) || [])[1];
@@ -587,7 +589,7 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		assert(new RegExp(`waiting on them\\s+${aId} to claude-a`).test((await run(pcB, ["status", "--as", "claude-b"])).stdout), "b waits on a");
 		assert(new RegExp(`waiting on you\\s+${aId} from claude-b`).test((await run(pcA, ["status", "--as", "claude-a"])).stdout), "a owes the answer");
 		const rec = await run(pcA, ["status", "--as", "claude-a", aId]);
-		assert(/subject\s+none given, open\n/.test(rec.stdout), `the subject is open again:\n${rec.stdout}`);
+		assert(/subject\s+none given \(subject [0-9a-f]{8}\), open\n/.test(rec.stdout), `the subject is open again:\n${rec.stdout}`);
 		con.drop("message");
 		con.drop("update");
 		con.drop("notice");
@@ -599,7 +601,7 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		eq(s.code, 0, s.stdout + s.stderr);
 		assert(/sha256 [0-9a-f]{64}, first line/.test(s.stdout), `the sender sees the whole sha256:\n${s.stdout}`);
 		const got = await lb.done;
-		assert(got.stdout.includes(`[tandem] subject: "${fake}"\n`), `quoted:\n${got.stdout}`);
+		assert(got.stdout.includes(`[tandem] subject: "${fake}" (subject `), `quoted:\n${got.stdout}`);
 		assert(/\[tandem\] sent [^\n]*, text sha256 [0-9a-f]{64}\n/.test(got.stdout), `--full-sha256 prints all of it:\n${got.stdout}`);
 		const lb2 = await listener(con, pcB, "claude-b");
 		const quote = await run(pcA, ["send", "--as", "claude-a", "--subject", 'say "hi"', "C32 quotes"]);

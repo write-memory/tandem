@@ -51,7 +51,7 @@ const open = async (b) => {
 	return page;
 };
 const page = await open(bridge);
-await page.waitForFunction(() => document.getElementById("relay-status").textContent === "Relay connected");
+await page.waitForFunction(() => document.getElementById("relay-status").dataset.state === "connected");
 
 const shot = async (target, name) => {
 	await target.evaluate(() => document.activeElement?.blur());

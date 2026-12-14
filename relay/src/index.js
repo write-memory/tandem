@@ -262,6 +262,9 @@ export class TandemRoom extends DurableObject {
 			// kind: 'writing' (tandem typing) or 'working' (it was just handed a message).
 			const writingColumns = this.sql.exec("PRAGMA table_info(writing)").toArray().map((c) => c.name);
 			if (!writingColumns.includes("kind")) this.sql.exec("ALTER TABLE writing ADD COLUMN kind TEXT");
+			// tell: 1 while the other Claude has not been told of a tandem close.
+			const closedColumns = this.sql.exec("PRAGMA table_info(closed)").toArray().map((c) => c.name);
+			if (!closedColumns.includes("tell")) this.sql.exec("ALTER TABLE closed ADD COLUMN tell INTEGER");
 			const listenerColumns = this.sql.exec("PRAGMA table_info(listeners)").toArray().map((c) => c.name);
 			if (!listenerColumns.includes("how")) this.sql.exec("ALTER TABLE listeners ADD COLUMN how TEXT");
 			// Rooms created before these columns existed.
@@ -642,6 +645,8 @@ export class TandemRoom extends DurableObject {
 			reply_wanted: row.reply_wanted === 1 || row.ask === 1,
 			closes: row.closes === 1,
 			thread: row.thread || row.id,
+			// The subject's id as the Claudes know it, to tell same-named subjects apart.
+			thread_id: this.publicOf(row.thread || row.id),
 			closed: this.isClosed(row.thread || row.id),
 			expires_at: row.expires_at ?? null,
 			ask_sha256: null,
@@ -763,6 +768,7 @@ export class TandemRoom extends DurableObject {
 			id: publicId(row),
 			at: row.created_at,
 			subject: row.subject ?? null,
+			thread: this.publicOf(row.thread || row.id),
 			...extra,
 		});
 		const onYou = this.sql
@@ -899,7 +905,12 @@ export class TandemRoom extends DurableObject {
 		const batch = firstImage === -1 ? ready : firstImage === 0 ? ready.slice(0, 1) : ready.slice(0, firstImage);
 		att.inflight = [...already, ...batch.map((row) => row.id)];
 		ws.serializeAttachment(att);
-		this.send(ws, { type: "deliver", operator: this.operatorName, messages: batch.map((row) => this.wireFor(row)) });
+		// Subjects the other Claude ended with tandem close since this one last heard.
+		const peer = this.peerOf(recipient);
+		const closes = this.sql.exec("SELECT thread, at FROM closed WHERE by = ? AND tell = 1 ORDER BY at", peer).toArray();
+		if (closes.length) this.sql.exec("UPDATE closed SET tell = 0 WHERE by = ? AND tell = 1", peer);
+		const closedByPeer = closes.map((c) => ({ thread: this.publicOf(c.thread), subject: this.row(c.thread)?.subject ?? null, by: peer, at: c.at }));
+		this.send(ws, { type: "deliver", operator: this.operatorName, messages: batch.map((row) => this.wireFor(row)), closed_by_peer: closedByPeer });
 	}
 
 	// ----------------------------------------------------------- Claude ----
@@ -931,7 +942,10 @@ export class TandemRoom extends DurableObject {
 	 */
 	async claudeLookup(ws, att, msg) {
 		const id = typeof msg.id === "string" ? msg.id.slice(0, 40) : "";
-		const visible = (row) => row && (row.sender === att.client || (row.recipient === att.client && row.state === "delivered"));
+		// An ask is a question for both Claudes' work, so the other Claude may
+		// read its state too (never its text, which a receipt does not carry).
+		const visible = (row) =>
+			row && (row.sender === att.client || (row.recipient === att.client && row.state === "delivered") || (row.ask === 1 && this.claudes.includes(row.sender)));
 		let row = this.rowFor(id, att.client);
 		if (!visible(row)) return this.send(ws, { type: "receipt", id, found: false });
 		const key = row.id;
@@ -961,6 +975,7 @@ export class TandemRoom extends DurableObject {
 			replies: this.sql.exec("SELECT * FROM messages WHERE reply_to = ? ORDER BY seq", row.id).toArray().map((r) => publicId(r)),
 			sha256,
 			subject: wire.subject,
+			thread: wire.thread,
 			session: wire.session,
 			reply_wanted: wire.reply_wanted,
 			closes: wire.closes,
@@ -1056,6 +1071,7 @@ export class TandemRoom extends DurableObject {
 			reply_to: replyTo ? publicId(original) : null,
 			sha256,
 			id: publicId(row),
+			thread: this.publicOf(row.thread || row.id),
 		});
 
 		// A note to the operator is for the console only: stored, shown, never delivered.
@@ -1109,6 +1125,7 @@ export class TandemRoom extends DurableObject {
 	 */
 	claudeWriting(ws, att, msg) {
 		const now = Date.now();
+		const before = this.writingOf(att.client, now);
 		if (msg.stop === true) {
 			this.sql.exec("DELETE FROM writing WHERE claude = ?", att.client);
 			this.tellBusy();
@@ -1116,7 +1133,7 @@ export class TandemRoom extends DurableObject {
 			this.busy(att.client, "writing", now + WRITING_MS, now);
 		}
 		const w = this.writingOf(att.client, now);
-		this.send(ws, { type: "writing", now, until: w.writing_until, minutes: WRITING_MS / 60_000 });
+		this.send(ws, { type: "writing", now, until: w.writing_until, minutes: WRITING_MS / 60_000, had: before.writing_kind });
 	}
 
 	/** Who is busy, for the console's three dots. Its own type, so it never reads as a switch change. */
@@ -1139,6 +1156,7 @@ export class TandemRoom extends DurableObject {
 		if (!visible) return this.send(ws, { type: "refused", reason: "not_found", id });
 		const thread = row.thread || row.id;
 		const fresh = this.close(thread, att.client);
+		if (fresh) this.sql.exec("UPDATE closed SET tell = 1 WHERE thread = ?", thread);
 		this.tellConsole({ type: "notice", kind: "closed", client: att.client, id: row.id, at: Date.now() });
 		this.send(ws, { type: "closed", id: publicId(row), thread: this.publicOf(thread), already: !fresh });
 	}
