@@ -59,7 +59,7 @@ const statusOf = (page, text) => row(page, text).locator(".status").textContent(
 const waitStatus = (page, text, status) =>
 	page.waitForFunction(([t, s]) => [...document.querySelectorAll(".msg")].some((r) => r.querySelector(".text").textContent.includes(t) && r.querySelector(".status").textContent === s), [text, status]);
 const visibleActs = (page, text) =>
-	row(page, text).evaluate((r) => [...r.querySelectorAll(".acts button")].filter((b) => getComputedStyle(b).visibility === "visible").map((b) => b.textContent));
+	row(page, text).evaluate((r) => [...r.querySelectorAll(".acts button")].filter((b) => getComputedStyle(b).display !== "none").map((b) => b.textContent));
 const shot = async (page, name) => OUT && (await sleep(300), await page.screenshot({ path: path.join(OUT, `${name}.png`) }));
 
 let page = await openPage();
@@ -490,6 +490,33 @@ await test("a Claude's message waits until its dots have shown long enough, then
 	await page.evaluate(() => (window.__tandemDotsMs = 0));
 	await row(page, "T26 no dots").locator(".act-discard").click();
 	await waitStatus(page, "T26 no dots", "discarded");
+});
+
+await test("messages show in the order they were sent, even when an earlier one waits for its dots", async () => {
+	// claude-a has been writing for a while, so its own message need not wait.
+	const c = await Client.connect("claude-a", "send");
+	await c.next("hello");
+	c.send({ type: "writing" });
+	await c.next("writing");
+	await c.close();
+	await page.evaluate(() => (window.__tandemDotsMs = 1500));
+	await sleep(1600);
+	await say("claude-b", "T26b which branch?");
+	await say("claude-a", "T26b main, as always");
+	eq(await row(page, "T26b main").count(), 0, "the later message waits behind the earlier one");
+	await row(page, "T26b main").waitFor();
+	const order = await page.evaluate(() => [...document.querySelectorAll(".msg .text")].map((t) => t.textContent).filter((t) => t.startsWith("T26b")));
+	eq(order.join(" | "), "T26b which branch? | T26b main, as always", "in the order they were sent");
+	await page.evaluate(() => (window.__tandemDotsMs = 0));
+	for (const t of ["T26b which branch?", "T26b main"]) {
+		await row(page, t).locator(".act-discard").click();
+		await waitStatus(page, t, "discarded");
+	}
+	const stop = await Client.connect("claude-a", "send");
+	await stop.next("hello");
+	stop.send({ type: "writing", stop: true });
+	await stop.next("writing");
+	await stop.close();
 });
 
 await test("a long message is clipped in the list and readable in full with Open", async () => {

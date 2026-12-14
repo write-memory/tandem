@@ -106,7 +106,7 @@ button:not(:disabled) { cursor: pointer; }
 /* Name, lamp, line, switch, line, lamp, name: all on one axis. The two ends
  * are the same width, so the switch sits in the exact middle. */
 .axis { display: flex; align-items: center; height: 40px; }
-.end { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 240px; min-width: 0; }
+.end { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; width: clamp(150px, 24vw, 240px); min-width: 0; }
 
 .name {
 	min-width: 0;
@@ -141,7 +141,7 @@ button:not(:disabled) { cursor: pointer; }
 	box-shadow: 0 0 0 3px rgba(47, 216, 150, .2), 0 0 14px rgba(47, 216, 150, .9);
 }
 
-.wire { position: relative; flex: 1; min-width: 200px; display: flex; align-items: center; height: 40px; margin: 0 10px; }
+.wire { position: relative; flex: 1; min-width: 170px; display: flex; align-items: center; height: 40px; margin: 0 10px; }
 
 .seg {
 	flex: 1;
@@ -220,7 +220,7 @@ button:not(:disabled) { cursor: pointer; }
 
 /* Under each name: whether that Claude is listening, and how much of its
  * per-minute allowance it has used. */
-.sub { display: flex; align-items: center; gap: 8px; font-size: var(--small); color: var(--smoke); white-space: nowrap; }
+.sub { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: var(--small); color: var(--smoke); white-space: nowrap; }
 .sub-b { justify-content: flex-end; }
 .sub .presence { min-width: 112px; }
 /* Three dots beside a Claude's name while it works on what it was handed. */
@@ -245,6 +245,7 @@ button:not(:disabled) { cursor: pointer; }
 .sub.full .bar i { background: var(--hold); }
 
 .cap { display: flex; align-items: center; justify-content: center; gap: 10px; font-size: var(--small); color: var(--ash); }
+.cap-text { white-space: nowrap; }
 .cap-text b { color: var(--paper); font-weight: 680; font-variant-numeric: tabular-nums; }
 .step {
 	width: 22px;
@@ -439,13 +440,10 @@ button:not(:disabled) { cursor: pointer; }
 }
 .from .re:not(:disabled):hover { color: var(--paper); }
 .from .re:disabled { text-decoration: none; }
-.acts { flex: none; display: flex; justify-content: flex-end; gap: 5px; width: 256px; }
-/* Your own notes only ever have Discard and Open, so their header has more room. */
-.msg.lane-op .acts { width: 124px; }
-/* A delivered or discarded row has no buttons left, so its header gets the room. */
-.msg.is-received:not(.clipped):not(.is-edited):not(.has-image) .acts,
-.msg.is-discarded:not(.clipped):not(.is-edited):not(.has-image) .acts { width: 0; }
-.acts button { height: 22px; padding: 0 10px; border-radius: 11px; visibility: hidden; }
+/* Only the buttons a row has right now take up room, and they sit right
+ * beside its status, so none float in the middle of the header. */
+.acts { flex: none; display: flex; justify-content: flex-end; gap: 5px; }
+.acts button { height: 22px; padding: 0 10px; border-radius: 11px; display: none; }
 .acts .ghost { border-color: rgba(255, 255, 255, .55); }
 .acts .act-discard:not(:disabled):hover,
 .acts .act-decline:not(:disabled):hover { border-color: var(--fault); color: var(--fault); }
@@ -457,10 +455,9 @@ button:not(:disabled) { cursor: pointer; }
 .msg.can-answer .acts .act-decline,
 .msg.is-note .acts .act-reply,
 .msg.is-edited .acts .act-open,
-.msg.clipped .acts .act-open { visibility: visible; }
+.msg.clipped .acts .act-open { display: inline-block; }
 .status {
 	flex: none;
-	width: 108px;
 	text-align: right;
 	font-weight: 640;
 	white-space: nowrap;
@@ -549,7 +546,7 @@ button:not(:disabled) { cursor: pointer; }
 .compose-title { white-space: nowrap; font-weight: 560; color: var(--paper); }
 .compose.editing .compose-title,
 .compose.replying .compose-title { color: var(--hold); font-weight: 640; }
-.targets { display: flex; border: 1.5px solid var(--edge); border-radius: 14px; padding: 2px; }
+.targets { flex: none; display: flex; border: 1.5px solid var(--edge); border-radius: 14px; padding: 2px; }
 .targets button {
 	height: 21px;
 	padding: 0 11px;
@@ -559,12 +556,13 @@ button:not(:disabled) { cursor: pointer; }
 	font-size: 12px;
 	font-weight: 620;
 	color: var(--ash);
+	white-space: nowrap;
 }
 .targets button:empty { display: none; }
 .targets button[aria-checked="true"] { background: var(--paper); color: var(--void); }
 .compose.editing .targets,
 .compose.replying .targets { visibility: hidden; }
-.compose-note { margin-left: auto; color: var(--smoke); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.compose-note { min-width: 0; margin-left: auto; color: var(--smoke); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .compose-row { display: flex; align-items: stretch; gap: 10px; }
 textarea {
 	flex: 1;
@@ -587,11 +585,12 @@ textarea:disabled { opacity: .5; }
 .attach { display: inline-flex; align-items: center; gap: 8px; min-width: 0; color: var(--paper); }
 .attach[hidden] { display: none; }
 .attach img { height: 22px; max-width: 44px; object-fit: cover; border-radius: 4px; border: 1px solid var(--frame); }
+.add-image, .compose-head .export-open { flex: none; }
 .add-image, .compose-head .export-open, .attach button { height: 22px; padding: 0 10px; border-radius: 11px; font-size: 12px; }
 .compose.dropping textarea { border-color: var(--hold); }
 .from .img { font-weight: 560; font-stretch: 100%; color: var(--paper); margin-left: .7em; }
 .from .img::before { content: "· "; color: var(--ash); font-weight: 460; }
-.msg.has-image .acts .act-open { visibility: visible; }
+.msg.has-image .acts .act-open { display: inline-block; }
 .reader-body img { display: block; max-width: 100%; margin: 0 0 12px; border-radius: 6px; }
 .reader-body .img-note { margin: 0 0 12px; color: var(--ash); }
 .compose-actions { display: flex; flex-direction: column; justify-content: flex-end; gap: 6px; width: 112px; }
@@ -635,3 +634,17 @@ textarea:disabled { opacity: .5; }
 .export-actions { display: flex; align-items: center; gap: 10px; margin-top: 14px; }
 .export-actions button { height: 30px; padding: 0 16px; border-radius: 15px; }
 .export-actions #export-done { margin: 0; }
+
+/* ------------------------------------------------------ narrow window ---- */
+
+/* A narrow window keeps everything on one line: the per-minute bars and the
+ * hint above the box go first, then "this minute" shortens to the count. */
+@media (max-width: 900px) {
+	.sub .bar { display: none; }
+	.sub .presence { min-width: 0; }
+	.compose-note { display: none; }
+}
+@media (max-width: 760px) {
+	.sub .count { overflow: hidden; text-overflow: ellipsis; }
+	.under { column-gap: 8px; }
+}

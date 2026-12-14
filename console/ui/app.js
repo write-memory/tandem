@@ -150,52 +150,67 @@
 	 * until the dots have shown for DOTS_MS, so a person can see them. The
 	 * Claude it went to shows no dots until it is on screen. Only this window waits: delivery,
 	 * times and receipts are untouched, and the row shows the real send time.
+	 *
+	 * Waiting messages form one queue in the order they arrived, and a Claude's
+	 * message that arrives while another waits joins the end of it. So a reply
+	 * never shows above the message it answers, and the order on screen is
+	 * always the order they were sent.
 	 */
 	const DOTS_MS = 2_000;
 	const pending = new Map(); // message id -> the newest copy, until it is shown
 	const dotsShown = new Map(); // claude -> presence-like entry while its dots are held up
-	const dotsWait = new Map(); // claude -> { ids, timer }
+	const queue = []; // { id, claude, ready } in arrival order
+	let queueTimer = 0;
 	function holdForDots(message) {
 		const claude = message.from;
 		if (isOperator(claude) || ![state.names.a, state.names.b].includes(claude)) return false;
 		const ms = window.__tandemDotsMs ?? DOTS_MS;
-		if (ms <= 0 || state.messages.has(message.id)) return false;
+		if (state.messages.has(message.id) || pending.has(message.id)) return false;
 		const now = Date.now();
-		const wait = dotsWait.get(claude);
-		if (wait) {
-			// Its dots are already being held up: this one joins the queue.
-			wait.ids.push(message.id);
-			pending.set(message.id, message);
-			return true;
+		let ready = now;
+		if (ms > 0) {
+			const shown = dotsShown.get(claude);
+			const p = state.presence[claude];
+			const live = p?.writing_until && p.writing_until + state.skew > now;
+			const since = shown ? shown.writing_since + state.skew : live ? Math.min(now, p.writing_since + state.skew) : now;
+			ready = Math.max(now, since + ms);
+			if (!shown && ready > now) dotsShown.set(claude, { writing_since: since - state.skew, writing_until: ready - state.skew, writing_kind: live ? p.writing_kind || "writing" : "writing" });
 		}
-		const p = state.presence[claude];
-		const live = p?.writing_until && p.writing_until + state.skew > now;
-		const since = live ? Math.min(now, p.writing_since + state.skew) : now;
-		if (now - since >= ms) return false;
-		dotsShown.set(claude, { writing_since: since - state.skew, writing_until: since - state.skew + ms, writing_kind: live ? p.writing_kind || "writing" : "writing" });
+		if (ready <= now && !queue.length) return false;
+		if (!dotsShown.has(claude)) dotsShown.set(claude, { writing_since: now - state.skew, writing_until: ready - state.skew, writing_kind: "writing" });
 		pending.set(message.id, message);
-		const ids = [message.id];
-		const timer = setTimeout(() => {
-			dotsWait.delete(claude);
-			dotsShown.delete(claude);
-			for (const id of ids) {
-				const m = pending.get(id);
-				pending.delete(id);
-				if (m) showMessage(m);
-			}
-			renderTyping();
-		}, since + ms - now);
-		dotsWait.set(claude, { ids, timer });
-		renderTyping();
+		queue.push({ id: message.id, claude, ready });
+		flushQueue();
 		return true;
+	}
+	function flushQueue() {
+		clearTimeout(queueTimer);
+		const now = Date.now();
+		while (queue.length && queue[0].ready <= now) {
+			const { id, claude } = queue.shift();
+			const m = pending.get(id);
+			pending.delete(id);
+			if (!queue.some((q) => q.claude === claude)) dotsShown.delete(claude);
+			if (m) showMessage(m);
+		}
+		// A Claude whose message waits behind another keeps its dots up till it shows.
+		for (const q of queue) {
+			const shown = dotsShown.get(q.claude);
+			if (shown && shown.writing_until + state.skew < now + 50) shown.writing_until = now + 60_000 - state.skew;
+		}
+		if (queue.length) queueTimer = setTimeout(flushQueue, queue[0].ready - now);
+		renderTyping();
+	}
+	function clearQueue() {
+		clearTimeout(queueTimer);
+		queue.length = 0;
+		dotsShown.clear();
+		pending.clear();
 	}
 
 	function onHello(m) {
 		// The relay sends everything again, so nothing waits any more.
-		for (const wait of dotsWait.values()) clearTimeout(wait.timer);
-		dotsWait.clear();
-		dotsShown.clear();
-		pending.clear();
+		clearQueue();
 		state.online = true;
 		if (m.names) applyNames(m.names);
 		state.gate = m.gate;
@@ -952,6 +967,12 @@
 		ui.log.append(row);
 		state.rows.set(m.id, row);
 		ui.empty.hidden = true;
+		// A reply that showed first names this message now that it is here.
+		for (const re of ui.log.querySelectorAll(`.re[data-ref="${CSS.escape(m.id)}"]:disabled`)) {
+			re.textContent = `reply to ${clock.format(new Date(m.at))}`;
+			re.title = m.text.split("\n")[0].slice(0, 200);
+			re.disabled = false;
+		}
 		paintRow(m);
 		// The message this one answers may no longer want a reply.
 		if (m.reply_to && state.messages.has(m.reply_to)) paintRow(state.messages.get(m.reply_to));
@@ -1050,6 +1071,8 @@
 	}
 
 	function renderHeld() {
+		// Nothing to export until there is a message.
+		$("export-open").disabled = !state.messages.size;
 		let held = 0;
 		let queued = 0;
 		let asks = 0;
@@ -1181,6 +1204,8 @@
 		const answering = state.replying ? state.messages.get(state.replying) : null;
 		// No names until the relay has said hello, so nobody to pick yet.
 		ui.targets.hidden = !state.names.a;
+		ui.composeTitle.hidden = !state.names.a;
+		ui.composeNote.hidden = !state.names.a;
 		ui.compose.classList.toggle("editing", !!m);
 		ui.compose.classList.toggle("replying", !!answering);
 		ui.cancelEdit.hidden = !m && !answering;
