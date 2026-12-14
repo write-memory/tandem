@@ -518,7 +518,7 @@ await test("a short drop puts the switch back on and says so; a long one leaves 
 		await page.waitForSelector(".channel.open");
 	}
 	bridge.drop(0);
-	await page.waitForFunction(() => document.querySelector(".switch-note")?.textContent.includes("went off"));
+	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.includes("went off")));
 	await connected(page);
 	await page.waitForSelector(".channel.open");
 	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.includes("back on")));
@@ -533,10 +533,16 @@ await test("a short drop puts the switch back on and says so; a long one leaves 
 	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.includes("stays off")), null, { timeout: 15000 });
 	await connected(page);
 	eq(await page.getAttribute("#switch", "aria-checked"), "false", "the switch stays off");
-	eq(await page.locator(".switch-note").count(), 4, "every line about the switch is still in the log after two reconnects");
+	const lines = await page.locator(".switch-note").allTextContents();
+	eq(lines.filter((t) => /went off|back on|stays off/.test(t)).length, 4, "every line about the drops is still in the log after two reconnects");
+	assert(lines.some((t) => t.startsWith("You turned the switch off")), "turning it off by hand is in the log too");
 	await page.evaluate(() => delete window.__tandemRestoreMs);
 	await page.click("#switch");
 	await page.waitForSelector(".channel.open");
+	eq(await page.evaluate(() => document.activeElement?.id === "switch"), false, "the click leaves no focus on the switch");
+	await page.keyboard.press("Space");
+	await sleep(300);
+	eq(await page.getAttribute("#switch", "aria-checked"), "true", "a Space typed after clicking the switch does not flip it");
 });
 
 await test("closing the window stops forwarding; reopening shows the history with the switch off", async () => {

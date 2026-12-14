@@ -67,6 +67,7 @@
 		lastDay: "",
 		// When the link dropped with the switch on, so a quick reconnect can turn it back on.
 		droppedOpenAt: 0,
+		turnedOff: false, // the last switch click was to turn it off
 		// Lines about the switch, kept through reconnects: { at, text }.
 		switchNotes: [],
 	};
@@ -87,6 +88,12 @@
 			case "hello":
 				return onHello(m);
 			case "state":
+				// Say why whenever the switch goes off, so it never just happens.
+				if (state.gate.open && !m.gate.open) {
+					const at = clock.format(new Date());
+					switchNote(state.turnedOff ? `You turned the switch off at ${at}.` : `The relay turned the switch off at ${at}.`);
+				}
+				state.turnedOff = false;
 				state.gate = m.gate;
 				state.presence = m.presence;
 				if (m.now) state.skew = Date.now() - m.now;
@@ -730,9 +737,14 @@
 		setTimeout(() => row.classList.remove("flash"), 1400);
 	}
 
-	ui.sw.addEventListener("click", () => {
+	ui.sw.addEventListener("click", (event) => {
 		if (!state.online) return;
+		state.turnedOff = state.gate.open;
 		send({ type: "gate", open: !state.gate.open });
+		// A mouse click leaves focus on the switch, where a later Space or Enter typed
+		// for something else would flip it. Move focus away; the keyboard can still
+		// reach it with Tab.
+		if (event.detail > 0) ui.sw.blur();
 	});
 	ui.capDown.addEventListener("click", () => setCap(state.gate.limit - 1));
 	ui.capUp.addEventListener("click", () => setCap(state.gate.limit + 1));
