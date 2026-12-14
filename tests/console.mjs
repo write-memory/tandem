@@ -442,7 +442,7 @@ await test("tags such as <b> show as the characters typed, and a very long line 
 	await row(page, "T25 xxxx").waitFor();
 	const fit = await row(page, "T25 xxxx").locator(".text").evaluate((t) => [t.scrollWidth, t.clientWidth]);
 	assert(fit[0] <= fit[1], `the long line wraps: ${fit[0]} <= ${fit[1]}`);
-	assert(await row(page, "T25 xxxx").evaluate((r) => r.classList.contains("clipped")), "past 16 lines it is clipped, with Open");
+	assert(await row(page, "T25 xxxx").evaluate((r) => r.classList.contains("clipped")), "past 5 lines it is clipped, with Open");
 	await shot(page, "ui-25-markup-and-long-line");
 	await row(page, "T25 xxxx").locator(".act-open").click();
 	const reader = await page.evaluate(() => {
@@ -476,6 +476,23 @@ await test("a long message is clipped in the list and readable in full with Open
 	await page.keyboard.press("Escape");
 	await row(page, "T16 line 1").locator(".act-discard").click();
 	await waitStatus(page, "T16 line 1", "discarded");
+});
+
+await test("blocks stop at five lines: five fit, six are clipped, and a click on the text opens it", async () => {
+	const lines = (tag, n) => Array.from({ length: n }, (_, i) => `${tag} line ${i + 1}`).join("\n");
+	await say("claude-a", lines("T16a", 5));
+	await say("claude-a", lines("T16b", 6));
+	await row(page, "T16a line 1").waitFor();
+	await row(page, "T16b line 1").waitFor();
+	eq(await row(page, "T16a line 1").evaluate((r) => r.classList.contains("clipped")), false, "five lines fit");
+	eq(await row(page, "T16b line 1").evaluate((r) => r.classList.contains("clipped")), true, "six lines are clipped");
+	await row(page, "T16a line 1").locator(".text").click();
+	eq(await page.evaluate(() => document.querySelector("#reader").open), false, "a click on a block that fits opens nothing");
+	await row(page, "T16b line 1").locator(".text").click();
+	assert((await page.textContent("#reader-body")).includes("T16b line 6"), "the click opened it in full");
+	await page.keyboard.press("Escape");
+	for (const t of ["T16a line 1", "T16b line 1"]) await row(page, t).locator(".act-discard").click();
+	await waitStatus(page, "T16b line 1", "discarded");
 });
 
 await test("message text is shown as text, never run as markup", async () => {

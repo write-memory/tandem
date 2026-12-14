@@ -460,7 +460,8 @@ button:not(:disabled) { cursor: pointer; }
  * the new text is drawn inside that same box, so the row keeps its height. */
 .body {
 	position: relative;
-	max-height: calc(var(--body) * var(--lh) * 16);
+	/* Five lines; anything longer fades out and opens in full with a click or Open. */
+	max-height: calc(var(--body) * var(--lh) * 5);
 	overflow: hidden;
 	user-select: text;
 	cursor: text;
@@ -469,11 +470,12 @@ button:not(:disabled) { cursor: pointer; }
 .sizer { visibility: hidden; }
 .text { position: absolute; inset: 0; overflow: hidden; }
 .msg.is-discarded .text { color: var(--smoke); }
+.msg.clipped .body { cursor: pointer; }
 .msg.clipped .body::after {
 	content: "";
 	position: absolute;
 	inset: auto 0 0 0;
-	height: calc(var(--body) * var(--lh) * 2.2);
+	height: calc(var(--body) * var(--lh) * 1.4);
 	background: linear-gradient(transparent, var(--tint) 92%);
 	pointer-events: none;
 }
