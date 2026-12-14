@@ -73,8 +73,17 @@ export async function startBridge({ port, relay, secret, pref = null, passphrase
 	});
 	const wss = new WebSocketServer({ server, path: "/bridge" });
 
+	// Test hook: cut every page's relay connection, as a network drop would, and keep
+	// it from coming back for holdMs.
+	const droppers = new Set();
 	wss.on("connection", (page) => {
 		let link = null; // relay socket
+		let holdUntil = 0;
+		const dropper = (holdMs) => {
+			holdUntil = Date.now() + holdMs;
+			if (link) link.close();
+		};
+		droppers.add(dropper);
 		let pinger = null;
 		let stopped = false;
 		let unlocked = false;
@@ -89,6 +98,10 @@ export async function startBridge({ port, relay, secret, pref = null, passphrase
 		const connect = () => {
 			clearTimeout(retryTimer);
 			if (stopped) return;
+			if (Date.now() < holdUntil) {
+				retryTimer = setTimeout(connect, holdUntil - Date.now());
+				return;
+			}
 			setState("connecting");
 			if (!state.secret) {
 				setState("setup", "no secret for console on this PC yet. Run: tandem init --as console --relay <address>");
@@ -167,6 +180,7 @@ export async function startBridge({ port, relay, secret, pref = null, passphrase
 
 		// Closing the page is closing the window: the relay connection goes with it.
 		page.on("close", () => {
+			droppers.delete(dropper);
 			stopped = true;
 			clearTimeout(retryTimer);
 			clearInterval(pinger);
@@ -179,6 +193,9 @@ export async function startBridge({ port, relay, secret, pref = null, passphrase
 		url: `http://127.0.0.1:${port}/index.html`,
 		bridgeUrl: `ws://127.0.0.1:${port}/bridge`,
 		state,
+		drop: (holdMs = 0) => {
+			for (const d of droppers) d(holdMs);
+		},
 		close: () =>
 			new Promise((resolve) => {
 				for (const c of wss.clients) c.terminate();

@@ -65,7 +65,11 @@
 		replying: null, // id of the message a reply is being written to
 		skew: 0, // this PC's clock minus the relay's, in ms
 		lastDay: "",
-		wasOpen: false,
+		// When the link dropped with the switch on, so a quick reconnect can turn it back on.
+		droppedOpenAt: 0,
+		turnedOff: false, // the last switch click was to turn it off
+		// Lines about the switch, kept through reconnects: { at, text }.
+		switchNotes: [],
 	};
 
 	const clock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
@@ -84,6 +88,12 @@
 			case "hello":
 				return onHello(m);
 			case "state":
+				// Say why whenever the switch goes off, so it never just happens.
+				if (state.gate.open && !m.gate.open) {
+					const at = clock.format(new Date());
+					switchNote(state.turnedOff ? `You turned the switch off at ${at}.` : `The relay turned the switch off at ${at}.`);
+				}
+				state.turnedOff = false;
 				state.gate = m.gate;
 				state.presence = m.presence;
 				if (m.now) state.skew = Date.now() - m.now;
@@ -124,6 +134,7 @@
 		state.lastDay = "";
 		leaveCompose();
 		for (const message of m.history) addMessage(message, false);
+		for (const n of state.switchNotes) placeNote(n);
 		renderChannel();
 		renderHeld();
 		renderMeters();
@@ -131,8 +142,46 @@
 
 		// The relay starts every console connection at its default cap.
 		if (state.pref && state.pref !== m.gate.limit) send({ type: "limit", per_minute: state.pref });
-		if (state.wasOpen) toast("Reconnected. The switch is off again.");
-		state.wasOpen = false;
+		// A new connection starts with the switch off. If the link was down only briefly
+		// in this same window, put the switch back the way it was. A console opened
+		// fresh never gets here with droppedOpenAt set, so it always starts off.
+		if (state.droppedOpenAt) {
+			const now = Date.now();
+			const away = now - state.droppedOpenAt;
+			state.droppedOpenAt = 0;
+			if (away <= restoreWithinMs()) {
+				if (!m.gate.open) send({ type: "gate", open: true });
+				switchNote(`Reconnected at ${clock.format(new Date(now))}, ${seconds(away)} later. The switch is back on.`);
+			} else {
+				switchNote(`Reconnected at ${clock.format(new Date(now))}, ${minutes(away)} later. The switch stays off because the connection was down for more than a minute. Turn it on when you are ready.`);
+			}
+		}
+	}
+
+	// The tests shorten this to check the other case without waiting a minute.
+	const restoreWithinMs = () => window.__tandemRestoreMs ?? 60_000;
+	const seconds = (ms) => `${Math.max(1, Math.round(ms / 1000))} s`;
+	const minutes = (ms) => (ms < 120_000 ? `${seconds(ms)}` : `${Math.round(ms / 60_000)} min`);
+
+	/** A line about the switch that stays in the log, even through reconnects. */
+	function switchNote(text) {
+		const n = { at: Date.now(), text };
+		state.switchNotes.push(n);
+		if (state.switchNotes.length > 50) state.switchNotes.shift();
+		const stick = nearEnd();
+		placeNote(n);
+		ui.empty.hidden = true;
+		if (stick) scrollToEnd();
+	}
+
+	/** Put a switch line among the messages by its time. */
+	function placeNote(n) {
+		const note = document.createElement("p");
+		note.className = "note switch-note";
+		note.textContent = n.text;
+		const later = [...ui.log.querySelectorAll(".msg")].find((row) => (state.messages.get(row.dataset.id)?.at ?? 0) + state.skew > n.at);
+		if (later) ui.log.insertBefore(note, later);
+		else ui.log.append(note);
 	}
 
 	function onUpdate(message) {
@@ -197,7 +246,14 @@
 		const was = state.online;
 		state.link = link.state;
 		if (link.state !== "connected") {
-			if (was && state.gate.open) state.wasOpen = true;
+			// Only a dropped connection is restored. Another console taking over, a refused
+			// secret or a lock is not: those need you.
+			if (was && state.gate.open) {
+				const dropped = link.state === "offline" || link.state === "connecting";
+				if (dropped) state.droppedOpenAt = Date.now();
+				const why = dropped ? "the connection to the relay dropped" : "the console stopped talking to the relay";
+				switchNote(`The switch went off at ${clock.format(new Date())} because ${why}.${dropped ? " It comes back on if the console reconnects within a minute." : ""}`);
+			}
 			state.online = false;
 			state.gate = { console: false, open: false, limit: state.gate.limit };
 			state.presence = {};
@@ -681,9 +737,14 @@
 		setTimeout(() => row.classList.remove("flash"), 1400);
 	}
 
-	ui.sw.addEventListener("click", () => {
+	ui.sw.addEventListener("click", (event) => {
 		if (!state.online) return;
+		state.turnedOff = state.gate.open;
 		send({ type: "gate", open: !state.gate.open });
+		// A mouse click leaves focus on the switch, where a later Space or Enter typed
+		// for something else would flip it. Move focus away; the keyboard can still
+		// reach it with Tab.
+		if (event.detail > 0) ui.sw.blur();
 	});
 	ui.capDown.addEventListener("click", () => setCap(state.gate.limit - 1));
 	ui.capUp.addEventListener("click", () => setCap(state.gate.limit + 1));
