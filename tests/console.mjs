@@ -47,7 +47,7 @@ async function openPage(b = bridge) {
 	await page.addInitScript(watchHeights);
 	// Most tests close a listener and expect the lamp to go out at once; the
 	// one that checks the steady lamp through a handover sets this itself.
-	await page.addInitScript(() => (window.__tandemSteadyMs = 0));
+	await page.addInitScript(() => ((window.__tandemSteadyMs = 0), (window.__tandemDotsMs = 0)));
 	await page.addInitScript(fakeTauri, b.bridgeUrl);
 	await page.goto(b.url);
 	return page;
@@ -474,6 +474,21 @@ await test("after a delivery the lamp stays lit while the listener is started ag
 	await page.evaluate(() => (window.__tandemSteadyMs = 0));
 	listenerB = await Client.connect("claude-b", "listen");
 	await page.waitForSelector(".end-b.listening");
+});
+
+await test("a Claude's message waits until its dots have shown long enough, then appears with its real time", async () => {
+	await page.evaluate(() => (window.__tandemDotsMs = 1500));
+	const t0 = Date.now();
+	await say("claude-b", "T26 no dots before this");
+	await page.waitForSelector(".end-b .typing:not([hidden])", { timeout: 1000 });
+	eq(await row(page, "T26 no dots").count(), 0, "the message is not shown while the dots show");
+	eq(await page.locator(".end-a .typing:not([hidden])").count(), 0, "and the Claude it went to shows no dots yet");
+	await row(page, "T26 no dots").waitFor();
+	assert(Date.now() - t0 >= 1300, `it appeared after the dots had shown: ${Date.now() - t0} ms`);
+	await page.waitForSelector(".end-b .typing[hidden]", { state: "attached" });
+	await page.evaluate(() => (window.__tandemDotsMs = 0));
+	await row(page, "T26 no dots").locator(".act-discard").click();
+	await waitStatus(page, "T26 no dots", "discarded");
 });
 
 await test("a long message is clipped in the list and readable in full with Open", async () => {

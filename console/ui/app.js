@@ -121,13 +121,13 @@
 				renderTyping();
 				return;
 			case "message":
-				addMessage(m.message, true);
-				renderHeld();
-				renderMeters();
-				return;
+				if (holdForDots(m.message)) return;
+				return showMessage(m.message);
 			case "update":
+				if (pending.has(m.message.id)) return void pending.set(m.message.id, m.message);
 				return onUpdate(m.message);
 			case "trimmed":
+				for (const id of m.ids) pending.delete(id);
 				for (const id of m.ids) removeMessage(id);
 				return;
 			case "notice":
@@ -137,7 +137,64 @@
 		}
 	}
 
+	function showMessage(message) {
+		addMessage(message, true);
+		renderHeld();
+		renderMeters();
+	}
+
+	/**
+	 * A Claude's message often arrives a moment after its dots go up, or with
+	 * no dots at all, so the dots would only flash. Its message waits on screen
+	 * until the dots have shown for DOTS_MS, so a person can see them. The
+	 * Claude it went to shows no dots until it is on screen. Only this window waits: delivery,
+	 * times and receipts are untouched, and the row shows the real send time.
+	 */
+	const DOTS_MS = 2_000;
+	const pending = new Map(); // message id -> the newest copy, until it is shown
+	const dotsShown = new Map(); // claude -> presence-like entry while its dots are held up
+	const dotsWait = new Map(); // claude -> { ids, timer }
+	function holdForDots(message) {
+		const claude = message.from;
+		if (isOperator(claude) || ![state.names.a, state.names.b].includes(claude)) return false;
+		const ms = window.__tandemDotsMs ?? DOTS_MS;
+		if (ms <= 0 || state.messages.has(message.id)) return false;
+		const now = Date.now();
+		const wait = dotsWait.get(claude);
+		if (wait) {
+			// Its dots are already being held up: this one joins the queue.
+			wait.ids.push(message.id);
+			pending.set(message.id, message);
+			return true;
+		}
+		const p = state.presence[claude];
+		const live = p?.writing_until && p.writing_until + state.skew > now;
+		const since = live ? Math.min(now, p.writing_since + state.skew) : now;
+		if (now - since >= ms) return false;
+		dotsShown.set(claude, { writing_since: since - state.skew, writing_until: since - state.skew + ms, writing_kind: live ? p.writing_kind || "writing" : "writing" });
+		pending.set(message.id, message);
+		const ids = [message.id];
+		const timer = setTimeout(() => {
+			dotsWait.delete(claude);
+			dotsShown.delete(claude);
+			for (const id of ids) {
+				const m = pending.get(id);
+				pending.delete(id);
+				if (m) showMessage(m);
+			}
+			renderTyping();
+		}, since + ms - now);
+		dotsWait.set(claude, { ids, timer });
+		renderTyping();
+		return true;
+	}
+
 	function onHello(m) {
+		// The relay sends everything again, so nothing waits any more.
+		for (const wait of dotsWait.values()) clearTimeout(wait.timer);
+		dotsWait.clear();
+		dotsShown.clear();
+		pending.clear();
 		state.online = true;
 		if (m.names) applyNames(m.names);
 		state.gate = m.gate;
@@ -464,6 +521,10 @@
 	 * keeps that for a few minutes at most.
 	 */
 	function busyOf(claude) {
+		const shown = dotsShown.get(claude);
+		if (shown) return shown;
+		// The message it was handed is not on screen yet, so neither are its dots.
+		for (const m of pending.values()) if (m.to === claude || m.also_to === claude) return null;
 		const p = state.presence[claude];
 		if (!p?.writing_until) return null;
 		return p.writing_until + state.skew > Date.now() ? p : null;
