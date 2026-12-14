@@ -1028,7 +1028,7 @@
 	}
 
 	/**
-	 * The list shows three lines of a message. Empty lines would use them up
+	 * The list shows five lines of a message. Empty lines would use them up
 	 * and make a long message look complete, so the list leaves them out.
 	 * Show all, and the export, have the text exactly as sent.
 	 */
@@ -1042,6 +1042,13 @@
 		const sizer = row.querySelector(".sizer");
 		const room = body.clientHeight + 1;
 		row.classList.toggle("clipped", text.scrollHeight > room || sizer.scrollHeight > room);
+		atEnd(row);
+	}
+
+	/** Whether a long message has been scrolled to its last line, so its fade can go. */
+	function atEnd(row) {
+		const text = row.querySelector(".text");
+		row.classList.toggle("at-end", text.scrollTop + text.clientHeight >= text.scrollHeight - 2);
 	}
 
 	function relabelAll() {
@@ -1099,16 +1106,14 @@
 
 	// -------------------------------------------------------- actions ----
 
+	// A long message scrolls inside its box; its fade goes at the end.
+	ui.log.addEventListener("scroll", (event) => {
+		if (event.target.classList?.contains("text")) atEnd(event.target.closest(".msg"));
+	}, true);
+
 	ui.log.addEventListener("click", (event) => {
 		const re = event.target.closest(".re");
 		if (re) return showRow(re.dataset.ref);
-		// A click on the text of a clipped row opens it in full, like Open. A drag that
-		// selects text is left alone, so the text can still be copied from the list.
-		const clipped = event.target.closest(".msg.clipped .body");
-		if (clipped && window.getSelection().isCollapsed) {
-			const m = state.messages.get(clipped.closest(".msg").dataset.id);
-			if (m) return openReader(m);
-		}
 		const button = event.target.closest(".acts button");
 		if (!button) return;
 		const id = button.closest(".msg").dataset.id;
