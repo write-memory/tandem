@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "The single Tandem window may talk to the app's own commands and events, set its title, and zoom with Ctrl + and Ctrl -. Nothing else.",
+  "windows": [
+    "main"
+  ],
+  "permissions": [
+    "core:event:default",
+    "core:window:allow-set-title",
+    "core:webview:allow-set-webview-zoom"
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "name": "tandem-tests",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Tests for Tandem. They start a local relay with throwaway secrets and never touch a deployed one.",
+  "scripts": {
+    "relay": "node relay.mjs",
+    "relay:slow": "node relay.mjs --slow",
+    "cli": "node cli.mjs",
+    "console": "node console.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.63.0",
+    "ws": "^8.18.0"
+  }
+}

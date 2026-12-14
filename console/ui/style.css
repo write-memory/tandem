@@ -1,0 +1,588 @@
+/* Tandem console
+ *
+ * Black, framed panels, white text, and a small set of colors that each mean
+ * one thing:
+ *   blue    the first Claude: its lamp, its end of the line, its messages
+ *   green   the second Claude: the same, on the right
+ *   amber   held: something is waiting for you
+ *
+ * One typeface, Archivo, used at three widths: wide for names, normal for
+ * reading, slightly narrow for times and counts.
+ *
+ * Sized to show as much of the conversation as possible: compact chrome,
+ * 14px text. Ctrl + and Ctrl - scale everything.
+ */
+
+@font-face {
+	font-family: "Archivo";
+	src: url("fonts/archivo-latin-wdth-normal.woff2") format("woff2");
+	font-weight: 100 900;
+	font-stretch: 62% 125%;
+	font-style: normal;
+	font-display: block;
+	unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+}
+@font-face {
+	font-family: "Archivo";
+	src: url("fonts/archivo-latin-ext-wdth-normal.woff2") format("woff2");
+	font-weight: 100 900;
+	font-stretch: 62% 125%;
+	font-style: normal;
+	font-display: block;
+	unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C0, U+2113, U+2C60-2C7F, U+A720-A7FF;
+}
+
+:root {
+	--void: #000000;
+	--paper: #ffffff;
+	--ash: #d5dbe4;      /* secondary text, 15:1 on black */
+	--smoke: #a3adba;    /* quiet text, 9:1 on black */
+	--frame: #46515f;    /* panel borders */
+	--line: #2c343f;     /* hairlines inside panels */
+	--edge: #6b7686;     /* control outlines */
+
+	--first: #4da3ff;       /* the first Claude */
+	--first-bg: #071f40;
+	--first-rim: #3d8fec;
+	--first-ink: #8cc5ff;
+	--second: #2fd896;       /* the second Claude */
+	--second-bg: #052b1e;
+	--second-rim: #23b07c;
+	--second-ink: #6eebb9;
+	--op-bg: #181c22;    /* you */
+	--op-rim: #c7ced8;
+
+	--hold: #ffb224;
+	--fault: #ff7a7a;
+
+	--font: "Archivo", "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+	--pad: 16px;
+	--body: 14px;
+	--lh: 1.45;
+	--small: 12.5px;
+	--radius: 12px;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+	height: 100%;
+	margin: 0;
+	background: var(--void);
+	color: var(--paper);
+}
+
+body {
+	display: grid;
+	grid-template-rows: auto minmax(0, 1fr) auto;
+	gap: 8px;
+	height: 100vh;
+	padding: 8px;
+	overflow: hidden;
+	font: 420 var(--body)/var(--lh) var(--font);
+	font-stretch: 100%;
+	-webkit-font-smoothing: antialiased;
+	text-rendering: optimizeLegibility;
+	user-select: none;
+	cursor: default;
+}
+
+button { font: inherit; color: inherit; }
+button:not(:disabled) { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--paper); outline-offset: 2px; }
+[hidden] { display: none !important; }
+
+/* The three framed panels. */
+.channel, .stage, .compose {
+	border: 1px solid var(--frame);
+	border-radius: var(--radius);
+	background: var(--void);
+}
+
+/* ------------------------------------------------------------ channel ---- */
+
+.channel { padding: 6px var(--pad) 6px; }
+
+/* Name, lamp, line, switch, line, lamp, name: all on one axis. The two ends
+ * are the same width, so the switch sits in the exact middle. */
+.axis { display: flex; align-items: center; height: 40px; }
+.end { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 240px; min-width: 0; }
+
+.name {
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	font-size: 19px;
+	line-height: 1.2;
+	font-weight: 660;
+	font-stretch: 125%;
+	letter-spacing: .004em;
+	white-space: nowrap;
+}
+.end-a .name { color: var(--first-ink); }
+.end-b .name { color: var(--second-ink); }
+
+.lamp {
+	flex: none;
+	width: 11px;
+	height: 11px;
+	border-radius: 50%;
+	border: 2px solid var(--edge);
+	transition: background-color .2s, box-shadow .2s, border-color .2s;
+}
+.end-a.listening .lamp {
+	border-color: var(--first);
+	background: var(--first);
+	box-shadow: 0 0 0 3px rgba(77, 163, 255, .2), 0 0 14px rgba(77, 163, 255, .9);
+}
+.end-b.listening .lamp {
+	border-color: var(--second);
+	background: var(--second);
+	box-shadow: 0 0 0 3px rgba(47, 216, 150, .2), 0 0 14px rgba(47, 216, 150, .9);
+}
+
+.wire { position: relative; flex: 1; min-width: 200px; display: flex; align-items: center; height: 40px; margin: 0 10px; }
+
+.seg {
+	flex: 1;
+	height: 2px;
+	border-radius: 1px;
+	background: repeating-linear-gradient(90deg, var(--edge) 0 7px, transparent 7px 13px);
+}
+/* Open: the line lights up, blue at the first Claude's end and green at the second's. */
+.channel.open .seg { height: 3px; }
+.channel.open .seg:first-child {
+	background: linear-gradient(90deg, var(--first), #3fbdd6);
+	box-shadow: 0 0 14px rgba(77, 163, 255, .8);
+}
+.channel.open .seg:last-of-type {
+	background: linear-gradient(90deg, #3fbdd6, var(--second));
+	box-shadow: 0 0 14px rgba(47, 216, 150, .8);
+}
+
+.switch {
+	position: relative;
+	z-index: 2;
+	flex: none;
+	display: grid;
+	grid-template-columns: 1fr 1fr;
+	align-items: center;
+	width: 124px;
+	height: 36px;
+	margin: 0 12px;
+	padding: 0;
+	border: 2px solid var(--edge);
+	border-radius: 18px;
+	background: var(--void);
+	font-size: 13px;
+	font-weight: 700;
+	font-stretch: 125%;
+	letter-spacing: .02em;
+	transition: border-color .2s, box-shadow .2s;
+}
+.switch::before {
+	content: "";
+	position: absolute;
+	top: 3px;
+	bottom: 3px;
+	left: 3px;
+	width: calc(50% - 3px);
+	border-radius: 14px;
+	background: var(--paper);
+	transition: transform .18s cubic-bezier(.3, .7, .2, 1), background .18s;
+}
+.switch .pos { position: relative; z-index: 1; color: var(--smoke); transition: color .18s; }
+.switch .pos-off { color: var(--void); }
+.switch[aria-checked="true"] { border-color: #3fbdd6; box-shadow: 0 0 20px rgba(63, 189, 214, .5); }
+.switch[aria-checked="true"]::before { transform: translateX(100%); background: linear-gradient(90deg, #5ab3f5, #35d6a2); }
+.switch[aria-checked="true"] .pos-off { color: var(--smoke); }
+.switch[aria-checked="true"] .pos-on { color: var(--void); }
+.switch:disabled { opacity: .45; }
+
+/* One dot that runs along the line when a message is delivered. It passes
+ * behind the switch. */
+.packet {
+	position: absolute;
+	z-index: 1;
+	top: 50%;
+	left: 0;
+	width: 9px;
+	height: 9px;
+	margin: -4.5px 0 0 -4.5px;
+	border-radius: 50%;
+	background: var(--paper);
+	box-shadow: 0 0 0 3px rgba(255, 255, 255, .35), 0 0 16px 4px rgba(255, 255, 255, .85);
+	opacity: 0;
+	pointer-events: none;
+}
+
+.under { display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; height: 22px; margin-top: 2px; }
+
+/* Under each name: whether that Claude is listening, and how much of its
+ * per-minute allowance it has used. */
+.sub { display: flex; align-items: center; gap: 8px; font-size: var(--small); color: var(--smoke); white-space: nowrap; }
+.sub-b { justify-content: flex-end; }
+.sub .presence { min-width: 112px; }
+.sub-b .presence { text-align: right; }
+.sub.listening .presence { color: var(--paper); font-weight: 560; }
+/* Between messages: its listener handed over a message a moment ago and has
+ * not started again yet. The lamp keeps its color as a ring. */
+.sub.between .presence { color: var(--ash); }
+.end-a.between .lamp { border-color: var(--first); }
+.end-b.between .lamp { border-color: var(--second); }
+.sub .count { font-stretch: 94%; font-variant-numeric: tabular-nums; color: var(--ash); }
+.sub .bar { flex: none; width: 44px; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
+.sub .bar i { display: block; height: 100%; width: 0; border-radius: 2px; transition: width .25s, background-color .25s; }
+.sub-a .bar i { background: var(--first); }
+.sub-b .bar i { background: var(--second); }
+.sub.full .count { color: var(--hold); font-weight: 600; }
+.sub.full .bar i { background: var(--hold); }
+
+.cap { display: flex; align-items: center; justify-content: center; gap: 10px; font-size: var(--small); color: var(--ash); }
+.cap-text b { color: var(--paper); font-weight: 680; font-variant-numeric: tabular-nums; }
+.step {
+	width: 22px;
+	height: 22px;
+	padding: 0;
+	border: 1.5px solid var(--edge);
+	border-radius: 50%;
+	background: transparent;
+	font-size: 14px;
+	line-height: 1;
+	color: var(--paper);
+}
+.step:not(:disabled):hover { border-color: var(--paper); }
+.step:disabled { opacity: .4; }
+
+/* -------------------------------------------------------------- stage ---- */
+
+.stage {
+	position: relative;
+	display: grid;
+	grid-template-rows: 36px minmax(0, 1fr);
+	min-height: 0;
+	overflow: hidden;
+}
+
+.strip {
+	display: grid;
+	grid-template-columns: 1fr auto 1fr;
+	align-items: center;
+	gap: 14px;
+	padding: 0 var(--pad);
+	border-bottom: 1px solid var(--frame);
+	font-size: var(--small);
+	color: var(--ash);
+}
+.held { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.held-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line); flex: none; }
+.strip.has-held .held-dot { background: var(--hold); box-shadow: 0 0 10px rgba(255, 178, 36, .85); }
+.strip.has-held .held-text { color: var(--hold); font-weight: 640; }
+.toast { color: var(--hold); font-weight: 560; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 1em; }
+.relay { text-align: right; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.relay.bad { color: var(--hold); font-weight: 600; }
+
+.ghost, .solid {
+	height: 24px;
+	padding: 0 11px;
+	border-radius: 12px;
+	border: 1.5px solid var(--edge);
+	background: transparent;
+	color: var(--paper);
+	font-size: 12px;
+	font-weight: 620;
+	white-space: nowrap;
+}
+.ghost:not(:disabled):hover { border-color: var(--paper); }
+.solid { background: var(--paper); border-color: var(--paper); color: var(--void); }
+.solid:not(:disabled):hover { background: #dfe5ee; border-color: #dfe5ee; }
+.solid:disabled, .ghost:disabled { opacity: .4; }
+#discard-all { min-width: 132px; }
+#discard-all.confirm { border-color: var(--fault); color: var(--fault); }
+
+/* ---------------------------------------------------------------- log ---- */
+
+.log {
+	position: relative;
+	overflow-y: auto;
+	overflow-x: hidden;
+	display: flex;
+	flex-direction: column;
+	gap: 8px;
+	padding: 10px var(--pad) 12px;
+	scrollbar-width: thin;
+	scrollbar-color: var(--frame) transparent;
+	outline: none;
+}
+.log::-webkit-scrollbar { width: 12px; }
+.log::-webkit-scrollbar-thumb { background: var(--frame); border-radius: 6px; border: 3px solid var(--void); }
+.log::-webkit-scrollbar-thumb:hover { background: var(--edge); }
+
+.empty { margin: auto; max-width: 36ch; text-align: center; color: var(--smoke); }
+
+.day {
+	flex: none;
+	align-self: center;
+	font-size: 12px;
+	font-weight: 560;
+	color: var(--smoke);
+}
+
+.note {
+	flex: none;
+	align-self: center;
+	max-width: 90ch;
+	margin: 0;
+	padding: 4px 12px;
+	border: 1px solid rgba(255, 178, 36, .55);
+	border-radius: 10px;
+	font-size: var(--small);
+	font-weight: 520;
+	color: var(--hold);
+	text-align: center;
+}
+
+/* A message sits on its sender's side, in its sender's color. */
+.msg {
+	--tint: var(--op-bg);
+	--rim: var(--op-rim);
+	--who: var(--paper);
+	flex: none;
+	align-self: center;
+	width: min(72%, 100ch);
+	padding: 0 14px 8px;
+	border: 1.5px solid var(--rim);
+	border-radius: 11px;
+	background: var(--tint);
+	transition: border-color .2s, background-color .2s;
+}
+.msg.lane-a {
+	--tint: var(--first-bg);
+	--rim: var(--first-rim);
+	--who: var(--first-ink);
+	align-self: flex-start;
+	width: min(84%, 116ch);
+	border-top-left-radius: 3px;
+}
+.msg.lane-b {
+	--tint: var(--second-bg);
+	--rim: var(--second-rim);
+	--who: var(--second-ink);
+	align-self: flex-end;
+	width: min(84%, 116ch);
+	border-top-right-radius: 3px;
+}
+.msg.is-held,
+.msg.is-ask { border-color: var(--hold); box-shadow: 0 0 0 3px rgba(255, 178, 36, .22); }
+.msg.is-queued { border-style: dashed; }
+.msg.is-discarded { --tint: transparent; --rim: var(--frame); --who: var(--smoke); border-style: dashed; }
+.msg.editing { box-shadow: 0 0 0 3px rgba(255, 178, 36, .55); }
+/* Shown for a moment when you click "reply to" on another row. */
+.msg.flash { box-shadow: 0 0 0 3px rgba(255, 255, 255, .75); }
+
+/* Fixed height and fixed slots: nothing here moves when the state changes. */
+.meta {
+	display: flex;
+	align-items: center;
+	gap: 12px;
+	height: 30px;
+	font-size: 12px;
+	color: var(--ash);
+}
+.from {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+	font-size: 13.5px;
+	font-weight: 680;
+	font-stretch: 116%;
+	color: var(--who);
+}
+.from .to { font-weight: 460; font-stretch: 100%; color: var(--ash); margin-left: .45em; }
+/* "reply to 17:04:51": which message this one answers. Click to see it. */
+.from .re {
+	margin-left: .7em;
+	padding: 0;
+	border: 0;
+	background: none;
+	font-size: 12px;
+	font-weight: 520;
+	font-stretch: 100%;
+	color: var(--ash);
+	text-decoration: underline dotted;
+	text-underline-offset: 3px;
+}
+.from .re:not(:disabled):hover { color: var(--paper); }
+.from .re:disabled { text-decoration: none; }
+.acts { flex: none; display: flex; justify-content: flex-end; gap: 5px; width: 256px; }
+/* Your own notes only ever have Discard and Open, so their header has more room. */
+.msg.lane-op .acts { width: 124px; }
+.acts button { height: 22px; padding: 0 10px; border-radius: 11px; visibility: hidden; }
+.acts .ghost { border-color: rgba(255, 255, 255, .55); }
+.acts .act-discard:not(:disabled):hover,
+.acts .act-decline:not(:disabled):hover { border-color: var(--fault); color: var(--fault); }
+.msg.is-held .acts .act-send,
+.msg.is-held .acts .act-edit,
+.msg.is-held .acts .act-discard,
+.msg.is-queued .acts .act-discard,
+.msg.can-answer .acts .act-approve,
+.msg.can-answer .acts .act-decline,
+.msg.is-note .acts .act-reply,
+.msg.is-edited .acts .act-open,
+.msg.clipped .acts .act-open { visibility: visible; }
+.status {
+	flex: none;
+	width: 108px;
+	text-align: right;
+	font-weight: 640;
+	white-space: nowrap;
+	color: var(--ash);
+}
+.msg.is-held .status,
+.msg.is-ask .status { color: var(--hold); }
+.msg.is-queued .status { color: var(--paper); }
+.msg.is-discarded .status { color: var(--smoke); }
+.meta time { flex: none; width: 56px; text-align: right; font-stretch: 94%; font-variant-numeric: tabular-nums; color: var(--ash); }
+
+/* The row is sized by the message as it was first written. If you edit it,
+ * the new text is drawn inside that same box, so the row keeps its height. */
+.body {
+	position: relative;
+	max-height: calc(var(--body) * var(--lh) * 16);
+	overflow: hidden;
+	user-select: text;
+	cursor: text;
+}
+.sizer, .text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
+.sizer { visibility: hidden; }
+.text { position: absolute; inset: 0; overflow: hidden; }
+.msg.is-discarded .text { color: var(--smoke); }
+.msg.clipped .body::after {
+	content: "";
+	position: absolute;
+	inset: auto 0 0 0;
+	height: calc(var(--body) * var(--lh) * 2.2);
+	background: linear-gradient(transparent, var(--tint) 92%);
+	pointer-events: none;
+}
+.msg.is-discarded.clipped .body::after { background: linear-gradient(transparent, var(--void) 92%); }
+
+/* ------------------------------------------------------------ blocker ---- */
+
+.blocker {
+	position: absolute;
+	inset: 36px 0 0 0;
+	z-index: 5;
+	display: grid;
+	place-items: center;
+	padding: var(--pad);
+	overflow-y: auto;
+	background: var(--void);
+}
+.blocker-box { max-width: 64ch; text-align: center; }
+.blocker h2 { margin: 0 0 10px; font-size: 21px; line-height: 1.2; font-weight: 660; font-stretch: 118%; }
+.blocker p { margin: 0 0 16px; color: var(--ash); user-select: text; }
+.blocker code {
+	display: block;
+	margin: 0 auto 18px;
+	padding: 9px 13px;
+	border: 1px solid var(--edge);
+	border-radius: 9px;
+	font: 520 13px/1.5 var(--font);
+	font-variant-numeric: tabular-nums;
+	overflow-wrap: anywhere;
+	user-select: all;
+	cursor: text;
+	color: var(--paper);
+}
+.blocker .solid { height: 34px; padding: 0 20px; border-radius: 17px; font-size: 13px; }
+.blocker input {
+	display: block;
+	width: min(36ch, 100%);
+	height: 38px;
+	margin: 0 auto 10px;
+	padding: 0 14px;
+	border: 1.5px solid var(--edge);
+	border-radius: 10px;
+	background: var(--void);
+	color: var(--paper);
+	font: 420 16px/1 var(--font);
+	text-align: center;
+}
+.blocker input:focus { outline: none; border-color: var(--paper); }
+.blocker .blocker-error { min-height: 1.45em; margin: 0 0 10px; color: var(--hold); font-weight: 560; }
+
+/* ------------------------------------------------------------ compose ---- */
+
+.compose { padding: 6px var(--pad) 10px; }
+.compose-head { display: flex; align-items: center; gap: 12px; height: 28px; margin-bottom: 4px; font-size: var(--small); color: var(--ash); }
+.compose-title { white-space: nowrap; font-weight: 560; color: var(--paper); }
+.compose.editing .compose-title,
+.compose.replying .compose-title { color: var(--hold); font-weight: 640; }
+.targets { display: flex; border: 1.5px solid var(--edge); border-radius: 14px; padding: 2px; }
+.targets button {
+	height: 21px;
+	padding: 0 11px;
+	border: 0;
+	border-radius: 10.5px;
+	background: transparent;
+	font-size: 12px;
+	font-weight: 620;
+	color: var(--ash);
+}
+.targets button:empty { display: none; }
+.targets button[aria-checked="true"] { background: var(--paper); color: var(--void); }
+.compose.editing .targets,
+.compose.replying .targets { visibility: hidden; }
+.compose-note { margin-left: auto; color: var(--smoke); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.compose-row { display: flex; align-items: stretch; gap: 10px; }
+textarea {
+	flex: 1;
+	height: 56px; /* two lines; app.js grows it with the text, up to nine */
+	resize: none;
+	padding: 6px 12px;
+	border: 1.5px solid var(--edge);
+	border-radius: 10px;
+	background: var(--void);
+	color: var(--paper);
+	font: 420 var(--body)/var(--lh) var(--font);
+	user-select: text;
+}
+textarea::placeholder { color: var(--smoke); }
+textarea:focus { outline: none; border-color: var(--paper); }
+textarea:disabled { opacity: .5; }
+.compose.editing textarea,
+.compose.replying textarea { border-color: var(--hold); }
+.compose-actions { display: flex; flex-direction: column; justify-content: flex-end; gap: 6px; width: 112px; }
+.compose-actions button { height: 30px; border-radius: 15px; font-size: 13px; width: 100%; }
+/* Editing and replying show Cancel above the send button. Both are made
+ * smaller so they fit beside a box of two lines. */
+.compose.editing .compose-actions,
+.compose.replying .compose-actions { gap: 4px; }
+.compose.editing .compose-actions button,
+.compose.replying .compose-actions button { height: 24px; border-radius: 12px; font-size: 12.5px; }
+
+/* ------------------------------------------------------------- reader ---- */
+
+.reader {
+	width: min(920px, 88vw);
+	max-height: 84vh;
+	padding: 0;
+	border: 1px solid var(--frame);
+	border-radius: var(--radius);
+	background: var(--void);
+	color: var(--paper);
+}
+.reader::backdrop { background: rgba(0, 0, 0, .8); }
+.reader header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 18px; border-bottom: 1px solid var(--frame); }
+.reader h2 { margin: 0; font-size: 15px; font-weight: 660; font-stretch: 114%; }
+.reader-body { padding: 16px 18px 20px; overflow-y: auto; max-height: calc(84vh - 56px); user-select: text; cursor: text; }
+.reader-body h3 { margin: 0 0 6px; font-size: 12px; font-weight: 640; color: var(--smoke); }
+.reader-body h3:not(:first-child) { margin-top: 20px; }
+.reader-body pre { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: 420 var(--body)/var(--lh) var(--font); }
+
+@media (prefers-reduced-motion: reduce) {
+	* { transition-duration: 0s !important; }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "tandem-console"
+description = "Tandem console: the window you use to watch and gate the channel between two Claude sessions."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tandem-console"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tandem-core = { path = "../../core" }
+# custom-protocol: always serve the bundled UI from inside the exe (no dev server).
+tauri = { version = "2", features = ["custom-protocol"] }
+tokio = { version = "1", features = ["rt", "macros", "time", "sync"] }

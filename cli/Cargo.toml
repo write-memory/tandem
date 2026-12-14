@@ -1,0 +1,21 @@
+[package]
+name = "tandem"
+description = "Tandem listener and sender for one Claude session."
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "tandem"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+rpassword = "7"
+serde_json = "1"
+tandem-core = { path = "../core" }
+tokio = { version = "1", features = ["rt", "macros", "time", "sync"] }

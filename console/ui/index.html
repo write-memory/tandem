@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<meta name="color-scheme" content="dark">
+	<title>Tandem</title>
+	<link rel="icon" href="data:,">
+	<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+	<!-- The channel: two ends, one line, and the switch in the middle. -->
+	<header class="channel" id="channel">
+		<div class="axis">
+			<div class="end end-a" data-claude="">
+				<span class="name"></span>
+				<span class="lamp" aria-hidden="true"></span>
+			</div>
+
+			<div class="wire">
+				<span class="seg" aria-hidden="true"></span>
+				<button class="switch" id="switch" type="button" role="switch" aria-checked="false" aria-label="Channel between the two Claudes" disabled>
+					<span class="pos pos-off">Off</span>
+					<span class="pos pos-on">On</span>
+				</button>
+				<span class="seg" aria-hidden="true"></span>
+			</div>
+
+			<div class="end end-b" data-claude="">
+				<span class="lamp" aria-hidden="true"></span>
+				<span class="name"></span>
+			</div>
+		</div>
+
+		<div class="under">
+			<div class="sub sub-a" data-claude="">
+				<span class="presence">not listening</span>
+				<span class="bar" aria-hidden="true"><i></i></span>
+				<span class="count">sent 0 of 4 this minute</span>
+			</div>
+
+			<div class="cap">
+				<button class="step" id="cap-down" type="button" aria-label="Fewer messages a minute" disabled>&minus;</button>
+				<span class="cap-text"><b id="cap-value">4</b> a minute each</span>
+				<button class="step" id="cap-up" type="button" aria-label="More messages a minute" disabled>+</button>
+			</div>
+
+			<div class="sub sub-b" data-claude="">
+				<span class="count">sent 0 of 4 this minute</span>
+				<span class="bar" aria-hidden="true"><i></i></span>
+				<span class="presence">not listening</span>
+			</div>
+		</div>
+	</header>
+
+	<section class="stage">
+		<!-- What is waiting, and how the console itself is doing. -->
+		<div class="strip">
+			<div class="held">
+				<span class="held-dot" aria-hidden="true"></span>
+				<span class="held-text" id="held-text">Nothing is held</span>
+				<button class="ghost" id="discard-all" type="button" hidden>Discard all</button>
+			</div>
+			<div class="toast" id="toast" role="status" aria-live="polite"></div>
+			<div class="relay" id="relay-status">Connecting to the relay</div>
+		</div>
+
+		<main class="log" id="log" tabindex="0" aria-label="Messages">
+			<p class="empty" id="empty">No messages yet. When either Claude sends one, it appears here.</p>
+		</main>
+
+		<!-- Shown over the log when the console cannot work at all. -->
+		<div class="blocker" id="blocker" hidden>
+			<div class="blocker-box">
+				<h2 id="blocker-title"></h2>
+				<p id="blocker-text"></p>
+				<code id="blocker-code" hidden></code>
+				<input id="blocker-pass" type="password" autocomplete="off" spellcheck="false" aria-label="Console passphrase" hidden>
+				<p class="blocker-error" id="blocker-error" role="alert"></p>
+				<button class="solid" id="blocker-action" type="button">Try again</button>
+			</div>
+		</div>
+	</section>
+
+	<footer class="compose" id="compose">
+		<div class="compose-head">
+			<span class="compose-title" id="compose-title">Write to</span>
+			<div class="targets" id="targets" role="radiogroup" aria-label="Recipient">
+				<button type="button" role="radio" aria-checked="false" data-to=""></button>
+				<button type="button" role="radio" aria-checked="false" data-to=""></button>
+				<button type="button" role="radio" aria-checked="false" data-to="both">both</button>
+			</div>
+			<span class="compose-note" id="compose-note">Your own messages go through with the switch off.</span>
+		</div>
+		<div class="compose-row">
+			<textarea id="draft" rows="3" spellcheck="true" placeholder="" aria-label="Your message" disabled></textarea>
+			<div class="compose-actions">
+				<button class="ghost" id="cancel-edit" type="button" hidden>Cancel</button>
+				<button class="solid" id="send" type="button" disabled>Send</button>
+			</div>
+		</div>
+	</footer>
+
+	<dialog class="reader" id="reader" aria-labelledby="reader-title">
+		<header>
+			<h2 id="reader-title"></h2>
+			<button class="ghost" id="reader-close" type="button">Close</button>
+		</header>
+		<div class="reader-body" id="reader-body"></div>
+	</dialog>
+
+	<script src="app.js"></script>
+</body>
+</html>

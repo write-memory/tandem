@@ -1,0 +1,738 @@
+// Protocol tests for the Tandem relay.
+//
+//   node relay.mjs            fast groups (about 25 s)
+//   node relay.mjs --slow     also the heartbeat, rate-window and relay-update tests (about 5 min)
+//
+// Each group starts its own local relay (wrangler dev) with empty storage and
+// freshly generated secrets, so nothing here touches a deployed relay.
+
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { Client, NAMES, OPERATOR_NAME, PORT, RELAY_DIR, assert, closeAll, eq, gen, group, keyVarFor, report, say, secrets, sha, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
+
+const SLOW = process.argv.includes("--slow");
+const ONLY = (process.argv.find((a) => a.startsWith("--only=")) || "").slice(7);
+
+async function refusedWith(promise, status, what) {
+	try {
+		const c = await promise;
+		await c.close();
+	} catch (e) {
+		return eq(e.status, status, what);
+	}
+	throw new Error(`${what}: connection was accepted`);
+}
+
+/** A WebSocket upgrade request as the console makes it, answered with a plain HTTP status and body. */
+function upgradeAttempt() {
+	return new Promise((resolve, reject) => {
+		const req = http.request({
+			host: "127.0.0.1",
+			port: PORT,
+			path: "/ws?client=console",
+			headers: { Connection: "Upgrade", Upgrade: "websocket", "Sec-WebSocket-Version": "13", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==", Authorization: `Bearer ${secrets.console}` },
+		});
+		req.on("response", (res) => {
+			let body = "";
+			res.on("data", (d) => (body += d));
+			res.on("end", () => resolve({ status: res.statusCode, body }));
+		});
+		req.on("upgrade", (res, socket) => {
+			socket.destroy();
+			resolve({ status: res.statusCode, body: "" });
+		});
+		req.on("error", reject);
+		req.end();
+	});
+}
+
+// ------------------------------------------------------------- tests ----
+
+await group("A. core flow", (() => {
+	let con, listenerB, listenerA;
+	let a2;
+	return [
+		["bad secret, missing secret and unknown clients are refused", async () => {
+			await refusedWith(Client.connect("claude-a", "listen", { secret: gen() }), 401, "wrong secret");
+			await refusedWith(Client.connect("claude-a", "listen", { secret: null }), 401, "no secret");
+			await refusedWith(Client.connect("console", "", { secret: secrets["claude-a"] }), 401, "another client's secret");
+			await refusedWith(Client.connect("claude-xx", "listen", { secret: secrets["claude-a"] }), 401, "unknown client");
+			await refusedWith(Client.connect("constructor", "listen", { secret: secrets["claude-a"] }), 401, "prototype name");
+			await refusedWith(Client.connect("claude-a", "listen", { secret: "" }), 401, "empty secret");
+			await refusedWith(Client.connect("claude-a", "", {}), 400, "missing mode");
+			eq((await fetch(`http://127.0.0.1:${PORT}/`)).status, 404, "GET /");
+			eq((await fetch(`http://127.0.0.1:${PORT}/ws?client=console`)).status, 426, "GET /ws without upgrade");
+		}],
+		["no console: a message is held and nothing is delivered", async () => {
+			listenerB = await Client.connect("claude-b", "listen");
+			eq((await listenerB.next("hello")).channel, "no_console", "listener hello.channel");
+			a2 = await say("claude-a", "A2 sent with no console");
+			eq(a2.type, "accepted", "reply type");
+			eq(a2.state, "held", "state");
+			eq(a2.channel, "no_console", "channel");
+			await listenerB.none("deliver");
+		}],
+		["console opens: switch is OFF, the held message is in history, still nothing delivered", async () => {
+			con = await Client.connect("console", "");
+			const hello = await con.next("hello");
+			eq(hello.gate.open, false, "gate.open");
+			eq(hello.gate.limit, 4, "gate.limit");
+			eq(hello.presence["claude-b"].listening, true, "claude-b listening");
+			eq(hello.presence["claude-a"].listening, false, "claude-a listening");
+			eq(hello.history.length, 1, "history length");
+			eq(hello.history[0].id, a2.id, "history id");
+			eq(hello.history[0].state, "held", "history state");
+			eq(hello.history[0].from, "claude-a", "history from");
+			eq(hello.history[0].to, "claude-b", "history to");
+			await listenerB.none("deliver");
+			// The rate cap has its own group; keep it out of the way here.
+			con.send({ type: "limit", per_minute: 60 });
+			eq((await con.next("state")).gate.limit, 60, "limit raised for this group");
+		}],
+		["a held message appears in the console at once", async () => {
+			const r = await say("claude-a", "A4 held");
+			const m = await con.next("message");
+			timings["send -> shown in console"] = m._at - r._sent;
+			eq(m.message.id, r.id, "id");
+			eq(m.message.state, "held", "state");
+			eq(m.message.text, "A4 held", "text");
+			assert(m._at - r._sent < 500, `shown within 500 ms (took ${(m._at - r._sent).toFixed(1)})`);
+			await listenerB.none("deliver");
+			con.a4 = r.id;
+		}],
+		["releasing one message delivers it at once, switch still OFF", async () => {
+			const t0 = con.send({ type: "release", id: con.a4 });
+			const got = await listenerB.take();
+			timings["release -> delivered"] = got._at - t0;
+			eq(got.length, 1, "one message");
+			eq(got[0].text, "A4 held", "text");
+			eq(got[0].from, "claude-a", "from");
+			eq(got[0].edited, false, "edited");
+			assert(got._at - t0 < 500, "delivered within 500 ms");
+			let u = await con.next("update");
+			eq(u.message.released, true, "released");
+			u = await con.next("update");
+			eq(u.message.state, "delivered", "delivered");
+			await listenerB.none("deliver", 300); // the other held message (A2) stays put
+		}],
+		["an edited message is delivered as edited and keeps its original", async () => {
+			const r = await say("claude-a", "A6 original wording");
+			await con.next("message");
+			con.send({ type: "release", id: r.id, text: "A6 edited wording" });
+			const got = await listenerB.take();
+			eq(got[0].text, "A6 edited wording", "delivered text");
+			eq(got[0].edited, true, "edited flag");
+			const u = await con.next("update");
+			eq(u.message.text, "A6 edited wording", "console text");
+			eq(u.message.original, "A6 original wording", "console original");
+			await con.next("update");
+		}],
+		["a discarded message goes nowhere, even when the switch goes ON", async () => {
+			const r = await say("claude-a", "A7 discard me");
+			await con.next("message");
+			con.send({ type: "discard", id: r.id });
+			const u = await con.next("update");
+			eq(u.message.state, "discarded", "state");
+			await listenerB.none("deliver", 300);
+			con.send({ type: "gate", open: true });
+			eq((await con.next("state")).gate.open, true, "gate now open");
+			const got = await listenerB.take(); // switching ON releases what was still held: A2 only
+			eq(got.length, 1, "exactly one released");
+			eq(got[0].text, "A2 sent with no console", "the held one, not the discarded one");
+			await con.next("update");
+			con.send({ type: "discard", id: r.id });
+			eq((await con.next("error")).error, "not_held", "cannot discard twice");
+		}],
+		["switch ON: messages pass straight through, both directions", async () => {
+			const r = await say("claude-a", "A8 straight through");
+			eq(r.state, "queued", "accepted state");
+			eq(r.channel, "open", "channel");
+			eq(r.peer_listening, true, "peer listening");
+			const got = await listenerB.take();
+			timings["send -> delivered (switch ON)"] = got._at - r._sent;
+			eq(got[0].text, "A8 straight through", "text");
+			assert(got._at - r._sent < 500, "delivered within 500 ms");
+			await con.next("message");
+			await con.next("update");
+
+			listenerA = await Client.connect("claude-a", "listen");
+			eq((await listenerA.next("hello")).channel, "open", "claude-a hello.channel");
+			eq((await con.next("state")).presence["claude-a"].listening, true, "console sees claude-a listening");
+			await say("claude-b", "A8 reply");
+			const back = await listenerA.take();
+			eq(back[0].text, "A8 reply", "reply text");
+			eq(back[0].from, "claude-b", "reply from");
+			await con.next("message");
+			await con.next("update");
+		}],
+		["switch OFF stops it", async () => {
+			con.send({ type: "gate", open: false });
+			eq((await con.next("state")).gate.open, false, "gate closed");
+			const r = await say("claude-a", "A9 after OFF");
+			eq(r.state, "held", "state");
+			eq(r.channel, "closed", "channel");
+			await listenerB.none("deliver");
+			await con.next("message");
+			con.send({ type: "discard", id: r.id });
+			await con.next("update");
+		}],
+		["switch ON while the other Claude is away: delivered when it listens again", async () => {
+			con.send({ type: "gate", open: true });
+			await con.next("state");
+			await listenerB.close();
+			eq((await con.next("state")).presence["claude-b"].listening, false, "console sees claude-b gone");
+			const r = await say("claude-a", "A10 while away");
+			eq(r.state, "queued", "state");
+			eq(r.peer_listening, false, "peer not listening");
+			await con.next("message");
+			listenerB = await Client.connect("claude-b", "listen");
+			await listenerB.next("hello");
+			const got = await listenerB.take();
+			eq(got[0].text, "A10 while away", "text");
+			await con.next("state");
+			await con.next("update");
+		}],
+		["a delivery that is not acknowledged is delivered again to the next listener", async () => {
+			await say("claude-a", "A11 needs an ack");
+			const first = await listenerB.next("deliver");
+			eq(first.messages[0].text, "A11 needs an ack", "first delivery");
+			await listenerB.close(); // no ack
+			listenerB = await Client.connect("claude-b", "listen");
+			await listenerB.next("hello");
+			const again = await listenerB.take();
+			eq(again[0].id, first.messages[0].id, "same message again");
+			con.drop("state");
+			con.drop("message");
+			const u = await con.next("update");
+			eq(u.message.state, "delivered", "delivered only after the ack");
+		}],
+		["Sam's own messages need no switch", async () => {
+			con.send({ type: "gate", open: false });
+			await con.next("state");
+			con.send({ type: "say", to: "claude-a", text: "A12 from Sam" });
+			const got = await listenerA.take();
+			eq(got[0].from, "operator", "from");
+			eq(got[0].text, "A12 from Sam", "text");
+			await listenerB.none("deliver", 300);
+			eq(got[0].also_to, null, "a note to one Claude is not marked as going to both");
+			con.send({ type: "say", to: "both", text: "A12 to both" });
+			const copyA = (await listenerA.take())[0];
+			const copyB = (await listenerB.take())[0];
+			eq(copyA.text, "A12 to both", "claude-a copy");
+			eq(copyB.text, "A12 to both", "claude-b copy");
+			eq(copyA.also_to, "claude-b", "claude-a's copy says it also went to claude-b");
+			eq(copyB.also_to, "claude-a", "claude-b's copy says it also went to claude-a");
+			assert(/^[0-9a-f]{8}$/.test(copyA.group) && copyA.group === copyB.group, "the two copies share a group");
+			eq(got[0].group, null, "a note to one Claude has no group");
+			con.send({ type: "say", to: "claude-xx", text: "nope" });
+			eq((await con.next("error")).error, "bad_recipient", "bad recipient");
+			con.drop("message");
+			con.drop("update");
+		}],
+		["console closed: nothing is delivered, not even messages already cleared", async () => {
+			con.send({ type: "gate", open: true });
+			await con.next("state");
+			await listenerB.close();
+			await con.next("state");
+			con.send({ type: "say", to: "claude-b", text: "A13 cleared but undelivered" });
+			await con.next("message");
+			await con.close();
+
+			// claude-a is listening the whole time; the switch was ON when the console closed.
+			const r = await say("claude-b", "A13 sent with the console closed");
+			eq(r.state, "held", "state");
+			eq(r.channel, "no_console", "channel");
+			await listenerA.none("deliver", 700);
+			listenerB = await Client.connect("claude-b", "listen");
+			eq((await listenerB.next("hello")).channel, "no_console", "listener sees no console");
+			await listenerB.none("deliver", 700);
+
+			con = await Client.connect("console", "");
+			const hello = await con.next("hello");
+			eq(hello.gate.open, false, "switch is OFF again after reopening");
+			eq(hello.gate.limit, 4, "the cap is back to its default on a new console connection");
+			const got = await listenerB.take();
+			eq(got.length, 1, "only the cleared message moves");
+			eq(got[0].text, "A13 cleared but undelivered", "text");
+			await listenerA.none("deliver", 400);
+			const held = hello.history.filter((m) => m.state === "held" && !m.released);
+			eq(held.length, 1, "one message still held");
+			eq(held[0].text, "A13 sent with the console closed", "the right one is held");
+		}],
+		["the newest listener and the newest console win", async () => {
+			const listenerB2 = await Client.connect("claude-b", "listen");
+			await listenerB2.next("hello");
+			eq((await listenerB.closed).code, 4001, "old listener closed with 4001");
+			listenerB = listenerB2;
+			const con2 = await Client.connect("console", "");
+			const hello = await con2.next("hello");
+			eq((await con.closed).code, 4001, "old console closed with 4001");
+			eq(hello.gate.open, false, "new console starts OFF");
+			con = con2;
+		}],
+		["send connections cannot acknowledge, and unknown message types are refused", async () => {
+			const s = await Client.connect("claude-a", "send");
+			await s.next("hello");
+			s.send({ type: "ack", ids: ["x"] });
+			eq((await s.next("error")).error, "unknown_type", "ack on a send connection");
+			s.send({ type: "gate", open: true });
+			eq((await s.next("error")).error, "unknown_type", "a Claude cannot flip the switch");
+			s.ws.send("not json");
+			eq((await s.next("error")).error, "bad_json", "bad json");
+			await s.close();
+			con.send({ type: "sync" });
+			eq((await con.next("state")).gate.open, false, "switch untouched");
+		}],
+	];
+})(), { only: ONLY });
+
+await group("B. rate cap and backlog", (() => {
+	let con;
+	return [
+		["the fifth message in a minute is refused, and the console is told", async () => {
+			con = await Client.connect("console", "");
+			await con.next("hello");
+			for (let i = 1; i <= 4; i++) eq((await say("claude-a", `B1 message ${i}`)).type, "accepted", `message ${i}`);
+			const r = await say("claude-a", "B1 message 5");
+			eq(r.type, "refused", "fifth");
+			eq(r.reason, "rate", "reason");
+			eq(r.limit, 4, "limit");
+			assert(r.retry_after_s >= 55 && r.retry_after_s <= 60, `retry_after_s plausible (${r.retry_after_s})`);
+			const n = await con.next("notice");
+			eq(n.client, "claude-a", "notice client");
+			eq(n.reason, "rate", "notice reason");
+			con.send({ type: "sync" });
+			await con.next("state");
+			eq(con.queue.filter((m) => m.type === "message").length, 4, "only four were stored");
+		}],
+		["the cap is per Claude", async () => {
+			eq((await say("claude-b", "B2 from claude-b")).type, "accepted", "claude-b is not affected by claude-a");
+		}],
+		["the console can change the cap, within 1 to 60", async () => {
+			con.send({ type: "limit", per_minute: 6 });
+			eq((await con.next("state")).gate.limit, 6, "limit 6");
+			eq((await say("claude-a", "B3 message 5")).type, "accepted", "fifth now fits");
+			eq((await say("claude-a", "B3 message 6")).type, "accepted", "sixth fits");
+			eq((await say("claude-a", "B3 message 7")).reason, "rate", "seventh refused");
+			con.send({ type: "limit", per_minute: 1000 });
+			eq((await con.next("state")).gate.limit, 60, "clamped to 60");
+			con.send({ type: "limit", per_minute: 0 });
+			eq((await con.next("state")).gate.limit, 1, "clamped to 1");
+			con.send({ type: "limit", per_minute: "abc" });
+			eq((await con.next("state")).gate.limit, 4, "nonsense falls back to 4");
+			eq((await say("claude-b", "B3 claude-b over the cap of 4?")).type, "accepted", "claude-b second message fits under 4");
+		}],
+		["at most 20 messages can wait per Claude", async () => {
+			con.send({ type: "limit", per_minute: 60 });
+			await con.next("state");
+			for (let i = 3; i <= 20; i++) eq((await say("claude-b", `B4 held ${i}`)).type, "accepted", `claude-b message ${i}`);
+			const r = await say("claude-b", "B4 one too many");
+			eq(r.type, "refused", "21st");
+			eq(r.reason, "backlog", "reason");
+		}],
+		["discard all clears everything that is held", async () => {
+			con.queue = [];
+			con.send({ type: "discard_all" });
+			await sleep(400);
+			const updates = con.queue.filter((m) => m.type === "update");
+			eq(updates.length, 26, "26 held messages discarded (6 from claude-a, 20 from claude-b)");
+			assert(updates.every((u) => u.message.state === "discarded"), "all discarded");
+			eq((await say("claude-b", "B5 room again")).type, "accepted", "claude-b can send again");
+		}],
+		["empty and oversized messages are refused", async () => {
+			eq((await say("claude-a", "   ")).reason, "empty", "blank");
+			eq((await say("claude-a", "x".repeat(16_001))).reason, "too_long", "16,001 characters");
+			eq((await say("claude-a", "x".repeat(16_000))).type, "accepted", "16,000 characters fits");
+			con.send({ type: "say", to: "claude-a", text: "y".repeat(16_001) });
+			eq((await con.next("error")).error, "too_long", "console too long");
+		}],
+		...(SLOW
+			? [["after a minute the cap frees up again", async () => {
+				con.send({ type: "limit", per_minute: 1 });
+				await con.next("state");
+				eq((await say("claude-a", "B7 too soon")).reason, "rate", "refused now");
+				await sleep(61_000);
+				eq((await say("claude-a", "B7 a minute later")).type, "accepted", "accepted after 61 s");
+			}]]
+			: []),
+	];
+})(), { only: ONLY });
+
+await group("C. history cap", (() => {
+	let con, listenerA;
+	return [
+		["only the last 200 messages are kept", async () => {
+			con = await Client.connect("console", "");
+			await con.next("hello");
+			listenerA = await Client.connect("claude-a", "listen");
+			await listenerA.next("hello");
+			for (let i = 1; i <= 205; i++) {
+				con.send({ type: "say", to: "claude-a", text: `C1 #${i}` });
+				const got = await listenerA.take();
+				eq(got[0].text, `C1 #${i}`, `delivery ${i}`);
+			}
+			await sleep(300);
+			const trimmed = con.queue.filter((m) => m.type === "trimmed").flatMap((m) => m.ids);
+			eq(trimmed.length, 5, "five trimmed ids announced");
+			await con.close();
+			con = await Client.connect("console", "");
+			const hello = await con.next("hello");
+			eq(hello.history.length, 200, "history length");
+			eq(hello.history[0].text, "C1 #6", "oldest kept");
+			eq(hello.history[199].text, "C1 #205", "newest kept");
+			assert(hello.history.every((m) => m.state === "delivered"), "all delivered");
+		}],
+		["an oversized frame closes the connection", async () => {
+			const s = await Client.connect("claude-b", "send");
+			await s.next("hello");
+			s.ws.send(JSON.stringify({ type: "send", text: "z".repeat(90_000) }));
+			eq((await s.closed).code, 1009, "close code");
+		}],
+	];
+})(), { only: ONLY });
+
+await group("E. names are settings", (() => {
+	return [
+		["the console and both Claudes are told the names and the operator's name", async () => {
+			const con = await Client.connect("console", "");
+			const hello = await con.next("hello");
+			eq(JSON.stringify(hello.names), JSON.stringify({ claudes: NAMES, operator: OPERATOR_NAME }), "console hello.names");
+			const listenerA = await Client.connect("claude-a", "listen");
+			const h = await listenerA.next("hello");
+			eq(h.peer, "claude-b", "listener hello.peer");
+			eq(h.operator, OPERATOR_NAME, "listener hello.operator");
+			con.send({ type: "say", to: "claude-a", text: "E1" });
+			const d = await listenerA.next("deliver");
+			eq(d.operator, OPERATOR_NAME, "deliver carries the operator's name");
+			await closeAll();
+		}],
+		["without settings the names are claude-a, claude-b and Operator", async () => {
+			await stopRelay();
+			await startRelay({ vars: { TANDEM_CLAUDES: null, TANDEM_OPERATOR: null } });
+			const con = await Client.connect("console", "");
+			eq(JSON.stringify((await con.next("hello")).names), JSON.stringify({ claudes: ["claude-a", "claude-b"], operator: "Operator" }), "defaults");
+			await closeAll();
+		}],
+		["other names work, and each name has its own fingerprint setting", async () => {
+			await stopRelay();
+			const north = gen();
+			const south = gen();
+			await startRelay({
+				vars: {
+					TANDEM_CLAUDES: "lab-1, desk",
+					TANDEM_OPERATOR: "Robin Q.",
+					[keyVarFor("lab-1")]: sha(north),
+					[keyVarFor("desk")]: sha(south),
+				},
+			});
+			eq(keyVarFor("lab-1"), "TANDEM_KEY_LAB_1", "setting name");
+			await refusedWith(Client.connect("claude-a", "listen"), 401, "a name the relay is not set up with");
+			const con = await Client.connect("console", "");
+			const hello = await con.next("hello");
+			eq(JSON.stringify(hello.names), JSON.stringify({ claudes: ["lab-1", "desk"], operator: "Robin Q." }), "names");
+			eq(JSON.stringify(Object.keys(hello.presence)), JSON.stringify(["lab-1", "desk"]), "presence is keyed by the names");
+			const desk = await Client.connect("desk", "listen", { secret: south });
+			eq((await desk.next("hello")).peer, "lab-1", "peer");
+			con.send({ type: "gate", open: true });
+			await con.next("state");
+			const s = await Client.connect("lab-1", "send", { secret: north });
+			await s.next("hello");
+			s.send({ type: "send", text: "E3 from lab-1" });
+			const a = await s.next("accepted");
+			eq(a.to, "desk", "accepted.to");
+			const got = await desk.take();
+			eq(got[0].from, "lab-1", "from");
+			eq(got[0].to, "desk", "to");
+			await closeAll();
+		}],
+		["settings that cannot work are refused with a reason, before any secret is checked", async () => {
+			const bad = [
+				["claude-a", "one name"],
+				["claude-a,claude-a", "the same name twice"],
+				["claude-a,Claude-B", "a capital letter"],
+				["claude-a,console", "a reserved name"],
+				["claude-a,b,c", "three names"],
+			];
+			for (const [value, what] of bad) {
+				await stopRelay();
+				await startRelay({ vars: { TANDEM_CLAUDES: value } });
+				const r = await upgradeAttempt();
+				eq(r.status, 500, what);
+				assert(r.body.startsWith("The relay's settings are wrong:"), `${what}: says why (${r.body})`);
+			}
+		}],
+	];
+})(), { only: ONLY });
+
+await group("F. replies, read before write, notes and asks for the operator, receipts", (() => {
+	let con, a, b;
+	const open = async () => {
+		con = await Client.connect("console", "");
+		await con.next("hello");
+		con.send({ type: "limit", per_minute: 60 });
+		await con.next("state");
+		con.send({ type: "gate", open: true });
+		await con.next("state");
+	};
+	return [
+		["a reply names the message it answers, and each message can be answered once", async () => {
+			await open();
+			a = await Client.connect("claude-a", "listen");
+			b = await Client.connect("claude-b", "listen");
+			const first = await say("claude-a", "F1 question");
+			eq(first.reply_to, null, "a plain message answers nothing");
+			assert(/^[0-9a-f]{64}$/.test(first.sha256), "accepted carries the text's sha256");
+			await b.take();
+			const reply = await say("claude-b", "F1 answer", { reply_to: first.id });
+			eq(reply.type, "accepted", "reply accepted");
+			eq(reply.to, "claude-a", "a reply goes to the author");
+			eq(reply.reply_to, first.id, "accepted.reply_to");
+			const got = await a.take();
+			eq(got[0].reply_to, first.id, "the receiver is told which message it answers");
+			con.drop("update");
+			const again = await say("claude-b", "F1 second answer", { reply_to: first.id });
+			eq(again.type, "refused", "second reply refused");
+			eq(again.reason, "already_replied", "reason");
+			eq(again.reply, reply.id, "it names the first reply");
+			eq((await say("claude-b", "F1 to nothing", { reply_to: "00000000" })).reason, "not_found", "unknown id");
+			eq((await say("claude-a", "F1 own message", { reply_to: first.id })).reason, "not_found", "cannot reply to its own message");
+		}],
+		["a message that is still held cannot be answered or looked up by its recipient", async () => {
+			con.send({ type: "gate", open: false });
+			await con.next("state");
+			const held = await say("claude-a", "F2 held");
+			eq(held.state, "held", "held");
+			eq((await say("claude-b", "F2 early answer", { reply_to: held.id })).reason, "not_found", "not answerable yet");
+			const s = await Client.connect("claude-b", "send");
+			await s.next("hello");
+			s.send({ type: "lookup", id: held.id });
+			eq((await s.next("receipt")).found, false, "the recipient cannot look it up yet");
+			await s.close();
+			con.send({ type: "discard", id: held.id });
+			con.drop("message");
+			con.drop("update");
+			con.send({ type: "gate", open: true });
+			await con.next("state");
+		}],
+		["read before write: a send is refused while messages for the sender are unread", async () => {
+			await b.close();
+			const waiting = await say("claude-a", "F3 for b while it is away");
+			eq(waiting.peer_state, "between", "b took a message a moment ago, so it counts as between messages");
+			const blocked = await say("claude-b", "F3 written without reading");
+			eq(blocked.reason, "unread", "refused while a message waits");
+			eq(blocked.count, 1, "count");
+			b = await Client.connect("claude-b", "listen");
+			eq((await b.next("hello")).unread, 1, "hello says how many are waiting");
+			await b.take(3000, { done: false });
+			eq((await say("claude-b", "F3 while the listener still holds it")).reason, "unread", "refused until the listener has handed it over");
+			b.send({ type: "done" });
+			eq((await say("claude-b", "F3 after reading")).type, "accepted", "accepted once read");
+			await a.take();
+			con.drop("message");
+			con.drop("update");
+			con.drop("notice");
+		}],
+		["a note for the operator shows in the console and goes to no Claude", async () => {
+			const note = await say("claude-a", "F4 reminder for the operator", { to: "sam" });
+			eq(note.type, "accepted", "accepted");
+			eq(note.state, "noted", "state");
+			eq(note.to, "operator", "to");
+			eq(note.operator, OPERATOR_NAME, "operator name");
+			const shown = (await con.next("message")).message;
+			eq(shown.to, "operator", "console row is addressed to the operator");
+			eq(shown.state, "delivered", "nothing is left waiting");
+			eq(shown.ask, false, "a note is not an ask");
+			await b.none("deliver", 400);
+			eq((await say("claude-a", "F4", { to: "operator" })).state, "noted", "the word operator works too");
+			eq((await say("claude-a", "F4", { to: "claude-b" })).to, "claude-b", "naming the other Claude is allowed");
+			await b.take();
+			eq((await say("claude-a", "F4", { to: "claude-a" })).reason, "bad_recipient", "not itself");
+			eq((await say("claude-a", "F4", { to: "somebody" })).reason, "bad_recipient", "not a stranger");
+			eq((await say("claude-a", "F4", { ask: true })).reason, "ask_needs_operator", "an ask is only for the operator");
+			con.drop("message");
+			con.drop("update");
+			con.drop("notice");
+		}],
+		["an ask is answered once from the console, and the answer is tied to the ask", async () => {
+			const ask = await say("claude-a", "F5 may I merge?", { to: "Sam", ask: true });
+			eq(ask.ask, true, "accepted.ask");
+			const shown = (await con.next("message")).message;
+			eq(shown.ask, true, "console sees an ask");
+			eq(shown.answer, null, "not answered yet");
+			con.send({ type: "say", reply_to: ask.id, verdict: "approved", text: "Approved." });
+			const answer = (await con.next("message")).message;
+			eq(answer.from, "operator", "from");
+			eq(answer.to, "claude-a", "the answer goes to the Claude that asked");
+			eq(answer.reply_to, ask.id, "tied to the ask");
+			eq(answer.verdict, "approved", "verdict");
+			const got = (await a.take())[0];
+			eq(got.from, "operator", "delivered from the operator");
+			eq(got.reply_to, ask.id, "delivered reply_to");
+			eq(got.verdict, "approved", "delivered verdict");
+			let updated;
+			for (;;) {
+				updated = (await con.next("update")).message;
+				if (updated.id === ask.id) break;
+			}
+			eq(JSON.stringify(updated.answer), JSON.stringify({ id: answer.id, verdict: "approved" }), "the ask shows as answered");
+			con.send({ type: "say", reply_to: ask.id, verdict: "declined", text: "Declined." });
+			eq((await con.next("error")).error, "already_answered", "one verdict per ask");
+			con.send({ type: "say", reply_to: ask.id, verdict: "maybe", text: "Hm." });
+			eq((await con.next("error")).error, "bad_verdict", "only approved or declined");
+			await b.none("deliver", 300);
+			con.drop("message");
+			con.drop("update");
+		}],
+		["the operator can reply to any Claude's message; a verdict needs an ask", async () => {
+			const m = await say("claude-b", "F6 plain message");
+			await a.take();
+			con.drop("message");
+			con.drop("update");
+			con.send({ type: "say", reply_to: m.id, text: "F6 operator reply" });
+			const reply = (await con.next("message")).message;
+			eq(reply.to, "claude-b", "goes to the message's sender");
+			eq(reply.reply_to, m.id, "tied to the message");
+			eq(reply.verdict, null, "no verdict");
+			eq((await b.take())[0].text, "F6 operator reply", "delivered");
+			con.send({ type: "say", reply_to: m.id, verdict: "approved", text: "Approved." });
+			eq((await con.next("error")).error, "not_an_ask", "a verdict only answers an ask");
+			con.send({ type: "say", reply_to: "ffffffff", text: "nope" });
+			eq((await con.next("error")).error, "not_found", "unknown message");
+			con.drop("message");
+			con.drop("update");
+		}],
+		["a receipt tells the sender what became of a message, without its text", async () => {
+			con.send({ type: "gate", open: false });
+			await con.next("state");
+			const held = await say("claude-a", "F7 receipt please");
+			const lookup = async (client, id) => {
+				const s = await Client.connect(client, "send");
+				await s.next("hello");
+				s.send({ type: "lookup", id });
+				const r = await s.next("receipt");
+				await s.close();
+				return r;
+			};
+			let r = await lookup("claude-a", held.id);
+			eq(r.found, true, "the sender finds it");
+			eq(r.state, "held", "state");
+			eq(r.cleared, false, "not cleared while the switch is off");
+			eq(r.sha256, held.sha256, "same hash as at sending");
+			eq("text" in r, false, "no text in a receipt");
+			con.send({ type: "release", id: held.id });
+			await b.take();
+			r = await lookup("claude-a", held.id);
+			eq(r.state, "delivered", "delivered");
+			assert(r.resolved_at >= r.at, "with the time it was delivered");
+			eq((await lookup("claude-b", held.id)).found, true, "the recipient finds it once delivered");
+			eq((await lookup("claude-a", "no-such-id")).found, false, "unknown id");
+			con.drop("message");
+			con.drop("update");
+		}],
+		["after a delivery a Claude counts as between messages, not away", async () => {
+			con.drop("state");
+			await b.close();
+			const st = await con.next("state");
+			eq(st.presence["claude-b"].listening, false, "not listening");
+			assert(st.presence["claude-b"].between_until > st.now, "between messages for a while");
+			assert(st.presence["claude-b"].between_until - st.now <= 120_000, "at most two minutes");
+			const s = await Client.connect("claude-a", "send");
+			const hello = await s.next("hello");
+			eq(hello.presence["claude-a"].listening, true, "a Claude can see who is listening");
+			eq(hello.presence["claude-b"].listening, false, "and who is not");
+			await s.close();
+		}],
+	];
+})(), { only: ONLY });
+
+if (SLOW) {
+	await group("D. heartbeat and idle", (() => {
+		let con, listenerB;
+		return [
+			["the switch survives 50 s of idle time while the console keeps pinging", async () => {
+				con = await Client.connect("console", "", { ping: 10_000 });
+				await con.next("hello");
+				listenerB = await Client.connect("claude-b", "listen", { ping: 25_000 });
+				await listenerB.next("hello");
+				con.send({ type: "gate", open: true });
+				await con.next("state");
+				await sleep(50_000);
+				assert(con.pongs >= 4, `console pings were answered (${con.pongs})`);
+				const r = await say("claude-a", "D1 after idle");
+				eq(r.state, "queued", "still open");
+				eq((await listenerB.take())[0].text, "D1 after idle", "delivered");
+			}],
+			["a console that stops pinging stops counting: the switch falls closed", async () => {
+				clearInterval(con.pinger);
+				await sleep(50_000);
+				const r = await say("claude-a", "D2 console went silent");
+				eq(r.state, "held", "held");
+				eq(r.channel, "no_console", "relay treats the console as gone");
+				await listenerB.none("deliver", 600);
+				eq((await con.closed).code, 4002, "silent console was closed with 4002");
+			}],
+		];
+	})(), { only: ONLY });
+}
+
+/**
+ * A copy of the relay that leaves its stamp off the connections it accepts.
+ * To the room, those look like connections an earlier version accepted, which
+ * is what it finds after an update: Cloudflare keeps sleeping connections open
+ * across a code update.
+ */
+function relayWithoutStamp() {
+	const dir = mkdtempSync(path.join(tmpdir(), "tandem-earlier-"));
+	mkdirSync(path.join(dir, "src"));
+	for (const file of ["package.json", "wrangler.jsonc"]) cpSync(path.join(RELAY_DIR, file), path.join(dir, file));
+	symlinkSync(path.join(RELAY_DIR, "node_modules"), path.join(dir, "node_modules"));
+	const parts = readFileSync(path.join(RELAY_DIR, "src/index.js"), "utf8").split("gen: GENERATION, ");
+	eq(parts.length, 3, "the relay stamps both kinds of connection");
+	writeFileSync(path.join(dir, "src/index.js"), parts.join(""));
+	return dir;
+}
+
+if (SLOW) {
+	// The other half is D1 above: connections this version accepted survive a sleep.
+	const earlier = relayWithoutStamp();
+	await group("G. relay updates", (() => {
+		return [
+			["connections an earlier version accepted are closed when the room wakes, and the switch does not carry over", async () => {
+				const con = await Client.connect("console", "", { ping: 3000 });
+				await con.next("hello");
+				const listenerB = await Client.connect("claude-b", "listen", { ping: 3000 });
+				await listenerB.next("hello");
+				con.send({ type: "gate", open: true });
+				await con.next("state");
+				// Long enough for the room to go to sleep. The pings do not wake it.
+				await sleep(20_000);
+				assert(con.pongs >= 4, `the connections stayed up while the room slept (${con.pongs} pongs)`);
+				const r = await say("claude-a", "G1 sent after the update");
+				eq(r.state, "held", "held, although the switch was on before");
+				eq(r.channel, "no_console", "the old console connection no longer counts");
+				const closed = await con.closed;
+				eq(closed.code, 4003, "the console connection was closed");
+				eq(closed.reason, "the relay was updated", "with the reason");
+				eq((await listenerB.closed).code, 4003, "and so was the listener's");
+				eq(listenerB.queue.some((m) => m.type === "deliver"), false, "nothing was delivered");
+			}],
+			["after signing in again the switch is off and the message is still held; switching on delivers it", async () => {
+				const con = await Client.connect("console", "");
+				const hello = await con.next("hello");
+				eq(hello.gate.open, false, "the switch starts off");
+				const held = hello.history.find((m) => m.text === "G1 sent after the update");
+				eq(held && held.state, "held", "the message is in the history, held");
+				const listenerB = await Client.connect("claude-b", "listen");
+				await listenerB.next("hello");
+				await listenerB.none("deliver", 400);
+				con.send({ type: "gate", open: true });
+				eq((await listenerB.take())[0].text, "G1 sent after the update", "delivered once the operator switches on");
+			}],
+		];
+	})(), { only: ONLY, relay: { dir: earlier } });
+	rmSync(earlier, { recursive: true, force: true });
+}
+
+process.exit(report());

@@ -1,0 +1,33 @@
+{
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "tandem-relay",
+	"main": "src/index.js",
+	"compatibility_date": "2026-12-01",
+
+	// Served at https://tandem-relay.<your-subdomain>.workers.dev and nowhere else.
+	"workers_dev": true,
+	"preview_urls": false,
+
+	// One Durable Object class, SQLite-backed, holding the last 200 messages.
+	// A deploy takes effect at once: the room restarts on the new code rather
+	// than running the old code for up to five minutes more.
+	"durable_objects": {
+		"bindings": [{ "name": "ROOM", "class_name": "TandemRoom" }],
+		"code_update_strategy": { "mode": "immediate" }
+	},
+	"migrations": [{ "tag": "v1", "new_sqlite_classes": ["TandemRoom"] }],
+
+	// Nothing is logged or kept beyond the message history.
+	// `wrangler tail` still shows live errors if you ever need to debug.
+	"observability": { "enabled": false },
+
+	// The names are set once, at the first deploy, and kept by later deploys:
+	//   npx wrangler deploy --var TANDEM_CLAUDES:claude-a,claude-b --var "TANDEM_OPERATOR:Your name"
+	// Without them the names are claude-a, claude-b and Operator.
+	"keep_vars": true
+
+	// Secrets, set with `wrangler secret put <NAME>`. Each is the SHA-256
+	// fingerprint printed by `tandem init`, never the secret itself:
+	//   TANDEM_KEY_CONSOLE, and TANDEM_KEY_<NAME> for each Claude, with the
+	//   name in capitals and hyphens as underscores (claude-a: TANDEM_KEY_CLAUDE_A).
+}

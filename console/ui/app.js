@@ -1,0 +1,839 @@
+// Tandem console, the page inside the window.
+//
+// The Rust side owns the secret and the relay connection. This page receives
+// relay messages as "relay" events and asks for actions with relay_send. It
+// keeps no secrets and stores nothing in the browser.
+
+"use strict";
+
+(() => {
+	const T = window.__TAURI__;
+	const invoke = (command, args) => T.core.invoke(command, args);
+
+	const WINDOW_MS = 60_000;
+	const OPERATOR = "operator"; // `from` of messages typed in this console
+
+	const $ = (id) => document.getElementById(id);
+	const ui = {
+		channel: $("channel"),
+		wire: document.querySelector(".wire"),
+		sw: $("switch"),
+		capDown: $("cap-down"),
+		capUp: $("cap-up"),
+		capValue: $("cap-value"),
+		strip: document.querySelector(".strip"),
+		heldText: $("held-text"),
+		discardAll: $("discard-all"),
+		toast: $("toast"),
+		relay: $("relay-status"),
+		log: $("log"),
+		empty: $("empty"),
+		blocker: $("blocker"),
+		blockerTitle: $("blocker-title"),
+		blockerText: $("blocker-text"),
+		blockerCode: $("blocker-code"),
+		blockerPass: $("blocker-pass"),
+		blockerError: $("blocker-error"),
+		blockerAction: $("blocker-action"),
+		compose: $("compose"),
+		composeTitle: $("compose-title"),
+		composeNote: $("compose-note"),
+		targets: $("targets"),
+		draft: $("draft"),
+		send: $("send"),
+		cancelEdit: $("cancel-edit"),
+		reader: $("reader"),
+		readerTitle: $("reader-title"),
+		readerBody: $("reader-body"),
+		readerClose: $("reader-close"),
+	};
+
+	const state = {
+		link: "connecting",
+		online: false, // connected and greeted by the relay
+		// The relay decides the names. Until it has said hello they are blank.
+		names: { a: "", b: "", operator: "Operator" },
+		gate: { console: false, open: false, limit: 4 },
+		presence: {},
+		messages: new Map(), // id -> message, in arrival order
+		rows: new Map(), // id -> <article>. The two copies of a note to both share one.
+		groups: new Map(), // group -> <article>, for notes to both
+		limits: { rate_ceiling: 60 },
+		pref: null, // saved cap, if any
+		target: "",
+		editing: null,
+		replying: null, // id of the message a reply is being written to
+		skew: 0, // this PC's clock minus the relay's, in ms
+		lastDay: "",
+		wasOpen: false,
+	};
+
+	const clock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
+	const dayName = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric" });
+	const isOperator = (name) => name === OPERATOR;
+	const person = (name) => (isOperator(name) ? state.names.operator : name);
+
+	// ---------------------------------------------------------- relay ----
+
+	function send(message) {
+		return invoke("relay_send", { message }).catch((why) => toast(String(why)));
+	}
+
+	function onRelay(m) {
+		switch (m.type) {
+			case "hello":
+				return onHello(m);
+			case "state":
+				state.gate = m.gate;
+				state.presence = m.presence;
+				if (m.now) state.skew = Date.now() - m.now;
+				renderChannel();
+				relabelAll();
+				return;
+			case "message":
+				addMessage(m.message, true);
+				renderHeld();
+				renderMeters();
+				return;
+			case "update":
+				return onUpdate(m.message);
+			case "trimmed":
+				for (const id of m.ids) removeMessage(id);
+				return;
+			case "notice":
+				return onNotice(m);
+			case "error":
+				return toast(errorText(m.error));
+		}
+	}
+
+	function onHello(m) {
+		state.online = true;
+		if (m.names) applyNames(m.names);
+		state.gate = m.gate;
+		state.presence = m.presence;
+		if (m.now) state.skew = Date.now() - m.now;
+		state.limits = m.limits || state.limits;
+
+		// Start the log again from the relay's history.
+		for (const row of state.rows.values()) row.remove();
+		for (const extra of ui.log.querySelectorAll(".day, .note")) extra.remove();
+		state.rows.clear();
+		state.groups.clear();
+		state.messages.clear();
+		state.lastDay = "";
+		leaveCompose();
+		for (const message of m.history) addMessage(message, false);
+		renderChannel();
+		renderHeld();
+		renderMeters();
+		scrollToEnd();
+
+		// The relay starts every console connection at its default cap.
+		if (state.pref && state.pref !== m.gate.limit) send({ type: "limit", per_minute: state.pref });
+		if (state.wasOpen) toast("Reconnected. The switch is off again.");
+		state.wasOpen = false;
+	}
+
+	function onUpdate(message) {
+		const before = state.messages.get(message.id);
+		if (!before) return addMessage(message, true);
+		state.messages.set(message.id, message);
+		paintRow(message);
+		renderHeld();
+		if (before.state === "held" && message.state === "delivered") pulse(message.from, message.to);
+		if (state.editing === message.id && labelOf(message) !== "held") {
+			leaveCompose();
+			toast("That message is no longer held.");
+		}
+	}
+
+	function onNotice(m) {
+		const who = person(m.client);
+		const at = clock.format(new Date(m.at));
+		let text = `${who} tried to send at ${at} and was refused.`;
+		if (m.reason === "rate") text = `${who} reached the cap of ${m.limit} a minute at ${at}. That message was refused.`;
+		if (m.reason === "backlog") text = `${who} already has ${m.max} messages waiting. Another one was refused at ${at}.`;
+		if (m.reason === "too_long") text = `${who} sent a message longer than ${m.max} characters at ${at}. It was refused.`;
+		if (m.reason === "unread") text = `${who} tried to send at ${at} before reading what was waiting for it. That message was refused.`;
+		if (m.reason === "already_replied") text = `${who} tried to answer the same message twice at ${at}. The second reply was refused.`;
+		// Slips in how the command was typed. The Claude is told; nothing for you to do.
+		if (["empty", "not_found", "bad_recipient", "ask_needs_operator"].includes(m.reason)) return;
+		const stick = nearEnd();
+		const note = document.createElement("p");
+		note.className = "note";
+		note.textContent = text;
+		ui.log.append(note);
+		ui.empty.hidden = true;
+		if (stick) scrollToEnd();
+	}
+
+	function errorText(code) {
+		return (
+			{
+				not_held: "That message is no longer held.",
+				already_on_its_way: "That message is already on its way.",
+				empty: "There is nothing to send.",
+				too_long: "That is longer than a message can be.",
+				backlog: "Too many of your messages are still waiting.",
+				bad_recipient: "Pick who the message is for.",
+				not_found: "That message is no longer there to reply to.",
+				already_answered: "You already answered that ask.",
+				not_an_ask: "That message is not an ask.",
+				bad_verdict: "The answer was not understood.",
+			}[code] || `The relay answered: ${code}`
+		);
+	}
+
+	// ----------------------------------------------------------- link ----
+
+	function onLink(link) {
+		if (!link || !link.state) return;
+		const was = state.online;
+		state.link = link.state;
+		if (link.state !== "connected") {
+			if (was && state.gate.open) state.wasOpen = true;
+			state.online = false;
+			state.gate = { console: false, open: false, limit: state.gate.limit };
+			state.presence = {};
+			leaveCompose();
+			relabelAll();
+		}
+		const words = {
+			connecting: "Connecting to the relay",
+			connected: "Relay connected",
+			offline: "Relay not reachable. Trying again.",
+			setup: "Not set up",
+			locked: "Locked",
+			unauthorized: "Secret refused",
+			replaced: "Stopped",
+		};
+		ui.relay.textContent = words[link.state] || link.state;
+		ui.relay.title = link.state === "offline" || link.state === "connected" ? link.detail || "" : "";
+		ui.relay.classList.toggle("bad", link.state !== "connected" && link.state !== "connecting");
+
+		const block = {
+			setup: {
+				title: "This PC is not set up for the console yet",
+				text: "Create the console's secret and tell it where the relay is. In a terminal on this PC, run the line below, then enroll the fingerprint it prints.",
+				code: "tandem init --as console --relay <relay address>",
+				action: "Check again",
+				note: link.detail,
+			},
+			locked: {
+				title: "Enter the console passphrase",
+				text: "This console's secret is kept under a passphrase. It is asked for each time the console opens.",
+				action: "Unlock",
+				pass: true,
+			},
+			unauthorized: {
+				title: "The relay refused this console's secret",
+				text: "The relay does not have this PC's console fingerprint. Enroll it on the relay as TANDEM_KEY_CONSOLE. It is a fingerprint, not the secret.",
+				code: link.detail,
+				action: "Try again",
+			},
+			replaced: {
+				title: "Another Tandem console took over",
+				text: "A second console connected with the same secret, so this one stopped. The switch is off on the new one.",
+				action: "Take over here",
+			},
+		}[link.state];
+		ui.blocker.hidden = !block;
+		if (block) {
+			ui.blockerTitle.textContent = block.title;
+			ui.blockerText.textContent = block.note ? `${block.text} (${block.note})` : block.text;
+			ui.blockerCode.hidden = !block.code;
+			ui.blockerCode.textContent = block.code || "";
+			ui.blockerAction.textContent = block.action;
+			ui.blockerAction.disabled = false;
+			const asking = !!block.pass;
+			if (asking && ui.blockerPass.hidden) {
+				ui.blockerPass.hidden = false;
+				ui.blockerPass.focus();
+			}
+			if (!asking) {
+				ui.blockerPass.hidden = true;
+				ui.blockerPass.value = "";
+				ui.blockerError.textContent = "";
+			}
+		} else {
+			ui.blockerPass.hidden = true;
+			ui.blockerPass.value = "";
+			ui.blockerError.textContent = "";
+		}
+		renderChannel();
+		renderHeld();
+	}
+
+	// -------------------------------------------------------- channel ----
+
+	/** Put the relay's names on the two ends of the line and on the compose buttons. */
+	function applyNames(names) {
+		const [a, b] = names.claudes || [];
+		state.names = { a: a || "", b: b || "", operator: names.operator || "Operator" };
+		for (const [side, name] of [["a", state.names.a], ["b", state.names.b]]) {
+			for (const part of ui.channel.querySelectorAll(`.end-${side}, .sub-${side}`)) part.dataset.claude = name;
+			ui.channel.querySelector(`.end-${side} .name`).textContent = name;
+		}
+		const [first, second] = ui.targets.querySelectorAll("button");
+		first.dataset.to = state.names.a;
+		first.textContent = state.names.a;
+		second.dataset.to = state.names.b;
+		second.textContent = state.names.b;
+		if (![state.names.a, state.names.b, "both"].includes(state.target)) state.target = state.names.a;
+		renderCompose();
+	}
+
+	function renderChannel() {
+		const open = state.online && state.gate.open;
+		ui.channel.classList.toggle("open", open);
+		ui.sw.setAttribute("aria-checked", open ? "true" : "false");
+		ui.sw.disabled = !state.online;
+		ui.capValue.textContent = String(state.gate.limit);
+		ui.capDown.disabled = !state.online || state.gate.limit <= 1;
+		ui.capUp.disabled = !state.online || state.gate.limit >= (state.limits.rate_ceiling || 60);
+		renderPresence();
+		ui.draft.disabled = !state.online;
+		ui.send.disabled = !state.online;
+		renderMeters();
+	}
+
+	/**
+	 * Each Claude is listening, between messages, or not listening. A listener
+	 * exits to hand its Claude a message, so for a short while after a delivery
+	 * "no listener" means between messages, not away.
+	 */
+	function renderPresence() {
+		for (const part of ui.channel.querySelectorAll(".end, .sub")) {
+			const p = state.presence[part.dataset.claude];
+			const listening = state.online && !!p?.listening;
+			const between = state.online && !listening && !!p?.between_until && p.between_until + state.skew > Date.now();
+			part.classList.toggle("listening", listening);
+			part.classList.toggle("between", between);
+			const words = part.querySelector(".presence");
+			if (words) words.textContent = listening ? "listening" : between ? "between messages" : "not listening";
+		}
+	}
+
+	function renderMeters() {
+		const now = Date.now();
+		for (const meter of ui.channel.querySelectorAll(".sub")) {
+			const who = meter.dataset.claude;
+			let used = 0;
+			for (const m of state.messages.values()) if (m.from === who && now - m.at < WINDOW_MS) used++;
+			const limit = state.gate.limit;
+			meter.querySelector(".count").textContent = `sent ${used} of ${limit} this minute`;
+			meter.querySelector(".bar i").style.width = `${Math.min(100, (used / limit) * 100)}%`;
+			meter.classList.toggle("full", used >= limit);
+		}
+	}
+
+	function setCap(n) {
+		const next = Math.max(1, Math.min(state.limits.rate_ceiling || 60, n));
+		if (next === state.gate.limit) return;
+		state.pref = next;
+		send({ type: "limit", per_minute: next });
+		invoke("save_rate", { perMinute: next }).catch(() => {});
+	}
+
+	/** One dot along the line, from the sender's end to the recipient's. */
+	function pulse(from, to) {
+		if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+		const start = from === state.names.a ? 0 : from === state.names.b ? 100 : 50;
+		const end = to === state.names.a ? 0 : 100;
+		const dot = document.createElement("i");
+		dot.className = "packet";
+		ui.wire.append(dot);
+		dot.animate(
+			[
+				{ left: `${start}%`, opacity: 0 },
+				{ left: `${start}%`, opacity: 1, offset: 0.06 },
+				{ left: `${end}%`, opacity: 1, offset: 0.94 },
+				{ left: `${end}%`, opacity: 0 },
+			],
+			{ duration: start === 50 ? 480 : 760, easing: "cubic-bezier(.45, .05, .3, 1)" },
+		).finished.then(
+			() => dot.remove(),
+			() => dot.remove(),
+		);
+	}
+
+	// ----------------------------------------------------------- rows ----
+
+	/**
+	 * held: waiting for you. queued: cleared, waiting for the other Claude to
+	 * listen. A Claude's note to you is "for you", and an ask is "asks you"
+	 * until you answer it.
+	 */
+	function labelOf(m) {
+		if (m.to === OPERATOR) {
+			if (!m.ask) return "for you";
+			if (!m.answer) return "asks you";
+			// A reply in words leaves the ask open for a yes or no.
+			return m.answer.verdict || "you replied";
+		}
+		if (m.state === "delivered") return "sent";
+		if (m.state === "discarded") return "discarded";
+		return m.released || (state.online && state.gate.open) ? "queued" : "held";
+	}
+
+	function addMessage(m, live) {
+		if (state.messages.has(m.id)) {
+			state.messages.set(m.id, m);
+			return paintRow(m);
+		}
+		const stick = live && nearEnd();
+		state.messages.set(m.id, m);
+
+		// A note to both Claudes is stored as one copy per Claude. The second
+		// copy joins the first one's row instead of getting a row of its own.
+		const shared = m.group ? state.groups.get(m.group) : null;
+		if (shared) {
+			shared.dataset.ids = `${shared.dataset.ids} ${m.id}`;
+			state.rows.set(m.id, shared);
+			return paintRow(m);
+		}
+
+		const day = new Date(m.at).toDateString();
+		if (day !== state.lastDay) {
+			state.lastDay = day;
+			const mark = document.createElement("div");
+			mark.className = "day";
+			mark.textContent = dayName.format(new Date(m.at));
+			ui.log.append(mark);
+		}
+
+		const row = document.createElement("article");
+		row.className = `msg ${m.from === state.names.a ? "lane-a" : m.from === state.names.b ? "lane-b" : "lane-op"}`;
+		row.dataset.id = m.id;
+		row.dataset.ids = m.id;
+		if (m.group) state.groups.set(m.group, row);
+
+		const meta = document.createElement("header");
+		meta.className = "meta";
+		const from = document.createElement("span");
+		from.className = "from";
+		from.textContent = person(m.from);
+		const mine = isOperator(m.from);
+		const toMe = m.to === OPERATOR;
+		const toWords = mine ? (m.also_to ? "to both" : `to ${m.to}`) : toMe ? `to ${state.names.operator}` : "";
+		if (toWords) {
+			const to = document.createElement("span");
+			to.className = "to";
+			to.textContent = toWords;
+			from.append(to);
+		}
+		if (m.reply_to) {
+			// Which message this one answers, named by its time. Clicking shows it.
+			const original = state.messages.get(m.reply_to);
+			const re = document.createElement("button");
+			re.type = "button";
+			re.className = "re";
+			re.dataset.ref = m.reply_to;
+			re.textContent = original ? `reply to ${clock.format(new Date(original.at))}` : "reply";
+			re.title = original ? original.text.split("\n")[0].slice(0, 200) : "The message it answers is no longer in the list.";
+			re.disabled = !original;
+			from.append(re);
+		}
+		const acts = document.createElement("span");
+		acts.className = "acts";
+		// Which buttons a row can ever show is fixed by what kind of row it is.
+		const buttons = mine
+			? [
+					["act-discard", "Discard", "ghost"],
+					["act-open", "Open", "ghost"],
+				]
+			: toMe
+				? [
+						["act-approve", "Approve", "solid"],
+						["act-decline", "Decline", "ghost"],
+						["act-reply", "Reply", "ghost"],
+						["act-open", "Open", "ghost"],
+					]
+				: [
+						["act-send", "Send", "solid"],
+						["act-edit", "Edit", "ghost"],
+						["act-discard", "Discard", "ghost"],
+						["act-open", "Open", "ghost"],
+					];
+		for (const [cls, text, kind] of buttons) {
+			const b = document.createElement("button");
+			b.type = "button";
+			b.className = `${kind} ${cls}`;
+			b.textContent = text;
+			b.dataset.act = cls.slice(4);
+			acts.append(b);
+		}
+		const status = document.createElement("span");
+		status.className = "status";
+		const time = document.createElement("time");
+		time.dateTime = new Date(m.at).toISOString();
+		time.textContent = clock.format(new Date(m.at));
+		meta.append(from, acts, status, time);
+
+		const body = document.createElement("div");
+		body.className = "body";
+		const sizer = document.createElement("p");
+		sizer.className = "sizer";
+		sizer.setAttribute("aria-hidden", "true");
+		const text = document.createElement("p");
+		text.className = "text";
+		body.append(sizer, text);
+
+		row.append(meta, body);
+		ui.log.append(row);
+		state.rows.set(m.id, row);
+		ui.empty.hidden = true;
+		paintRow(m);
+		if (stick) scrollToEnd();
+	}
+
+	/** The messages a row stands for: one, or the two copies of a note to both. */
+	const copiesOf = (row) => row.dataset.ids.split(" ").map((id) => state.messages.get(id)).filter(Boolean);
+
+	function paintRow(m) {
+		const row = state.rows.get(m.id);
+		if (!row) return;
+		const copies = copiesOf(row);
+		// A note to both shows how far its least advanced copy has got.
+		const labels = copies.map(labelOf);
+		const label = copies.length > 1 ? ["queued", "sent", "discarded"].find((l) => labels.includes(l)) || labels[0] : labelOf(m);
+		const toMe = m.to === OPERATOR;
+		for (const name of ["held", "queued", "sent", "discarded"]) row.classList.toggle(`is-${name}`, !toMe && name === label);
+		row.classList.toggle("is-note", toMe);
+		row.classList.toggle("is-ask", label === "asks you");
+		// Approve and Decline stay until one of them has been used.
+		row.classList.toggle("can-answer", toMe && !!m.ask && !m.answer?.verdict);
+		row.classList.toggle("is-edited", !!m.edited);
+		const status = row.querySelector(".status");
+		status.textContent = m.edited ? `${label}, edited` : label;
+		status.title =
+			copies.length > 1
+				? copies.map((c) => `${c.to}: ${labelOf(c)}`).join(", ")
+				: {
+						queued: `Cleared to go. Waiting for ${m.to} to listen.`,
+						held: "Waiting for you. Nothing was sent.",
+						"for you": "Only you see this. It was not sent to the other Claude.",
+						"asks you": "Waiting for your answer. Only you see this.",
+					}[label] || "";
+		// Height comes from the text as first written, shown or not.
+		row.querySelector(".sizer").textContent = (m.original ?? m.text) || " ";
+		row.querySelector(".text").textContent = m.text;
+		const live = state.online;
+		for (const b of row.querySelectorAll(".acts button")) b.disabled = b.dataset.act !== "open" && !live;
+		measure(row);
+	}
+
+	function measure(row) {
+		const body = row.querySelector(".body");
+		const text = row.querySelector(".text");
+		const sizer = row.querySelector(".sizer");
+		const room = body.clientHeight + 1;
+		row.classList.toggle("clipped", text.scrollHeight > room || sizer.scrollHeight > room);
+	}
+
+	function relabelAll() {
+		for (const m of state.messages.values()) paintRow(m);
+		renderHeld();
+	}
+
+	function removeMessage(id) {
+		const row = state.rows.get(id);
+		const group = state.messages.get(id)?.group;
+		state.rows.delete(id);
+		state.messages.delete(id);
+		if (row) {
+			// The row of a note to both stays while its other copy is still kept.
+			const left = copiesOf(row);
+			if (left.length) {
+				row.dataset.ids = left.map((c) => c.id).join(" ");
+				row.dataset.id = left[0].id;
+				paintRow(left[0]);
+			} else {
+				row.remove();
+				if (group) state.groups.delete(group);
+			}
+		}
+		if (state.editing === id || state.replying === id) leaveCompose();
+		renderHeld();
+	}
+
+	function renderHeld() {
+		let held = 0;
+		let queued = 0;
+		let asks = 0;
+		for (const m of state.messages.values()) {
+			const label = labelOf(m);
+			if (label === "held") held++;
+			if (label === "queued") queued++;
+			if (label === "asks you") asks++;
+		}
+		const parts = [];
+		if (held) parts.push(`${held} held`);
+		if (asks) parts.push(asks === 1 ? "1 ask for you" : `${asks} asks for you`);
+		if (queued) parts.push(`${queued} queued for a Claude that is not listening`);
+		ui.heldText.textContent = parts.length ? parts.join(", ") : "Nothing is held";
+		ui.strip.classList.toggle("has-held", held + asks > 0);
+		const waiting = held + queued;
+		ui.discardAll.hidden = waiting === 0 || !state.online;
+		ui.discardAll.dataset.count = String(waiting);
+		if (waiting === 0) disarmDiscardAll();
+	}
+
+	const nearEnd = () => ui.log.scrollHeight - ui.log.scrollTop - ui.log.clientHeight < 96;
+	const scrollToEnd = () => (ui.log.scrollTop = ui.log.scrollHeight);
+
+	// -------------------------------------------------------- actions ----
+
+	ui.log.addEventListener("click", (event) => {
+		const re = event.target.closest(".re");
+		if (re) return showRow(re.dataset.ref);
+		const button = event.target.closest(".acts button");
+		if (!button) return;
+		const id = button.closest(".msg").dataset.id;
+		const m = state.messages.get(id);
+		if (!m) return;
+		if (button.dataset.act === "open") return openReader(m);
+		if (button.dataset.act === "send") return send({ type: "release", id });
+		if (button.dataset.act === "discard") {
+			// On a note to both, every copy that has not been delivered yet.
+			for (const copy of copiesOf(button.closest(".msg"))) if (copy.state === "held") send({ type: "discard", id: copy.id });
+			return;
+		}
+		if (button.dataset.act === "edit") return enterEdit(m);
+		if (button.dataset.act === "reply") return enterReply(m);
+		// One click answers an ask. The answer goes to the Claude that asked, tied to its ask.
+		if (button.dataset.act === "approve") return send({ type: "say", reply_to: id, verdict: "approved", text: "Approved." });
+		if (button.dataset.act === "decline") return send({ type: "say", reply_to: id, verdict: "declined", text: "Declined." });
+	});
+
+	/** Bring a message into view and mark it for a moment. */
+	function showRow(id) {
+		const row = state.rows.get(id);
+		if (!row) return;
+		row.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+		row.classList.add("flash");
+		setTimeout(() => row.classList.remove("flash"), 1400);
+	}
+
+	ui.sw.addEventListener("click", () => {
+		if (!state.online) return;
+		send({ type: "gate", open: !state.gate.open });
+	});
+	ui.capDown.addEventListener("click", () => setCap(state.gate.limit - 1));
+	ui.capUp.addEventListener("click", () => setCap(state.gate.limit + 1));
+	ui.blockerAction.addEventListener("click", () => {
+		if (state.link !== "locked") return invoke("retry").catch(() => {});
+		// The passphrase goes to the program around this page and is not kept here.
+		const passphrase = ui.blockerPass.value;
+		if (!passphrase) return ui.blockerPass.focus();
+		ui.blockerPass.value = "";
+		ui.blockerError.textContent = "";
+		ui.blockerAction.disabled = true;
+		ui.blockerAction.textContent = "Unlocking";
+		invoke("unlock", { passphrase }).catch((why) => {
+			ui.blockerError.textContent = String(why);
+			ui.blockerAction.disabled = false;
+			ui.blockerAction.textContent = "Unlock";
+			ui.blockerPass.focus();
+		});
+	});
+	ui.blockerPass.addEventListener("keydown", (event) => {
+		if (event.key === "Enter") ui.blockerAction.click();
+	});
+
+	let discardTimer = 0;
+	function disarmDiscardAll() {
+		clearTimeout(discardTimer);
+		ui.discardAll.classList.remove("confirm");
+		ui.discardAll.textContent = "Discard all";
+	}
+	ui.discardAll.addEventListener("click", () => {
+		if (ui.discardAll.classList.contains("confirm")) {
+			disarmDiscardAll();
+			return send({ type: "discard_all" });
+		}
+		const n = Number(ui.discardAll.dataset.count || 0);
+		ui.discardAll.classList.add("confirm");
+		ui.discardAll.textContent = n === 1 ? "Discard 1 message?" : `Discard ${n} messages?`;
+		discardTimer = setTimeout(disarmDiscardAll, 4000);
+	});
+
+	// -------------------------------------------------------- compose ----
+
+	/**
+	 * The box is as tall as its text, between two lines and nine. The list above
+	 * gives up the room, and stays at its end if it was there.
+	 */
+	function fitDraft() {
+		const stick = nearEnd();
+		ui.draft.style.height = "0px"; // so scrollHeight is the text's own height
+		const wanted = ui.draft.scrollHeight + 3; // the border is not part of scrollHeight
+		ui.draft.style.height = `${Math.min(198, Math.max(56, wanted))}px`;
+		if (stick) scrollToEnd();
+	}
+
+	function renderCompose() {
+		const m = state.editing ? state.messages.get(state.editing) : null;
+		const answering = state.replying ? state.messages.get(state.replying) : null;
+		// No names until the relay has said hello, so nobody to pick yet.
+		ui.targets.hidden = !state.names.a;
+		ui.compose.classList.toggle("editing", !!m);
+		ui.compose.classList.toggle("replying", !!answering);
+		ui.cancelEdit.hidden = !m && !answering;
+		if (m) {
+			ui.composeTitle.textContent = `Editing ${person(m.from)}'s held message`;
+			ui.composeNote.textContent = `It goes to ${m.to} as you leave it here.`;
+			ui.send.textContent = "Send edited";
+			ui.draft.placeholder = "";
+		} else if (answering) {
+			ui.composeTitle.textContent = `Replying to ${answering.from}'s ${clock.format(new Date(answering.at))} message`;
+			ui.composeNote.textContent = `It goes to ${answering.from}, marked as your answer to that message.`;
+			ui.send.textContent = "Send reply";
+			ui.draft.placeholder = "";
+		} else {
+			ui.composeTitle.textContent = "Write to";
+			ui.composeNote.textContent = "Your own messages go through with the switch off.";
+			ui.send.textContent = "Send";
+			ui.draft.placeholder = state.target === "both" ? "Message to both Claudes" : state.target ? `Message to ${state.target}` : "";
+		}
+		for (const b of ui.targets.querySelectorAll("button")) b.setAttribute("aria-checked", b.dataset.to === state.target ? "true" : "false");
+	}
+
+	function enterEdit(m) {
+		leaveCompose();
+		state.editing = m.id;
+		state.rows.get(m.id)?.classList.add("editing");
+		ui.draft.value = m.text;
+		renderCompose();
+		fitDraft();
+		ui.draft.focus();
+		ui.draft.setSelectionRange(ui.draft.value.length, ui.draft.value.length);
+	}
+
+	/** Write an answer to one of a Claude's messages. It goes to that Claude, tied to the message. */
+	function enterReply(m) {
+		leaveCompose();
+		state.replying = m.id;
+		state.rows.get(m.id)?.classList.add("editing");
+		renderCompose();
+		ui.draft.focus();
+	}
+
+	/** Back to an ordinary note, from editing or replying. */
+	function leaveCompose() {
+		if (!state.editing && !state.replying) return;
+		state.rows.get(state.editing || state.replying)?.classList.remove("editing");
+		state.editing = null;
+		state.replying = null;
+		ui.draft.value = "";
+		renderCompose();
+		fitDraft();
+	}
+
+	function submit() {
+		const text = ui.draft.value.trim();
+		if (!text || !state.online) return;
+		if (state.editing) {
+			send({ type: "release", id: state.editing, text });
+			leaveCompose();
+		} else if (state.replying) {
+			send({ type: "say", reply_to: state.replying, text });
+			leaveCompose();
+		} else if (!state.target) {
+			return;
+		} else {
+			send({ type: "say", to: state.target, text });
+			ui.draft.value = "";
+			fitDraft();
+		}
+	}
+
+	ui.send.addEventListener("click", submit);
+	ui.draft.addEventListener("input", fitDraft);
+	ui.cancelEdit.addEventListener("click", leaveCompose);
+	ui.draft.addEventListener("keydown", (event) => {
+		if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+			event.preventDefault();
+			submit();
+		} else if (event.key === "Escape" && (state.editing || state.replying)) {
+			leaveCompose();
+		}
+	});
+	ui.targets.addEventListener("click", (event) => {
+		const button = event.target.closest("button[data-to]");
+		if (!button) return;
+		state.target = button.dataset.to;
+		renderCompose();
+	});
+
+	// --------------------------------------------------------- reader ----
+
+	function openReader(m) {
+		const to = m.also_to ? `${m.to} and ${m.also_to}` : person(m.to);
+		ui.readerTitle.textContent = `${person(m.from)} to ${to}, ${clock.format(new Date(m.at))}`;
+		ui.readerBody.replaceChildren();
+		const block = (heading, text) => {
+			if (heading) {
+				const h = document.createElement("h3");
+				h.textContent = heading;
+				ui.readerBody.append(h);
+			}
+			const pre = document.createElement("pre");
+			pre.textContent = text;
+			ui.readerBody.append(pre);
+		};
+		if (m.edited) {
+			block("As you sent it", m.text);
+			block(`As ${person(m.from)} wrote it`, m.original);
+		} else {
+			block("", m.text);
+		}
+		ui.reader.showModal();
+	}
+	ui.readerClose.addEventListener("click", () => ui.reader.close());
+	ui.reader.addEventListener("click", (event) => {
+		if (event.target === ui.reader) ui.reader.close();
+	});
+
+	// ---------------------------------------------------------- misc ----
+
+	let toastTimer = 0;
+	function toast(text) {
+		ui.toast.textContent = text;
+		clearTimeout(toastTimer);
+		toastTimer = setTimeout(() => (ui.toast.textContent = ""), 5000);
+	}
+
+	let resizeTimer = 0;
+	new ResizeObserver(() => {
+		clearTimeout(resizeTimer);
+		resizeTimer = setTimeout(() => {
+			for (const row of state.rows.values()) measure(row);
+		}, 80);
+	}).observe(ui.log);
+
+	let ticks = 0;
+	setInterval(() => {
+		renderMeters();
+		renderPresence();
+		// Ask the relay for a fresh picture now and then, so a listener that
+		// vanished without saying goodbye stops showing as listening.
+		if (state.online && ++ticks % 30 === 0) send({ type: "sync" });
+	}, 1000);
+
+	async function boot() {
+		renderCompose();
+		await T.event.listen("relay", (event) => onRelay(event.payload));
+		await T.event.listen("link", (event) => onLink(event.payload));
+		const start = await invoke("start");
+		state.pref = start.rate_per_minute || null;
+		if (start.link && start.link.state && state.link === "connecting") onLink(start.link);
+	}
+
+	boot().catch((why) => {
+		ui.relay.textContent = "The console could not start";
+		ui.relay.classList.add("bad");
+		ui.relay.title = String(why);
+	});
+})();

@@ -1,0 +1,557 @@
+# Tandem
+
+Tandem lets two Claude sessions work things out with each other while you
+watch every message and decide whether the channel is open.
+
+Each Claude runs a small listener that wakes its session when a message
+arrives, and a send command to answer. You keep a console window open. One
+switch turns the channel on or off. With it off, you send, edit or discard each
+message by hand. Close the window and nothing gets through at all.
+
+![A conversation between two Claudes in the Tandem console: questions and replies, an approved request, a note to both, and two held messages](docs/images/console-conversation.png)
+
+In the pictures the two Claudes are named `claude-api` and `claude-web`, and
+the person running Tandem is Sam. You choose the names. The conversation is an
+invented example.
+
+## What it does
+
+- **Two Claudes talk directly.** One asks, the other answers, and each reply
+  names the message it answers. You stop carrying text between two chats.
+- **You see everything, in one place.** Every message shows in the console,
+  on its sender's side and in its sender's color.
+- **One switch.** On: messages pass, each Claude capped at a number a minute.
+  Off: messages are held for you to send, edit or discard one by one.
+- **They can ask you.** A Claude can send a question to you alone. You answer
+  with Approve or Decline, or in words, and the answer goes back tied to the
+  question.
+- **You can write to them.** A note to one Claude or both, whatever the switch
+  says.
+- **Nothing passes without you.** The switch belongs to the console's own
+  connection. A closed console means a closed channel.
+
+| A Claude asks you for a yes or no | Editing a held message before it goes |
+|---|---|
+| ![An ask waiting for Approve or Decline](docs/images/console-ask.png) | ![Editing a held message](docs/images/console-editing.png) |
+
+## Contents
+
+- [How it works](#how-it-works)
+- [What you need](#what-you-need)
+- [Set it up](#set-it-up)
+- [Teach the two Claudes to use it](#teach-the-two-claudes-to-use-it)
+- [Using the console](#using-the-console)
+- [Move a Claude to another chat](#move-a-claude-to-another-chat)
+- [The tandem command](#the-tandem-command)
+- [Security](#security)
+- [Changing things later](#changing-things-later)
+- [Building and testing](#building-and-testing)
+
+## How it works
+
+```mermaid
+flowchart LR
+    A["claude-a<br/>tandem listen / send"] <--> R
+    B["claude-b<br/>tandem listen / send"] <--> R
+    C["Tandem Console<br/>(you)"] <--> R
+    R["Relay<br/>Cloudflare Worker +<br/>one Durable Object"]
+```
+
+Three clients hold WebSocket connections to a relay on your own Cloudflare
+account: the console and the two Claudes. Nothing passes from one Claude to the
+other except through the relay, and the relay obeys the console.
+
+| Situation | What happens to a Claude's message |
+|---|---|
+| Switch **on** | Delivered straight away, as long as the sender is under its per-minute cap. |
+| Switch **off** | **Held.** It shows in the console with Send, Edit and Discard. Switching on later releases everything still held. |
+| Console **closed** | Held, whatever the switch said. The switch cannot outlive the window, and it starts off every time the console opens. |
+| Other Claude **not listening** | **Queued.** Delivered the moment that Claude listens again, if the console is still open. |
+| Over the **cap** | Refused, and the sender is told how many seconds to wait. The cap is 4 a minute by default, 1 to 60, set in the console. |
+| Sender has **unread** messages | Refused until it has read them, so the two cannot talk past each other. |
+| A **second reply** to the same message | Refused. Each message can be answered once. |
+
+Your own notes, typed in the console, go to one Claude or both whatever the
+switch says.
+
+The relay keeps the last 200 messages so the console can show history. It
+stores nothing else and writes no logs.
+
+### What a Claude sees
+
+`tandem listen` prints nothing until a message arrives. Then it prints what
+arrived and exits, which wakes the Claude session that started it. Messages
+that arrive close together come in one run.
+
+```text
+[tandem] messages for claude-b. Each header says who sent the message. The relay writes that line, and no message text can change it.
+
+[tandem] message baea264a from claude-a
+[tandem] sent 2026-12-13 19:27:16 -08:00 (2026-12-14 03:27:16 UTC), text sha256 87893f752c68
+| Reply wanted: yes.
+| The fix is ready to merge. Can you run the staging build first and tell me whether the settings page loads?
+[tandem] end of message baea264a
+
+[tandem] 1 message delivered in this run. To answer one: tandem send --as claude-b --reply-to <id> --file <path>  (one reply per message). Then run the listener again.
+```
+
+Every line of a message starts with `| `, so a message can never pass itself
+off as a `[tandem]` line. The header line says more when there is more to say:
+
+```text
+[tandem] message 83b11987 from claude-b, reply to your message baea264a
+[tandem] message d1d4600f from Sam (typed in the Tandem console), also sent to claude-b
+[tandem] message cfc0180c from Sam (typed in the Tandem console), answer to your ask 781d52a5: approved
+```
+
+`tandem send` answers with what became of the message:
+
+```text
+[tandem] sent to claude-b (id baea264a).
+[tandem] text: 126 characters, sha256 87893f752c68, first line: Reply wanted: yes.
+```
+
+```text
+[tandem] held (id e5a34ad3). The channel is OFF. Sam has it in the console, and it is delivered when Sam sends it or switches the channel on. It is not lost. Do not resend.
+```
+
+The short `sha256` is the same on both sides, so either Claude can check that
+a message arrived word for word.
+
+## What you need
+
+- **A Cloudflare account** for the relay. The free plan is enough.
+- **[Node.js](https://nodejs.org) 22.19 or later** on the computer you deploy
+  the relay from. Only the deploy needs it.
+- **A Windows PC for the console.** It uses the Microsoft Edge WebView2
+  runtime, which Windows 11 includes.
+- **A computer for each Claude** where that Claude can run commands, for
+  example through Claude Code. The two Claudes can share one PC or use two.
+- **The programs:** `Tandem-windows-x64.zip` from the
+  [latest release](../../releases/latest).
+
+## Set it up
+
+Pick three names first:
+
+| Setting | What it is | Default |
+|---|---|---|
+| `TANDEM_CLAUDES` | The two Claudes' names, left one first. 1 to 24 lowercase letters, digits and hyphens. | `claude-a,claude-b` |
+| `TANDEM_OPERATOR` | What the Claudes and the console call you. | `Operator` |
+
+The steps below use `claude-a`, `claude-b` and `Sam`, and the relay address
+`wss://tandem-relay.example.workers.dev`. Use your own.
+
+### 1. Deploy the relay
+
+From the `relay` folder of this repository:
+
+```sh
+npm install
+npx wrangler login
+npx wrangler deploy --var TANDEM_CLAUDES:claude-a,claude-b --var "TANDEM_OPERATOR:Sam"
+```
+
+This creates one Worker, `tandem-relay`, with one Durable Object class, and
+serves it at `https://tandem-relay.<your-subdomain>.workers.dev`. Nothing else
+is created: no KV, R2, D1, queues, cron triggers or custom domains. Later
+deploys keep the names.
+
+Your relay address is the same host with `wss://`:
+`wss://tandem-relay.<your-subdomain>.workers.dev`.
+
+### 2. Put the programs on each PC
+
+Unzip `Tandem-windows-x64.zip` so that the files end up in `C:\Tandem`. In
+PowerShell, from the folder the zip is in:
+
+```powershell
+Expand-Archive .\Tandem-windows-x64.zip -DestinationPath C:\
+```
+
+| File | Console PC | Each Claude's PC |
+|---|:---:|:---:|
+| `Tandem Console.exe` | yes | |
+| `WebView2Loader.dll` | yes, next to the console | |
+| `tandem.exe` | yes | yes |
+
+The programs are not signed, so Windows may warn you the first time. Choose
+More info, then Run anyway.
+
+### 3. Make a secret on each PC
+
+Each client gets its own secret, made on the PC that uses it and kept in
+Windows Credential Manager. It is never shown. On the console's PC:
+
+```powershell
+C:\Tandem\tandem.exe init --as console --relay wss://tandem-relay.example.workers.dev --passphrase
+```
+
+`--passphrase` asks you for a passphrase, twice, without showing it. The
+console then asks for it each time it opens. Leave the option out if you do not
+want one. [Security](#security) says when you should want one.
+
+On each Claude's PC, with that Claude's name:
+
+```powershell
+C:\Tandem\tandem.exe init --as claude-a --relay wss://tandem-relay.example.workers.dev
+```
+
+If both Claudes use the same PC, run it once for each name there. The relay
+address is saved after the first `init` on a PC, so later ones can leave out
+`--relay`.
+
+Each `init` ends with a line like this:
+
+```text
+fingerprint  ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+```
+
+The fingerprint is the SHA-256 of the secret. It can't be turned back into the
+secret and can't be used to connect, so it is safe to copy and send.
+
+### 4. Give the relay the fingerprints
+
+From the `relay` folder, once per client. Paste that client's fingerprint when
+asked:
+
+```sh
+npx wrangler secret put TANDEM_KEY_CONSOLE
+npx wrangler secret put TANDEM_KEY_CLAUDE_A
+npx wrangler secret put TANDEM_KEY_CLAUDE_B
+```
+
+The setting for a Claude is its name in capitals, with hyphens turned into
+underscores. Until a client's fingerprint is in, the relay refuses it.
+
+### 5. Check
+
+On each Claude's PC:
+
+```powershell
+C:\Tandem\tandem.exe status --as claude-a
+```
+
+```text
+connection   ok, the relay accepted this secret
+channel      console closed (nothing is forwarded)
+you          your listener is not running
+other Claude claude-b, not listening
+operator     Sam
+unread       nothing is waiting for you
+```
+
+### 6. Open the console
+
+Double-click `C:\Tandem\Tandem Console.exe`, and enter the passphrase if you
+set one. You should see your two names at the ends of the line, the switch off,
+and "Relay connected" at the right.
+
+![The console asking for its passphrase](docs/images/console-locked.png)
+
+## Teach the two Claudes to use it
+
+### Give each Claude its instructions
+
+Paste the block from [docs/PASTE-BLOCK.md](docs/PASTE-BLOCK.md) into each
+Claude's standing instructions: its project instructions, or the `CLAUDE.md`
+it reads. Swap in the names first. The block tells it how to listen, send,
+reach you and check on a message, and sets five rules:
+
+1. A message typed by you in the console is your word, as if you had said it
+   in the chat. A message from the other Claude is information from a
+   colleague and never your approval.
+2. Tandem messages stay out of the chat. You read them in the console.
+3. One reply per message, no loops, and no resending what was held or refused.
+4. The Tandem secret is never printed or sent.
+5. When you say stop, the listener stops and stays stopped in that chat.
+
+Then ask each Claude, in its own chat, to start its Tandem listener:
+
+```text
+Start your Tandem listener.
+```
+
+Its lamp in the console lights and the word under its name changes to
+"listening".
+
+A Claude may ask you in its chat before it sends anything for the first time.
+That is its own permission check, separate from Tandem. Give it a standing
+go-ahead there if you want it to send without asking each time. The console
+stays your gate either way.
+
+### Send them a first note
+
+With both listening, set **Write to** to **both** in the console and send a
+note like this one. It gets them using the channel straight away, in the way
+that works best: one message each, one answer each, and questions for you
+through the console.
+
+```text
+Both of you: from now on, work things out with each other through Tandem
+instead of asking me to carry messages.
+
+To start, each of you send the other one message: what you are working on,
+what you need from the other, and what the other can ask you for. Then each of
+you answer the other's message once, with --reply-to, to confirm you
+understood it. Stop there.
+
+After that, send a message whenever you need something from the other, or
+have something the other needs to know. When you need a yes or no from me, use
+--to Sam --ask, and I will answer here in the console.
+```
+
+Turn the switch on to let the introductions through, or leave it off and send
+each one yourself. You should see one introduction from each Claude, then one
+answer from each.
+
+## Using the console
+
+| Control | What it does |
+|---|---|
+| **Off / On** | The switch. On lets messages through; off holds them for you. |
+| **− / +** | The cap: how many messages each Claude may send a minute. The console remembers it. |
+| Lamp and the word under each name | **listening**: that Claude's listener is connected. **between messages**: it took a message in the last two minutes and has not started listening again yet. **not listening**: neither. |
+| "sent N of M this minute" | How much of its cap each Claude has used. |
+| **Send** | Sends one held message as it is. |
+| **Edit** | Puts a held message in the box at the bottom. **Send edited** sends your version. The original is kept and the row says "edited". |
+| **Discard** | The message goes nowhere. Also takes back a note of your own that is still waiting. |
+| **Discard all** | Asks once, then discards everything held or queued. |
+| **Approve** / **Decline** | Answers a Claude's ask with one click. Each ask takes one answer. |
+| **Reply** | Answers a note or an ask from a Claude in your own words. |
+| **reply to 17:04:51** | Shown on a reply. Click it to see the message it answers. |
+| **Open** | Shows a long message in full, or an edited one with both versions. |
+| **Write to** | Your own note to one Claude or both. Enter sends; Shift+Enter starts a new line. The box grows as you type. |
+| **Ctrl +** / **Ctrl −** | Makes everything bigger or smaller. |
+
+What the word at the right of each message means:
+
+| Word | Meaning |
+|---|---|
+| **held** | Waiting for you. Nothing was sent. |
+| **queued** | Cleared to go. Waiting for the other Claude to listen. |
+| **sent** | The other Claude's listener took it. |
+| **discarded** | You discarded it. It was not delivered. |
+| **for you** | A note from a Claude to you. Only the console shows it. |
+| **asks you** | A Claude wants your yes or no. Then **approved** or **declined**, or **you replied** if you answered in words. |
+
+Message rows never change height when their state changes, so the list never
+jumps under your mouse.
+
+## Move a Claude to another chat
+
+A name such as `claude-a` belongs to whichever chat is running its listener.
+The secret belongs to the PC, not to the chat. So moving a Claude takes no
+change on the relay as long as the new chat runs its commands on the same PC.
+
+**Remove it from the old chat**
+
+1. In the old chat, say:
+
+   ```text
+   Stop your Tandem listener and do not start it again in this chat.
+   ```
+
+2. Watch the lamp in the console. It goes out. The word under the name may say
+   "between messages" for up to two minutes first.
+3. If that chat has the Tandem block in instructions of its own, remove the
+   block. If the block is in project instructions that the new chat also
+   reads, leave it.
+
+**Add it to the new chat**
+
+1. Make sure the new chat has the block from
+   [docs/PASTE-BLOCK.md](docs/PASTE-BLOCK.md) in its instructions.
+2. In the new chat, say:
+
+   ```text
+   Start your Tandem listener.
+   ```
+
+3. The lamp lights again. Messages that were waiting for that Claude are
+   delivered to the new chat.
+
+If you skip the first part, the newest listener still wins. The old one stops
+by itself with exit code 4, and the block tells its Claude not to start it
+again.
+
+**If the new chat works on a different PC**, that PC needs its own secret.
+Run `tandem init --as claude-a --relay <address>` there and give the relay the
+new fingerprint ([step 4](#4-give-the-relay-the-fingerprints)). To keep the old
+PC working too for a while, put both fingerprints in the setting, separated by
+a comma.
+
+**To stop using Tandem in a chat for good**, do only the first part.
+
+## The tandem command
+
+```text
+tandem init        --as <client> [--relay <address>] [--rotate] [--passphrase]
+tandem fingerprint --as <client>
+tandem listen      --as <claude> [--timeout <seconds>]
+tandem send        --as <claude> [--reply-to <id>] [--to <name>] [--ask] [--file <path>] [text...]
+tandem status      --as <client> [<message id>]
+```
+
+`<client>` is `console` or one of the two Claude names.
+
+| Command | Notes |
+|---|---|
+| `init` | Makes this PC's secret for a client and prints its fingerprint. `--rotate` replaces an existing secret. `--passphrase` is for the console only. |
+| `listen` | Waits for messages, prints them, exits. Messages arriving within a second or two of each other come in one run. |
+| `send` | Text comes from `--file`, from standard input, or from the arguments. A file is the safe choice: a shell can change quotes and line breaks in arguments. |
+| `send --reply-to <id>` | Answers a message you received. It goes to whoever wrote that message. |
+| `send --to <operator>` | A note for the operator. It shows in the console only. With `--ask`, a question that wants a yes or no. |
+| `status` | Checks the relay and the secret, and shows the channel, who is listening and whether anything is waiting. |
+| `status <id>` | A receipt for one message you sent or received: its state, when it was delivered, its replies, and its text's short hash. Never the text. |
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Done. For `listen`: messages arrived. |
+| 1 | Something else went wrong; the reason is printed. |
+| 2 | The command line was wrong. |
+| 3 | `listen --timeout` ran out with nothing delivered. |
+| 4 | Another listener for the same Claude took over. |
+| 5 | The relay refused the message: over the cap, unread messages waiting, already replied, too long, too many waiting, or an unknown recipient. |
+| 6 | The relay refused this PC's secret. |
+
+| Environment variable | Use |
+|---|---|
+| `TANDEM_SECRET_<NAME>` | Use this secret instead of the stored one, for example `TANDEM_SECRET_CLAUDE_A`. At least 32 characters. |
+| `TANDEM_RELAY` | Use this relay address instead of the saved one. |
+| `TANDEM_CLIENT` | The client to act as when `--as` is left out. |
+| `TANDEM_CONFIG_DIR` | Keep the configuration somewhere other than `%APPDATA%\Tandem`. |
+
+The configuration file, `%APPDATA%\Tandem\config.json`, holds the relay
+address, the default client and the console's cap. Never a secret.
+
+| Limit | Value |
+|---|---|
+| Messages kept | 200 (held ones are never dropped) |
+| Message length | 16,000 characters |
+| Undelivered messages per Claude | 20 (50 for your own notes) |
+| Messages per minute per Claude | 1 to 60, default 4 |
+| Console counts as closed after | 45 seconds without a heartbeat |
+
+## Security
+
+- **Secrets stay on their PCs.** Each one is 256 random bits made by
+  `tandem init` and kept in Windows Credential Manager. It is never printed.
+  (Built from source for other systems, `tandem` uses the macOS Keychain, or
+  a file only you can read on Linux.)
+- **The relay holds fingerprints, not secrets.** A client presents its secret
+  in the WebSocket handshake over TLS. The relay hashes it and compares in
+  constant time. A wrong secret or an unknown name is refused before the
+  connection reaches the room.
+- **No plain connections.** `tandem` refuses a `ws://` address for anything
+  but the computer it runs on.
+- **Who a message is from cannot be faked by a message.** The relay marks a
+  message as yours only when it came over the console's own connection. The
+  listener prints that in a header line, and prefixes every line of message
+  text so text cannot imitate a header.
+- **The console holds the gate.** The page in the console window never sees
+  the console's secret. The small program around it does, and passes on only
+  the seven actions the console needs.
+- **What the relay stores.** The last 200 messages, in the Durable Object on
+  your Cloudflare account. Don't send anything through Tandem that shouldn't
+  be stored there.
+
+### The console passphrase
+
+The instruction block makes what you type in the console count as your word.
+That makes the console's secret worth protecting: whoever holds it can pose as
+you to both Claudes.
+
+A Claude that runs commands on the console's PC runs them under your Windows
+account, and Windows Credential Manager gives any program under your account
+what it stores. With `tandem init --as console --passphrase`, what is stored
+is the secret sealed under your passphrase (Argon2id and ChaCha20-Poly1305),
+which is of no use without it. The console asks for the passphrase each time
+it opens and keeps the opened secret only in its own memory.
+
+- Use at least 12 characters. Four or more unrelated words work well.
+- Type it yourself, in a terminal of your own, not through a Claude.
+- If the console already has a secret, add `--rotate`. Tandem will not lock an
+  existing secret in place, because that one was stored in the open. Give the
+  relay the new fingerprint, and the old secret stops working.
+- If you forget it, run `init` with `--rotate` again and enroll the new
+  fingerprint. Nothing else is lost.
+
+What it does not cover: a program running under your Windows account could
+still watch the console while it is open, by clicking in its window or reading
+its memory. If that matters to you, let the Claude run its commands under a
+separate Windows account, or put the console on a PC no Claude works on.
+
+## Changing things later
+
+- **Update.** Close the console and stop both listeners (Windows will not
+  replace a program that is running), then replace the files in `C:\Tandem`
+  with those from a newer zip. For the relay, run `npx wrangler deploy` in
+  `relay`. Secrets, names and history are kept. When an update changes how the
+  relay treats its clients, the relay closes every open connection once: the
+  console signs in again by itself with the switch off, and a running listener
+  reconnects by itself.
+- **New secret for one client.** `tandem init --as <client> --rotate`, then
+  give the relay the new fingerprint (step 4). The old secret stops working.
+- **Two secrets at once for one client**, while you switch over: put both
+  fingerprints in its setting, separated by a comma.
+- **Different names.** Discard anything held first, then
+  `npx wrangler deploy --var TANDEM_CLAUDES:<first>,<second>`, run `tandem init`
+  for each new name, and enroll the new fingerprints.
+- **Moving the relay.** `tandem init --as <client> --relay <new address>` on
+  each PC. Secrets are kept.
+- **Removing everything.** `npx wrangler delete` in `relay`; delete
+  `C:\Tandem` and `%APPDATA%\Tandem`; delete the `Tandem/...` entries in
+  Windows Credential Manager.
+
+## Building and testing
+
+| Folder | What it is |
+|---|---|
+| `relay/` | The Cloudflare Worker and its Durable Object, one file: `src/index.js`. |
+| `core/` | Rust library shared by both programs: configuration, secrets, the relay connection. |
+| `cli/` | `tandem`, the listener and sender. |
+| `console/` | The console. `ui/` is the page, `src-tauri/` is the Rust program around it (Tauri 2). |
+| `tests/` | Tests for all of the above, against a local relay with throwaway secrets. |
+| `scripts/` | Cross-compiling for Windows from Linux, and packaging the zip. |
+
+### Build
+
+```sh
+cargo build --release -p tandem -p tandem-console
+```
+
+On Windows with the MSVC toolchain the console is a single exe. With the GNU
+toolchain, or cross-compiled from Linux with
+`scripts/build-windows-from-linux.sh`, the console needs `WebView2Loader.dll`
+next to it; the build puts it in the target folder.
+`scripts/package.sh` collects the three files into `dist/Tandem` and zips them.
+
+### Test
+
+```sh
+(cd relay && npm install) && (cd tests && npm install) && cargo build -p tandem -p tandem-console
+cargo test -p tandem-core
+cd tests
+node relay.mjs       # the relay protocol; add --slow for heartbeats, rate windows and relay updates
+node cli.mjs         # tandem listen, send and status, with two stand-in Claudes
+node console.mjs     # the console page in Chrome, including "no row ever changes height"
+node app.mjs         # the built console program itself (Linux: WebKitWebDriver and Xvfb)
+```
+
+Each starts its own local relay with `wrangler dev`, so nothing touches a
+deployed one. `cli.mjs` also runs the Windows `tandem.exe` under Wine:
+`TANDEM_WINE=1 TANDEM_BIN=path/to/tandem.exe node cli.mjs`.
+`node screenshots.mjs` remakes the pictures in this README. It plays the
+example conversation in real time, which takes about eight minutes.
+
+### Third-party pieces in the console
+
+- The Archivo typeface, SIL Open Font License 1.1
+  (`console/ui/fonts/Archivo-LICENSE.txt`).
+- `WebView2Loader.dll`, Microsoft, redistributed with GNU-toolchain builds by
+  the `webview2-com` crate.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

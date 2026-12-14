@@ -1,0 +1,562 @@
+// Tests for the console page: the real page in Chrome, a local relay, two
+// stand-in Claudes, and tests/bridge.mjs doing what the exe's Rust side does.
+//
+//   node console.mjs [folder for screenshots]
+//
+// Every height of every message row is recorded each time the row changes,
+// and the last test checks that no row ever changed height.
+
+import { mkdirSync } from "node:fs";
+import path from "node:path";
+import { chromium } from "playwright-core";
+import { fakeTauri, startBridge } from "./bridge.mjs";
+import { BASE, Client, PORT, assert, closeAll, eq, gen, report, results, say, secrets, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
+
+const OUT = process.argv[2] ? path.resolve(process.argv[2]) : null;
+if (OUT) mkdirSync(OUT, { recursive: true });
+
+/** Runs in the page before its own script: remember every height each row ever had. */
+function watchHeights() {
+	window.__heights = {};
+	const record = (row) => {
+		const id = row.dataset.id;
+		if (id) (window.__heights[id] ||= []).push([row.className.replace("msg ", ""), row.offsetHeight]);
+	};
+	new MutationObserver((mutations) => {
+		const seen = new Set();
+		for (const m of mutations) {
+			const el = m.target.nodeType === 1 ? m.target : m.target.parentElement;
+			const row = el && el.closest ? el.closest(".msg") : null;
+			if (row) seen.add(row);
+			for (const n of m.addedNodes || []) if (n.nodeType === 1 && n.classList.contains("msg")) seen.add(n);
+		}
+		for (const row of seen) record(row);
+	}).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["class"], characterData: true });
+}
+
+await startRelay();
+const bridge = await startBridge({ port: PORT + 100, relay: BASE, secret: secrets.console });
+const browser = await chromium.launch({ channel: "chrome", headless: true });
+const context = await browser.newContext({ viewport: { width: 1180, height: 800 }, colorScheme: "dark" });
+const problems = [];
+
+async function openPage(b = bridge) {
+	const page = await context.newPage();
+	page.on("console", (m) => ["error", "warning"].includes(m.type()) && problems.push(`${m.type()}: ${m.text()}`));
+	page.on("pageerror", (e) => problems.push(`pageerror: ${e.message}`));
+	await page.addInitScript(watchHeights);
+	await page.addInitScript(fakeTauri, b.bridgeUrl);
+	await page.goto(b.url);
+	return page;
+}
+const connected = (page) => page.waitForFunction(() => document.getElementById("relay-status").textContent === "Relay connected");
+// Case-sensitive, so "T17" cannot match a time such as "sent 17:33".
+const row = (page, text) => page.locator(".msg", { hasText: new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) });
+const statusOf = (page, text) => row(page, text).locator(".status").textContent();
+const waitStatus = (page, text, status) =>
+	page.waitForFunction(([t, s]) => [...document.querySelectorAll(".msg")].some((r) => r.querySelector(".text").textContent.includes(t) && r.querySelector(".status").textContent === s), [text, status]);
+const visibleActs = (page, text) =>
+	row(page, text).evaluate((r) => [...r.querySelectorAll(".acts button")].filter((b) => getComputedStyle(b).visibility === "visible").map((b) => b.textContent));
+const shot = async (page, name) => OUT && (await sleep(300), await page.screenshot({ path: path.join(OUT, `${name}.png`) }));
+
+let page = await openPage();
+await connected(page);
+let listenerA = null;
+let listenerB = null;
+
+async function test(title, fn) {
+	const t0 = Date.now();
+	try {
+		await fn();
+		results.push({ name: title, ok: true });
+		console.log(`  ok    ${title} (${Date.now() - t0} ms)`);
+	} catch (e) {
+		results.push({ name: title, ok: false, error: e });
+		console.log(`  FAIL  ${title}\n        ${String(e.message || e).split("\n").slice(0, 6).join("\n        ")}`);
+	}
+}
+
+console.log("\nConsole page (Chrome)");
+
+await test("opens with the switch off, both lamps dark, and nothing held", async () => {
+	eq(await page.getAttribute("#switch", "aria-checked"), "false", "switch");
+	eq(await page.locator(".end.listening").count(), 0, "lamps lit");
+	eq(await page.textContent("#held-text"), "Nothing is held", "strip");
+	eq(await page.isVisible("#empty"), true, "empty hint");
+	eq(await page.isDisabled("#switch"), false, "switch enabled once connected");
+	eq(await page.textContent(".end-a .name"), "claude-a", "left name comes from the relay");
+	eq(await page.textContent(".end-b .name"), "claude-b", "right name comes from the relay");
+	eq((await page.locator("#targets button").allTextContents()).join("|"), "claude-a|claude-b|both", "compose buttons");
+	eq(await page.getAttribute("#draft", "placeholder"), "Message to claude-a", "placeholder");
+});
+
+await test("the cap: the stepper changes it, and a refused message shows as a notice", async () => {
+	eq(await page.textContent("#cap-value"), "4", "default cap");
+	for (let i = 0; i < 3; i++) await page.click("#cap-down");
+	await page.waitForFunction(() => document.getElementById("cap-value").textContent === "1");
+	eq(await page.isDisabled("#cap-down"), true, "cannot go below 1");
+	eq((await say("claude-b", "T2 the one message this minute")).type, "accepted", "first message fits");
+	await row(page, "T2 the one message").waitFor();
+	const r = await say("claude-b", "T2 over the cap");
+	eq(r.type, "refused", "second is refused");
+	eq(r.reason, "rate", "reason");
+	await page.waitForSelector(".note");
+	assert((await page.textContent(".note")).includes("claude-b reached the cap of 1 a minute"), "notice text");
+	eq(await row(page, "T2 over the cap").count(), 0, "a refused message is not listed");
+	assert(await page.locator(".sub-b.full").count(), "meter shows the cap is reached");
+	eq(await page.textContent(".sub-b .count"), "sent 1 of 1 this minute", "meter text");
+	await shot(page, "ui-00-cap");
+	for (let i = 0; i < 59; i++) await page.click("#cap-up");
+	await page.waitForFunction(() => document.getElementById("cap-value").textContent === "60");
+	eq(await page.isDisabled("#cap-up"), true, "cannot go above 60");
+	eq(bridge.state.pref, 60, "the cap is remembered for next time");
+	await row(page, "T2 the one message").locator(".act-discard").click();
+	await waitStatus(page, "T2 the one message", "discarded");
+});
+
+await test("each lamp follows its Claude's listener", async () => {
+	listenerA = await Client.connect("claude-a", "listen");
+	await page.waitForSelector(".end-a.listening");
+	eq(await page.locator(".end-b.listening").count(), 0, "claude-b still dark");
+	listenerB = await Client.connect("claude-b", "listen");
+	await page.waitForSelector(".end-b.listening");
+	eq(await page.textContent(".sub-b .presence"), "listening", "claude-b presence text");
+	await listenerB.close();
+	await page.waitForSelector(".end-b:not(.listening)");
+	eq(await page.textContent(".sub-b .presence"), "not listening", "claude-b presence text after it left");
+	listenerB = await Client.connect("claude-b", "listen");
+	await page.waitForSelector(".end-b.listening");
+});
+
+await test("switch off: a message appears at once as held, with Send, Edit and Discard", async () => {
+	const t0 = performance.now();
+	const r = await say("claude-a", "T3 first held message");
+	eq(r.state, "held", "relay state");
+	await row(page, "T3 first held message").waitFor();
+	timings["sent by a Claude -> visible in the console page"] = performance.now() - t0;
+	eq(await statusOf(page, "T3 first"), "held", "status");
+	eq((await visibleActs(page, "T3 first")).join(","), "Send,Edit,Discard", "buttons");
+	assert(await row(page, "T3 first").evaluate((r) => r.classList.contains("lane-a")), "claude-a's message is on claude-a's side");
+	eq(await page.textContent("#held-text"), "1 held", "strip");
+	await listenerB.none("deliver", 300);
+	await shot(page, "ui-01-held");
+});
+
+await test("Send delivers it at once, and the row becomes sent", async () => {
+	const t0 = performance.now();
+	await row(page, "T3 first").locator(".act-send").click();
+	const got = await listenerB.take();
+	timings["Send clicked -> delivered to the listener"] = got._at - t0;
+	eq(got[0].text, "T3 first held message", "delivered text");
+	await waitStatus(page, "T3 first", "sent");
+	eq((await visibleActs(page, "T3 first")).length, 0, "no buttons on a sent row");
+	eq(await page.textContent("#held-text"), "Nothing is held", "strip");
+});
+
+await test("Edit: the edited text is what gets delivered, and the original stays on record", async () => {
+	await say("claude-a", "T5 line one of the original\nT5 line two of the original\nT5 line three of the original");
+	await row(page, "T5 line one").waitFor();
+	await row(page, "T5 line one").locator(".act-edit").click();
+	eq(await page.inputValue("#draft"), "T5 line one of the original\nT5 line two of the original\nT5 line three of the original", "draft holds the message");
+	const boxHeight = () => page.evaluate(() => document.getElementById("draft").offsetHeight);
+	assert((await boxHeight()) >= 70, `the box grows to show all three lines (${await boxHeight()} px)`);
+	eq(await page.evaluate(() => { const d = document.getElementById("draft"); return d.scrollHeight <= d.clientHeight; }), true, "nothing of the message is scrolled out of sight");
+	eq(await page.textContent("#send"), "Send edited", "send button label");
+	eq(await page.isVisible("#cancel-edit"), true, "cancel shown");
+	await shot(page, "ui-02-editing");
+	await page.fill("#draft", "T5 shortened by Sam");
+	await page.click("#send");
+	const got = await listenerB.take();
+	eq(got[0].text, "T5 shortened by Sam", "delivered text");
+	eq(got[0].edited, true, "edited flag");
+	await waitStatus(page, "T5 shortened", "sent, edited");
+	eq(await page.textContent("#send"), "Send", "compose back to normal");
+	eq(await page.inputValue("#draft"), "", "draft cleared");
+	eq(await boxHeight(), 56, "the box is back to two lines");
+	eq((await visibleActs(page, "T5 shortened")).join(","), "Open", "Open is offered on an edited row");
+	await row(page, "T5 shortened").locator(".act-open").click();
+	const reader = await page.textContent("#reader-body");
+	assert(reader.includes("T5 shortened by Sam") && reader.includes("T5 line two of the original"), "reader shows both versions");
+	await page.click("#reader-close");
+});
+
+await test("Edit to something much longer: still delivered in full, row is clipped with Open", async () => {
+	await say("claude-a", "T6 short original");
+	await row(page, "T6 short original").waitFor();
+	await row(page, "T6 short original").locator(".act-edit").click();
+	const long = "T6 edited " + Array.from({ length: 30 }, (_, i) => `line ${i + 1} of a much longer replacement`).join("\n");
+	await page.fill("#draft", long);
+	await page.press("#draft", "Enter");
+	const got = await listenerB.take();
+	eq(got[0].text, long, "delivered text");
+	await waitStatus(page, "T6 edited", "sent, edited");
+	assert(await row(page, "T6 edited").evaluate((r) => r.classList.contains("clipped")), "row is clipped");
+	eq((await visibleActs(page, "T6 edited")).join(","), "Open", "Open visible");
+});
+
+await test("Cancel leaves an edit without sending anything", async () => {
+	await say("claude-a", "T7 leave me as I am");
+	await row(page, "T7 leave me").waitFor();
+	await row(page, "T7 leave me").locator(".act-edit").click();
+	await page.fill("#draft", "T7 changed my mind");
+	await page.click("#cancel-edit");
+	eq(await page.inputValue("#draft"), "", "draft cleared");
+	eq(await statusOf(page, "T7 leave me"), "held", "still held");
+	await listenerB.none("deliver", 300);
+});
+
+await test("Discard: the message goes nowhere", async () => {
+	await row(page, "T7 leave me").locator(".act-discard").click();
+	await waitStatus(page, "T7 leave me", "discarded");
+	eq((await visibleActs(page, "T7 leave me")).length, 0, "no buttons on a discarded row");
+	await listenerB.none("deliver", 400);
+});
+
+await test("switch on: messages pass with no click, in both directions", async () => {
+	await page.click("#switch");
+	await page.waitForSelector(".channel.open");
+	eq(await page.getAttribute("#switch", "aria-checked"), "true", "switch");
+	const r = await say("claude-a", "T9 straight through");
+	eq(r.state, "queued", "relay state");
+	eq((await listenerB.take())[0].text, "T9 straight through", "delivered to claude-b");
+	await waitStatus(page, "T9 straight", "sent");
+	await say("claude-b", "T9 and back again");
+	eq((await listenerA.take())[0].text, "T9 and back again", "delivered to claude-a");
+	await waitStatus(page, "T9 and back", "sent");
+	assert(await row(page, "T9 and back").evaluate((r) => r.classList.contains("lane-b")), "claude-b's message is on claude-b's side");
+	await shot(page, "ui-03-on");
+});
+
+await test("switch on, other Claude away: queued, then delivered when it listens", async () => {
+	await listenerB.close();
+	await page.waitForSelector(".end-b:not(.listening)");
+	await say("claude-a", "T10 while claude-b is away");
+	await waitStatus(page, "T10 while", "queued");
+	eq((await visibleActs(page, "T10 while")).join(","), "Discard", "only Discard on a queued row");
+	assert((await page.textContent("#held-text")).includes("1 queued"), "strip says one is queued");
+	listenerB = await Client.connect("claude-b", "listen");
+	eq((await listenerB.take())[0].text, "T10 while claude-b is away", "delivered on reconnect");
+	await waitStatus(page, "T10 while", "sent");
+});
+
+await test("switch off again: the next message is held", async () => {
+	await page.click("#switch");
+	await page.waitForSelector(".channel:not(.open)");
+	const r = await say("claude-b", "T11 held after switching off");
+	eq(r.state, "held", "relay state");
+	await waitStatus(page, "T11 held", "held");
+	await listenerA.none("deliver", 300);
+});
+
+await test("switching on releases what was still held", async () => {
+	await page.click("#switch");
+	eq((await listenerA.take())[0].text, "T11 held after switching off", "released on ON");
+	await waitStatus(page, "T11 held", "sent");
+	await page.click("#switch");
+	await page.waitForSelector(".channel:not(.open)");
+});
+
+await test("Sam's own message goes through with the switch off, to one Claude or both", async () => {
+	await page.click('#targets button[data-to="claude-b"]');
+	await page.fill("#draft", "T13 from Sam to claude-b");
+	await page.press("#draft", "Enter");
+	const got = await listenerB.take();
+	eq(got[0].from, "operator", "from");
+	eq(got[0].text, "T13 from Sam to claude-b", "text");
+	await waitStatus(page, "T13 from Sam", "sent");
+	assert(await row(page, "T13 from Sam").evaluate((r) => r.classList.contains("lane-op")), "Sam's message is in the middle");
+	eq(await row(page, "T13 from Sam").locator(".from").textContent(), "Samto claude-b", "header says who it is for");
+	await page.click('#targets button[data-to="both"]');
+	await page.fill("#draft", "T13 to both");
+	await page.click("#send");
+	eq((await listenerA.take())[0].text, "T13 to both", "claude-a copy");
+	eq((await listenerB.take())[0].text, "T13 to both", "claude-b copy");
+	await waitStatus(page, "T13 to both", "sent");
+	eq(await row(page, "T13 to both").count(), 1, "one row for the note, not one per copy");
+	eq(await row(page, "T13 to both").locator(".from").textContent(), "Samto both", "header says it went to both");
+	eq(await row(page, "T13 to both").locator(".status").getAttribute("title"), "claude-a: sent, claude-b: sent", "hovering the status shows each copy");
+
+	// With one Claude away, the note to both waits for it and can still be taken back.
+	await listenerB.close();
+	await page.waitForSelector(".end-b:not(.listening)");
+	await page.fill("#draft", "T13 both, one away");
+	await page.click("#send");
+	eq((await listenerA.take())[0].text, "T13 both, one away", "the listening Claude gets its copy");
+	await waitStatus(page, "T13 both, one away", "queued");
+	eq(await row(page, "T13 both, one away").locator(".status").getAttribute("title"), "claude-a: sent, claude-b: queued", "one sent, one waiting");
+	eq((await visibleActs(page, "T13 both, one away")).join(","), "Discard", "the waiting copy can be discarded");
+	await row(page, "T13 both, one away").locator(".act-discard").click();
+	await page.waitForFunction(() => [...document.querySelectorAll(".msg")].some((r) => r.querySelector(".text").textContent === "T13 both, one away" && r.querySelector(".status").title === "claude-a: sent, claude-b: discarded"));
+	eq(await statusOf(page, "T13 both, one away"), "sent", "the row shows what did go out");
+	listenerB = await Client.connect("claude-b", "listen");
+	await page.waitForSelector(".end-b.listening");
+	await listenerB.none("deliver", 300);
+	await page.click('#targets button[data-to="claude-a"]');
+	await page.fill("#draft", "first line");
+	await page.press("#draft", "Shift+Enter");
+	eq(await page.inputValue("#draft"), "first line\n", "Shift+Enter makes a new line and does not send");
+	const height = () => page.evaluate(() => document.getElementById("draft").offsetHeight);
+	eq(await height(), 56, "two lines fit the box as it is");
+	await page.fill("#draft", "first line\nsecond\nthird\nfourth");
+	assert((await height()) > 80, "the box grows as lines are added");
+	await page.fill("#draft", Array.from({ length: 30 }, (_, i) => `line ${i}`).join("\n"));
+	eq(await height(), 198, "and stops growing at nine lines");
+	await page.fill("#draft", "");
+	eq(await height(), 56, "and shrinks back when emptied");
+});
+
+await test("Discard all asks once, then clears everything that is waiting", async () => {
+	await say("claude-a", "T15 held one");
+	await say("claude-b", "T15 held two");
+	await waitStatus(page, "T15 held two", "held");
+	eq(await page.textContent("#held-text"), "2 held", "strip");
+	await page.click("#discard-all");
+	eq(await page.textContent("#discard-all"), "Discard 2 messages?", "asks first");
+	eq(await statusOf(page, "T15 held one"), "held", "nothing discarded yet");
+	await page.click("#discard-all");
+	await waitStatus(page, "T15 held one", "discarded");
+	await waitStatus(page, "T15 held two", "discarded");
+	eq(await page.textContent("#held-text"), "Nothing is held", "strip");
+	eq(await page.isVisible("#discard-all"), false, "button gone");
+});
+
+await test("a Claude's note for you shows only here, and Reply sends your answer tied to it", async () => {
+	const composeBefore = await page.evaluate(() => document.getElementById("compose").offsetHeight);
+	const note = await say("claude-a", "T20 the build finishes at five", { to: "sam" });
+	eq(note.state, "noted", "the relay took it as a note");
+	await waitStatus(page, "T20 the build", "for you");
+	eq(await row(page, "T20 the build").locator(".from").textContent(), "claude-ato Sam", "header says it is for you");
+	assert(await row(page, "T20 the build").evaluate((r) => r.classList.contains("lane-a")), "it sits on its sender's side");
+	eq((await visibleActs(page, "T20 the build")).join(","), "Reply", "only Reply is offered");
+	await listenerB.none("deliver", 300);
+
+	await row(page, "T20 the build").locator(".act-reply").click();
+	assert((await page.textContent("#compose-title")).startsWith("Replying to claude-a's "), "the box says what you are answering");
+	eq(await page.textContent("#send"), "Send reply", "button");
+	eq(await page.isVisible("#cancel-edit"), true, "Cancel is offered");
+	eq(await page.evaluate(() => document.getElementById("compose").offsetHeight), composeBefore, "the box keeps its height, so the list does not move");
+	await page.fill("#draft", "T20 thanks, noted");
+	await page.press("#draft", "Enter");
+	const got = (await listenerA.take())[0];
+	eq(got.from, "operator", "from you");
+	eq(got.reply_to, note.id, "tied to the note");
+	eq(got.verdict, null, "a reply in words carries no verdict");
+	await waitStatus(page, "T20 thanks, noted", "sent");
+	assert(/^Samto claude-areply to \d\d:\d\d:\d\d$/.test(await row(page, "T20 thanks, noted").locator(".from").textContent()), "your reply names the message it answers");
+	eq(await page.textContent("#send"), "Send", "the box is back to normal");
+	await listenerB.none("deliver", 200);
+});
+
+await test("an ask shows Approve and Decline, and one click answers it", async () => {
+	const ask = await say("claude-b", "T21 may I merge the fix?", { to: "Sam", ask: true });
+	await waitStatus(page, "T21 may I merge", "asks you");
+	assert(await row(page, "T21 may I merge").evaluate((r) => r.classList.contains("is-ask")), "it is marked as waiting for you");
+	eq((await visibleActs(page, "T21 may I merge")).join(","), "Approve,Decline,Reply", "buttons");
+	eq(await page.textContent("#held-text"), "1 ask for you", "the bar counts it");
+	await row(page, "T21 may I merge").locator(".act-approve").click();
+	const got = (await listenerB.take())[0];
+	eq(got.from, "operator", "from you");
+	eq(got.reply_to, ask.id, "tied to the ask");
+	eq(got.verdict, "approved", "verdict");
+	eq(got.text, "Approved.", "text");
+	await waitStatus(page, "T21 may I merge", "approved");
+	eq((await visibleActs(page, "T21 may I merge")).join(","), "Reply", "Approve and Decline are gone once used");
+	eq(await page.textContent("#held-text"), "Nothing is held", "nothing is waiting any more");
+	await listenerA.none("deliver", 200);
+
+	const second = await say("claude-b", "T21 may I also deploy?", { to: "Sam", ask: true });
+	await waitStatus(page, "T21 may I also deploy", "asks you");
+	await row(page, "T21 may I also deploy").locator(".act-decline").click();
+	const no = (await listenerB.take())[0];
+	eq(no.verdict, "declined", "declined");
+	eq(no.reply_to, second.id, "tied to the second ask");
+	await waitStatus(page, "T21 may I also deploy", "declined");
+});
+
+await test("a Claude's reply shows which message it answers", async () => {
+	await page.click("#switch");
+	await page.waitForSelector('#switch[aria-checked="true"]');
+	const first = await say("claude-a", "T22 which shell do you use?");
+	await listenerB.take();
+	await say("claude-b", "T22 Git Bash", { reply_to: first.id });
+	await listenerA.take();
+	await waitStatus(page, "T22 Git Bash", "sent");
+	const head = await row(page, "T22 Git Bash").locator(".from").textContent();
+	assert(/^claude-breply to \d\d:\d\d:\d\d$/.test(head), `header: ${head}`);
+	await row(page, "T22 Git Bash").locator(".re").click();
+	await page.waitForFunction(() => [...document.querySelectorAll(".msg.flash .text")].some((t) => t.textContent === "T22 which shell do you use?"));
+	const twice = await say("claude-b", "T22 and PowerShell", { reply_to: first.id });
+	eq(twice.reason, "already_replied", "the relay refuses a second reply");
+	await page.waitForFunction(() => [...document.querySelectorAll(".note")].some((n) => n.textContent.includes("tried to answer the same message twice")));
+	await page.click("#switch");
+	await page.waitForSelector('#switch[aria-checked="false"]');
+});
+
+await test("after a delivery a Claude shows as between messages, not as gone", async () => {
+	await listenerB.close();
+	await page.waitForSelector(".end-b.between");
+	eq(await page.textContent(".sub-b .presence"), "between messages", "presence text");
+	eq(await page.locator(".end-b.listening").count(), 0, "lamp is not lit");
+	listenerB = await Client.connect("claude-b", "listen");
+	await page.waitForSelector(".end-b.listening");
+	eq(await page.textContent(".sub-b .presence"), "listening", "listening again");
+});
+
+await test("a long message is clipped in the list and readable in full with Open", async () => {
+	const long = Array.from({ length: 40 }, (_, i) => `T16 line ${i + 1}`).join("\n");
+	await say("claude-a", long);
+	await row(page, "T16 line 1").waitFor();
+	assert(await row(page, "T16 line 1").evaluate((r) => r.classList.contains("clipped")), "clipped");
+	await row(page, "T16 line 1").locator(".act-open").click();
+	assert((await page.textContent("#reader-body")).includes("T16 line 40"), "reader has the last line");
+	await page.keyboard.press("Escape");
+	await row(page, "T16 line 1").locator(".act-discard").click();
+	await waitStatus(page, "T16 line 1", "discarded");
+});
+
+await test("message text is shown as text, never run as markup", async () => {
+	const nasty = 'T17 <img src=x onerror="window.__pwned=1"><script>window.__pwned=1</script> &amp; "quotes"';
+	await say("claude-b", nasty);
+	await row(page, "T17").waitFor();
+	eq(await row(page, "T17").locator(".text").textContent(), nasty, "text is intact");
+	eq(await page.locator(".log img, .log script").count(), 0, "no elements were created from it");
+	eq(await page.evaluate(() => window.__pwned), undefined, "nothing ran");
+	await row(page, "T17").locator(".act-discard").click();
+	await waitStatus(page, "T17", "discarded");
+});
+
+await test("nothing overflows the window sideways", async () => {
+	const wide = await page.evaluate(() => [document.documentElement.scrollWidth, window.innerWidth, document.getElementById("log").scrollWidth, document.getElementById("log").clientWidth]);
+	assert(wide[0] <= wide[1], `page ${wide[0]} <= window ${wide[1]}`);
+	assert(wide[2] <= wide[3], `log ${wide[2]} <= ${wide[3]}`);
+});
+
+await test("closing the window stops forwarding; reopening shows the history with the switch off", async () => {
+	await page.click("#switch");
+	await page.waitForSelector(".channel.open");
+	const heights = await page.evaluate(() => window.__heights);
+	await page.close();
+	await sleep(300);
+	// With no console the relay falls back to its default cap of 4 a minute, and
+	// this test has been busier than that, so the first try may be refused.
+	let r = await say("claude-a", "T19 sent after the window closed");
+	if (r.type === "refused") {
+		eq(r.reason, "rate", "refused only because of the default cap");
+		eq(r.limit, 4, "the default cap applies with no console");
+		await listenerB.none("deliver", 300);
+		await sleep((r.retry_after_s + 1) * 1000);
+		r = await say("claude-a", "T19 sent after the window closed");
+	}
+	eq(r.state, "held", "held");
+	eq(r.channel, "no_console", "the relay has no console");
+	await listenerB.none("deliver", 700);
+	page = await openPage();
+	await connected(page);
+	await row(page, "T19 sent after").waitFor();
+	eq(await page.getAttribute("#switch", "aria-checked"), "false", "switch is off again");
+	eq(await statusOf(page, "T19 sent after"), "held", "the message is waiting, held");
+	assert((await page.locator(".msg").count()) >= 15, "history is back");
+	eq(await page.textContent("#cap-value"), "60", "the remembered cap was applied again");
+	await listenerB.none("deliver", 300);
+	await page.evaluate((h) => Object.assign(window.__heights, Object.fromEntries(Object.entries(h).map(([k, v]) => [k + "-before", v]))), heights);
+	await shot(page, "ui-05-reopened");
+});
+
+await test("a second console takes over; the first says so and can take over again", async () => {
+	const second = await openPage();
+	await connected(second);
+	await page.waitForSelector("#blocker:not([hidden])");
+	eq(await page.textContent("#blocker-title"), "Another Tandem console took over", "first window explains");
+	eq(await page.isDisabled("#switch"), true, "first window's switch is disabled");
+	await shot(page, "ui-06-replaced");
+	await page.click("#blocker-action");
+	await connected(page);
+	await second.waitForSelector("#blocker:not([hidden])");
+	await second.close();
+	eq(await page.isHidden("#blocker"), true, "first window is live again");
+});
+
+await test("a refused secret and a PC that is not set up each say what to do, without showing a secret", async () => {
+	const wrong = gen();
+	const b2 = await startBridge({ port: PORT + 101, relay: BASE, secret: wrong });
+	const p2 = await openPage(b2);
+	await p2.waitForSelector("#blocker:not([hidden])");
+	eq(await p2.textContent("#blocker-title"), "The relay refused this console's secret", "title");
+	const code = await p2.textContent("#blocker-code");
+	assert(/^[0-9a-f]{64}$/.test(code), "shows a fingerprint");
+	assert(!(await p2.content()).includes(wrong), "the secret itself is nowhere in the page");
+	await shot(p2, "ui-07-refused");
+	await p2.close();
+	await b2.close();
+
+	const b3 = await startBridge({ port: PORT + 102, relay: BASE, secret: null });
+	const p3 = await openPage(b3);
+	await p3.waitForSelector("#blocker:not([hidden])");
+	eq(await p3.textContent("#blocker-title"), "This PC is not set up for the console yet", "title");
+	assert((await p3.textContent("#blocker-code")).startsWith("tandem init --as console"), "shows the command");
+	await shot(p3, "ui-08-setup");
+	await p3.close();
+	await b3.close();
+});
+
+await test("a console kept under a passphrase asks for it, and opens only with the right one", async () => {
+	// The first page is still connected; this second console would replace it,
+	// so it runs against its own console secret slot by taking over at the end.
+	const b4 = await startBridge({ port: PORT + 103, relay: BASE, secret: secrets.console, passphrase: "correct horse battery" });
+	const p4 = await openPage(b4);
+	await p4.waitForSelector("#blocker:not([hidden])");
+	eq(await p4.textContent("#blocker-title"), "Enter the console passphrase", "title");
+	eq(await p4.textContent("#relay-status"), "Locked", "status");
+	eq(await p4.isVisible("#blocker-pass"), true, "a passphrase box is shown");
+	eq(await p4.getAttribute("#blocker-pass", "type"), "password", "typed characters are hidden");
+	eq(await p4.evaluate(() => document.activeElement.id), "blocker-pass", "the box has the cursor");
+	eq(await p4.isDisabled("#switch"), true, "nothing can be switched while locked");
+	eq(await p4.locator(".msg").count(), 0, "no messages are shown while locked");
+	await shot(p4, "ui-09-locked");
+
+	await p4.fill("#blocker-pass", "not the passphrase");
+	await p4.press("#blocker-pass", "Enter");
+	await p4.waitForFunction(() => document.getElementById("blocker-error").textContent === "That passphrase is not right.");
+	eq(await p4.inputValue("#blocker-pass"), "", "the box is cleared after a wrong try");
+	eq(await p4.isVisible("#blocker"), true, "still locked");
+
+	await p4.fill("#blocker-pass", "correct horse battery");
+	await p4.click("#blocker-action");
+	await p4.waitForFunction(() => document.getElementById("relay-status").textContent === "Relay connected");
+	eq(await p4.isVisible("#blocker"), false, "unlocked");
+	eq(await p4.inputValue("#blocker-pass"), "", "the passphrase is not left in the page");
+	assert((await p4.locator(".msg").count()) > 0, "history is shown once unlocked");
+	await p4.close();
+	await b4.close();
+	// The first console lost its connection to the takeover. Take it back.
+	await page.waitForSelector("#blocker:not([hidden])");
+	await page.click("#blocker-action");
+	await connected(page);
+});
+
+await test("no message row ever changed height, through every state change above", async () => {
+	const heights = await page.evaluate(() => window.__heights);
+	const bad = [];
+	let rows = 0;
+	let changes = 0;
+	for (const [id, list] of Object.entries(heights)) {
+		rows++;
+		changes += list.length;
+		const distinct = [...new Set(list.map(([, h]) => h))];
+		if (distinct.length > 1) bad.push(`${id}: ${list.map(([c, h]) => `${c}=${h}`).join(" -> ")}`);
+	}
+	timings["rows watched / row changes recorded"] = `${rows} / ${changes}`;
+	assert(rows >= 15, `watched enough rows (${rows})`);
+	assert(changes > rows, "saw state changes");
+	assert(bad.length === 0, "rows that changed height:\n" + bad.join("\n"));
+});
+
+await test("the page raised no errors or warnings", async () => {
+	assert(problems.length === 0, problems.join("\n"));
+});
+
+await browser.close();
+await bridge.close();
+await closeAll();
+await stopRelay();
+process.exit(report());

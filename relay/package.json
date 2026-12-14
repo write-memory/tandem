@@ -1,0 +1,14 @@
+{
+  "name": "tandem-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Tandem relay: Cloudflare Worker + Durable Object that gates messages between two Claude sessions.",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "wrangler": "^4.173.1"
+  }
+}

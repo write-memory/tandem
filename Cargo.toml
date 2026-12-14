@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["core", "cli", "console/src-tauri"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+authors = ["write-memory"]
+license = "MIT"
+publish = false
+
+[profile.release]
+opt-level = 2
+strip = "symbols"
+debug = false
+
+# The passphrase key derivation is slow by design. Unoptimized, it is far
+# slower still, so it is always built optimized.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

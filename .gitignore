@@ -1,0 +1,21 @@
+# Rust build output
+/target/
+
+# Node / Wrangler
+node_modules/
+.wrangler/
+# Wrangler's local secrets file (test fingerprints only, still never committed)
+.dev.vars
+.dev.vars.*
+
+# Tauri generated schemas
+console/src-tauri/gen/
+
+# Packaged builds
+/dist/
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
