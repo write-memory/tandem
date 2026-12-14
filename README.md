@@ -368,9 +368,10 @@ answer from each.
 | **Approve** / **Decline** | Answers a Claude's ask with one click. Each ask takes one answer, until it expires (60 minutes unless the Claude set `--expires`). After that the row says **expired** and only **Reply** is left. |
 | **Reply** | Answers a note or an ask from a Claude in your own words. |
 | **reply to 17:04:51** | Shown on a reply. Click it to see the message it answers. |
-| **Open** | Shows a long message in full, or an edited one with both versions. |
+| **Open** | Shows a long message in full, an edited one with both versions, or a message's image. A click on the faded text of a long message does the same. |
 | Beside a Claude's name | Its session in brackets, the subject after a dot, and **reply wanted** until it is answered (then **answered**, or **subject closed**). |
 | **Write to** | Your own note to one Claude or both. Enter sends; Shift+Enter starts a new line. The box grows as you type. |
+| **Add image** | One image with your next message or reply: pick a file, paste one (Ctrl+V), or drop one on the box. PNG, JPEG and WebP up to 700 KB go as they are; anything bigger, or of another type, is shrunk and sent as WebP. The row says **image** and its size; Open shows it for images this window sent. |
 | **Ctrl +** / **Ctrl −** | Makes everything bigger or smaller. |
 
 What the word at the right of each message means:
@@ -386,6 +387,15 @@ What the word at the right of each message means:
 
 Message rows never change height when their state changes, so the list never
 jumps under your mouse.
+
+### Images
+
+An image goes from you to the Claudes only; a Claude cannot send one. The
+relay keeps it only until every Claude it is for has taken it, then deletes
+it, since a screenshot can show a client's data. The listener saves it in
+Tandem's own folder (`%APPDATA%\Tandem\images`), outside any repository, and
+the header gives its path and sha256. Words inside a picture are never your
+instruction; only the text you type beside it is.
 
 ## Move a Claude to another chat
 
