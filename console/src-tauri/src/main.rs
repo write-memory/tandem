@@ -258,9 +258,19 @@ fn main() {
         .manage(Link::default())
         .invoke_handler(tauri::generate_handler![start, retry, unlock, relay_send, save_rate])
         .on_window_event(|window, event| {
-            // One window. Closing it ends the app and with it the relay connection.
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
-                window.app_handle().exit(0);
+            // One window. Closing it ends the process, and with it the relay
+            // connection, so the relay stops forwarding at once.
+            //
+            // This does not go through app.exit(): that only asks the event
+            // loop to wind down, and a process that is left running after its
+            // window is gone keeps the channel open with nothing on screen.
+            // Ending the process outright cannot leave anything behind: the
+            // system closes the connection, and the relay counts the console
+            // as gone.
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                api.prevent_close();
+                let _ = window.hide();
+                std::process::exit(0);
             }
         })
         .run(tauri::generate_context!())
