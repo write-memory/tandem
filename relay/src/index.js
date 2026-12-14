@@ -35,7 +35,12 @@ const NAME_RULE = /^[a-z0-9](?:[a-z0-9-]{0,22}[a-z0-9])?$/;
 
 const HISTORY_MAX = 200; // messages kept
 const TEXT_MAX = 16_000; // characters per message
-const FRAME_MAX = 80_000; // characters per WebSocket frame
+const FRAME_MAX = 80_000; // characters per WebSocket frame from a Claude
+// The console may send one image with a message, so its frames may be larger.
+// Cloudflare takes WebSocket messages of up to 1 MiB.
+const CONSOLE_FRAME_MAX = 1_000_000;
+const IMAGE_MAX = 700_000; // bytes of one image
+const IMAGE_TYPES = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" };
 const BACKLOG_MAX = 20; // undelivered messages one Claude may have waiting
 const OPERATOR_BACKLOG_MAX = 50;
 const SUBJECT_MAX = 80; // characters in a subject
@@ -180,6 +185,9 @@ export class TandemRoom extends DurableObject {
 		// thread: the id of the first message of the subject, NULL on that first one.
 		// sha256: the text's SHA-256 when it was sent.
 		// expires_at: on an ask, when Approve and Decline stop being accepted.
+		// image: JSON {key, mime, bytes, sha256} of an image the operator sent with
+		// the message. The bytes are in the images table until every copy of the
+		// message is delivered or discarded, then they are deleted.
 		ctx.blockConcurrencyWhile(async () => {
 			this.sql.exec(`
 				CREATE TABLE IF NOT EXISTS messages (
@@ -215,6 +223,14 @@ export class TandemRoom extends DurableObject {
 					at INTEGER NOT NULL
 				)
 			`);
+			// Images waiting to be delivered, by the key in messages.image.
+			this.sql.exec(`
+				CREATE TABLE IF NOT EXISTS images (
+					key TEXT PRIMARY KEY,
+					data BLOB NOT NULL,
+					created_at INTEGER NOT NULL
+				)
+			`);
 			// When each Claude's last listener stopped, and which session ran it.
 			this.sql.exec(`
 				CREATE TABLE IF NOT EXISTS listeners (
@@ -244,6 +260,7 @@ export class TandemRoom extends DurableObject {
 				["thread", "TEXT"],
 				["sha256", "TEXT"],
 				["expires_at", "INTEGER"],
+				["image", "TEXT"],
 			]) {
 				if (!columns.includes(name)) this.sql.exec(`ALTER TABLE messages ADD COLUMN ${name} ${type}`);
 			}
@@ -301,7 +318,7 @@ export class TandemRoom extends DurableObject {
 				gate: this.gate(),
 				presence: this.presence(),
 				history: this.history(),
-				limits: { text_max: TEXT_MAX, backlog_max: BACKLOG_MAX, rate_ceiling: RATE_CEILING, history_max: HISTORY_MAX },
+				limits: { text_max: TEXT_MAX, backlog_max: BACKLOG_MAX, rate_ceiling: RATE_CEILING, history_max: HISTORY_MAX, image_max: IMAGE_MAX },
 			});
 			// The operator's own messages, and ones released by hand, do not wait for the switch.
 			for (const claude of this.claudes) this.flush(claude);
@@ -335,7 +352,7 @@ export class TandemRoom extends DurableObject {
 		if (typeof raw !== "string") return; // binary frames are not part of the protocol
 		const att = ws.deserializeAttachment();
 		if (!att || att.dead) return; // not a client we accepted: drop it
-		if (raw.length > FRAME_MAX) return this.retire(ws, 1009, "message too large");
+		if (raw.length > (att.mode === CONSOLE ? CONSOLE_FRAME_MAX : FRAME_MAX)) return this.retire(ws, 1009, "message too large");
 
 		let msg;
 		try {
@@ -581,6 +598,7 @@ export class TandemRoom extends DurableObject {
 			closed: this.isClosed(row.thread || row.id),
 			expires_at: row.expires_at ?? null,
 			ask_sha256: null,
+			image: this.imageOf(row),
 		};
 		if (row.verdict && row.reply_to) {
 			// The answer to an ask carries the ask's checksum, so it cannot be read
@@ -604,6 +622,10 @@ export class TandemRoom extends DurableObject {
 	 */
 	wireFor(row) {
 		const out = this.wire(row);
+		if (out.image && out.image.stored && row.state === "held") {
+			const blob = this.sql.exec("SELECT data FROM images WHERE key = ?", out.image.key).toArray()[0];
+			if (blob) out.image.data = toBase64(new Uint8Array(blob.data));
+		}
 		out.id = publicId(row);
 		out.reply_to = this.publicOf(row.reply_to);
 		out.thread = this.publicOf(out.thread);
@@ -628,6 +650,38 @@ export class TandemRoom extends DurableObject {
 		if (own) return own;
 		const copies = this.sql.exec("SELECT * FROM messages WHERE audience = ? ORDER BY seq", `both:${id}`).toArray();
 		return copies.find((r) => r.recipient === claude) || copies.find((r) => r.sender === claude) || null;
+	}
+
+	/** An image's facts as the clients see them, or null. */
+	imageOf(row) {
+		if (!row.image) return null;
+		let facts;
+		try {
+			facts = JSON.parse(row.image);
+		} catch {
+			return null;
+		}
+		const stored = this.sql.exec("SELECT 1 FROM images WHERE key = ?", facts.key).toArray().length > 0;
+		return { key: facts.key, mime: facts.mime, bytes: facts.bytes, sha256: facts.sha256, stored };
+	}
+
+	/** Delete an image once no copy of its message still waits to be delivered. */
+	dropImage(key) {
+		if (!key) return;
+		const waiting = this.sql
+			.exec("SELECT 1 FROM messages WHERE image IS NOT NULL AND json_extract(image, '$.key') = ? AND state = 'held' LIMIT 1", key)
+			.toArray();
+		if (!waiting.length) this.sql.exec("DELETE FROM images WHERE key = ?", key);
+	}
+
+	/** After a row was delivered or discarded: drop its image if it is no longer needed. */
+	settled(row) {
+		if (!row?.image) return;
+		try {
+			this.dropImage(JSON.parse(row.image).key);
+		} catch {
+			// not an image record
+		}
 	}
 
 	isClosed(thread) {
@@ -752,6 +806,7 @@ export class TandemRoom extends DurableObject {
 			.toArray();
 		if (!gone.length) return;
 		for (const row of gone) this.sql.exec("DELETE FROM messages WHERE seq = ?", row.seq);
+		this.sql.exec("DELETE FROM images WHERE key NOT IN (SELECT json_extract(image, '$.key') FROM messages WHERE image IS NOT NULL AND state = 'held')");
 		// A closed subject is forgotten once none of its messages are kept.
 		this.sql.exec("DELETE FROM closed WHERE thread NOT IN (SELECT COALESCE(thread, id) FROM messages)");
 		this.tellConsole({ type: "trimmed", ids: gone.map((row) => row.id) });
@@ -791,9 +846,13 @@ export class TandemRoom extends DurableObject {
 			.toArray()
 			.filter((row) => !already.has(row.id));
 		if (!ready.length) return;
-		att.inflight = [...already, ...ready.map((row) => row.id)];
+		// A frame may hold at most 1 MiB, so a message with an image goes alone,
+		// and the rest follow once it is acknowledged.
+		const firstImage = ready.findIndex((row) => row.image);
+		const batch = firstImage === -1 ? ready : firstImage === 0 ? ready.slice(0, 1) : ready.slice(0, firstImage);
+		att.inflight = [...already, ...batch.map((row) => row.id)];
 		ws.serializeAttachment(att);
-		this.send(ws, { type: "deliver", operator: this.operatorName, messages: ready.map((row) => this.wireFor(row)) });
+		this.send(ws, { type: "deliver", operator: this.operatorName, messages: batch.map((row) => this.wireFor(row)) });
 	}
 
 	// ----------------------------------------------------------- Claude ----
@@ -1020,8 +1079,11 @@ export class TandemRoom extends DurableObject {
 		// Taken by this listener, and read by its Claude only once the listener exits.
 		att.taken = (att.taken || 0) + done.length;
 		ws.serializeAttachment(att);
+		for (const id of done) this.settled(this.row(id));
 		for (const id of done) this.tellConsole({ type: "update", message: this.wire(this.row(id)) });
 		this.send(ws, { type: "acked", ids: done.map((id) => this.publicOf(id)) });
+		// Whatever waited behind a message with an image.
+		this.flush(att.client);
 	}
 
 	// ---------------------------------------------------------- console ----
@@ -1077,6 +1139,7 @@ export class TandemRoom extends DurableObject {
 		if (!row || row.state !== "held") return this.send(ws, { type: "error", error: "not_held", id });
 		if (this.inflight().has(row.id)) return this.send(ws, { type: "error", error: "already_on_its_way", id });
 		this.sql.exec("UPDATE messages SET state = 'discarded', released = 0, resolved_at = ? WHERE id = ?", Date.now(), row.id);
+		this.settled(row);
 		this.send(ws, { type: "update", message: this.wire(this.row(row.id)) });
 	}
 
@@ -1086,6 +1149,7 @@ export class TandemRoom extends DurableObject {
 		for (const { id } of rows) {
 			if (flying.has(id)) continue;
 			this.sql.exec("UPDATE messages SET state = 'discarded', released = 0, resolved_at = ? WHERE id = ?", Date.now(), id);
+			this.settled(this.row(id));
 			this.send(ws, { type: "update", message: this.wire(this.row(id)) });
 		}
 	}
@@ -1097,11 +1161,28 @@ export class TandemRoom extends DurableObject {
 	 *   reply_to: answers a Claude's message and goes to that Claude.
 	 *   verdict: with reply_to on an ask, "approved" or "declined", once per ask.
 	 */
-	consoleSay(ws, msg) {
+	async consoleSay(ws, msg) {
 		const fail = (error, extra = {}) => this.send(ws, { type: "error", error, ...extra });
 		const text = typeof msg.text === "string" ? msg.text.replace(/\r\n/g, "\n").trim() : "";
-		if (!text) return fail("empty");
+		// One image may go with the message: { mime, data } with the bytes in base64.
+		let image = null;
+		if (msg.image !== undefined && msg.image !== null) {
+			const mime = msg.image?.mime;
+			if (!IMAGE_TYPES[mime] || typeof msg.image.data !== "string") return fail("bad_image");
+			let bytes;
+			try {
+				bytes = fromBase64(msg.image.data);
+			} catch {
+				return fail("bad_image");
+			}
+			if (bytes.length > IMAGE_MAX) return fail("image_too_large", { max: IMAGE_MAX });
+			if (!looksLike(mime, bytes)) return fail("bad_image");
+			image = { mime, bytes };
+		}
+		if (!text && !image) return fail("empty");
 		if (text.length > TEXT_MAX) return fail("too_long");
+		// The only await. Everything after it runs without a break.
+		const imageSha = image ? await sha256Bytes(image.bytes) : null;
 
 		let targets;
 		let audience = null;
@@ -1140,10 +1221,20 @@ export class TandemRoom extends DurableObject {
 
 		const waiting = this.sql.exec("SELECT COUNT(*) AS n FROM messages WHERE sender = ? AND state = 'held'", OPERATOR).one().n;
 		if (waiting + targets.length > OPERATOR_BACKLOG_MAX) return fail("backlog");
+		const key = image ? crypto.randomUUID() : null;
+		const imageFacts = image ? JSON.stringify({ key, mime: image.mime, bytes: image.bytes.length, sha256: imageSha }) : null;
+		const ids = [];
 		for (const recipient of targets) {
 			const row = this.insert(OPERATOR, recipient, text, { released: true, audience, replyTo, verdict, subject, thread });
+			if (imageFacts) this.sql.exec("UPDATE messages SET image = ? WHERE id = ?", imageFacts, row.id);
+			ids.push(row.id);
+		}
+		// Stored after the messages, so trimming the history cannot take it first.
+		if (image) this.sql.exec("INSERT INTO images (key, data, created_at) VALUES (?, ?, ?)", key, image.bytes.buffer, Date.now());
+		for (const id of ids) {
+			const row = this.row(id);
 			this.send(ws, { type: "message", message: this.wire(row) });
-			this.flush(recipient);
+			this.flush(row.recipient);
 		}
 		// The ask now shows as answered.
 		if (asked) this.send(ws, { type: "update", message: this.wire(this.row(asked)) });
@@ -1174,6 +1265,32 @@ function cleanSubject(value) {
 
 function tagFor(client, mode) {
 	return mode === CONSOLE ? CONSOLE : `${mode}:${client}`;
+}
+
+async function sha256Bytes(bytes) {
+	const digest = await crypto.subtle.digest("SHA-256", bytes);
+	return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function fromBase64(text) {
+	const raw = atob(text);
+	const out = new Uint8Array(raw.length);
+	for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
+	return out;
+}
+
+function toBase64(bytes) {
+	let raw = "";
+	for (let i = 0; i < bytes.length; i += 0x8000) raw += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+	return btoa(raw);
+}
+
+/** Whether the bytes start the way a file of that type does. */
+function looksLike(mime, b) {
+	if (mime === "image/png") return b.length > 8 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47;
+	if (mime === "image/jpeg") return b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff;
+	if (mime === "image/webp") return b.length > 12 && String.fromCharCode(...b.subarray(0, 4)) === "RIFF" && String.fromCharCode(...b.subarray(8, 12)) === "WEBP";
+	return false;
 }
 
 async function sha256Hex(text) {

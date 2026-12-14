@@ -40,6 +40,12 @@
 		composeNote: $("compose-note"),
 		targets: $("targets"),
 		draft: $("draft"),
+		attach: $("attach"),
+		attachThumb: $("attach-thumb"),
+		attachName: $("attach-name"),
+		attachRemove: $("attach-remove"),
+		addImage: $("add-image"),
+		imageFile: $("image-file"),
 		send: $("send"),
 		cancelEdit: $("cancel-edit"),
 		reader: $("reader"),
@@ -68,7 +74,11 @@
 		// When the link dropped with the switch on, so a quick reconnect can turn it back on.
 		droppedOpenAt: 0,
 		turnedOff: false, // the last switch click was to turn it off
-		staleWarned: new Set(), // messages already said to be waiting on a Claude that is not listening
+		staleWarned: new Set(),
+		// The image to go with the next message: { mime, data (base64), bytes, url, sha256 }.
+		attachment: null,
+		// Pictures sent from this window, by sha256, so their rows can show them.
+		sentImages: new Map(), // messages already said to be waiting on a Claude that is not listening
 		// Lines about the switch, kept through reconnects: { at, text }.
 		switchNotes: [],
 	};
@@ -237,6 +247,8 @@
 				not_an_ask: "That message is not an ask.",
 				bad_verdict: "The answer was not understood.",
 				expired: "That ask has expired. You can still answer it in words with Reply.",
+				bad_image: "The relay could not read that image.",
+				image_too_large: "That image is too large for the relay.",
 			}[code] || `The relay answered: ${code}`
 		);
 	}
@@ -358,6 +370,7 @@
 		renderPresence();
 		ui.draft.disabled = !state.online;
 		ui.send.disabled = !state.online;
+		ui.addImage.disabled = !state.online;
 		renderMeters();
 	}
 
@@ -556,6 +569,13 @@
 			subject.title = `Subject: ${m.subject}`;
 			from.append(subject);
 		}
+		if (m.image) {
+			const img = document.createElement("span");
+			img.className = "img";
+			img.textContent = `image ${kb(m.image.bytes)}`;
+			img.title = `An image of ${kb(m.image.bytes)}, sha256 ${m.image.sha256}. Open shows it when this window sent it.`;
+			from.append(img);
+		}
 		const want = document.createElement("span");
 		want.className = "want";
 		from.append(want);
@@ -650,6 +670,7 @@
 			want.dataset.state = words.replace(/ /g, "-");
 		}
 		row.classList.toggle("is-edited", !!m.edited);
+		row.classList.toggle("has-image", !!m.image);
 		const status = row.querySelector(".status");
 		status.textContent = m.edited ? `${label}, edited` : label;
 		status.title =
@@ -841,6 +862,8 @@
 		ui.compose.classList.toggle("editing", !!m);
 		ui.compose.classList.toggle("replying", !!answering);
 		ui.cancelEdit.hidden = !m && !answering;
+		// An image goes with a new message (or, pasted, with a reply), never with an edit.
+		ui.addImage.hidden = !!m || !!answering;
 		if (m) {
 			ui.composeTitle.textContent = `Editing ${person(m.from)}'s held message`;
 			ui.composeNote.textContent = `It goes to ${m.to} as you leave it here.`;
@@ -893,21 +916,128 @@
 
 	function submit() {
 		const text = ui.draft.value.trim();
-		if (!text || !state.online) return;
+		const image = state.editing ? null : state.attachment;
+		if ((!text && !image) || !state.online) return;
+		const withImage = (message) => {
+			if (!image) return message;
+			state.sentImages.set(image.sha256, image.url);
+			clearAttachment(false);
+			return { ...message, image: { mime: image.mime, data: image.data } };
+		};
 		if (state.editing) {
+			if (!text) return;
 			send({ type: "release", id: state.editing, text });
 			leaveCompose();
 		} else if (state.replying) {
-			send({ type: "say", reply_to: state.replying, text });
+			send(withImage({ type: "say", reply_to: state.replying, text }));
 			leaveCompose();
 		} else if (!state.target) {
 			return;
 		} else {
-			send({ type: "say", to: state.target, text });
+			send(withImage({ type: "say", to: state.target, text }));
 			ui.draft.value = "";
 			fitDraft();
 		}
 	}
+
+	// ---------------------------------------------------------- images ----
+
+	const kb = (bytes) => (bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`);
+	const imageMax = () => state.limits?.image_max || 700_000;
+	const KEEP_AS_IS = ["image/png", "image/jpeg", "image/webp"];
+
+	function toBase64(bytes) {
+		let raw = "";
+		for (let i = 0; i < bytes.length; i += 0x8000) raw += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+		return btoa(raw);
+	}
+
+	async function sha256Hex(bytes) {
+		const digest = await crypto.subtle.digest("SHA-256", bytes);
+		return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+	}
+
+	/**
+	 * One image, small enough for the relay: a PNG, JPEG or WebP that fits is
+	 * sent as it is; anything else is redrawn as WebP, smaller each try.
+	 */
+	async function prepareImage(file) {
+		const max = imageMax();
+		if (KEEP_AS_IS.includes(file.type) && file.size <= max) return { mime: file.type, blob: file };
+		const bitmap = await createImageBitmap(file);
+		const canvas = document.createElement("canvas");
+		let scale = Math.min(1, 2560 / Math.max(bitmap.width, bitmap.height));
+		for (let tries = 0; tries < 12; tries++) {
+			canvas.width = Math.max(1, Math.round(bitmap.width * scale));
+			canvas.height = Math.max(1, Math.round(bitmap.height * scale));
+			canvas.getContext("2d").drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+			const quality = Math.max(0.5, 0.9 - tries * 0.1);
+			const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/webp", quality));
+			if (blob && blob.type === "image/webp" && blob.size <= max) return { mime: "image/webp", blob };
+			if (blob && blob.type !== "image/webp") {
+				// No WebP encoder here: JPEG instead.
+				const jpeg = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+				if (jpeg && jpeg.size <= max) return { mime: "image/jpeg", blob: jpeg };
+			}
+			if (quality <= 0.6) scale *= 0.8;
+		}
+		throw new Error("too large");
+	}
+
+	async function attachImage(file) {
+		if (!file || !file.type.startsWith("image/")) return toast("Only an image can go with a message.");
+		if (state.editing) return toast("An image can go with a new message or a reply, not with an edited one.");
+		try {
+			const { mime, blob } = await prepareImage(file);
+			const bytes = new Uint8Array(await blob.arrayBuffer());
+			clearAttachment(true);
+			state.attachment = { mime, bytes: bytes.length, data: toBase64(bytes), url: URL.createObjectURL(blob), sha256: await sha256Hex(bytes) };
+			renderAttachment();
+		} catch {
+			toast(`That image could not be made smaller than ${kb(imageMax())}.`);
+		}
+	}
+
+	/** Forget the waiting image. Its preview stays if a sent row still shows it. */
+	function clearAttachment(revoke) {
+		if (revoke && state.attachment && ![...state.sentImages.values()].includes(state.attachment.url)) URL.revokeObjectURL(state.attachment.url);
+		state.attachment = null;
+		renderAttachment();
+	}
+
+	function renderAttachment() {
+		const a = state.attachment;
+		ui.attach.hidden = !a;
+		ui.attachThumb.src = a ? a.url : "";
+		ui.attachName.textContent = a ? `image, ${kb(a.bytes)}, goes with your next message` : "";
+	}
+
+	ui.addImage.addEventListener("click", () => ui.imageFile.click());
+	ui.imageFile.addEventListener("change", () => {
+		const file = ui.imageFile.files?.[0];
+		ui.imageFile.value = "";
+		if (file) attachImage(file);
+	});
+	ui.attachRemove.addEventListener("click", () => clearAttachment(true));
+	ui.draft.addEventListener("paste", (event) => {
+		const item = [...(event.clipboardData?.items || [])].find((i) => i.kind === "file" && i.type.startsWith("image/"));
+		if (!item) return;
+		event.preventDefault();
+		attachImage(item.getAsFile());
+	});
+	ui.compose.addEventListener("dragover", (event) => {
+		if (![...(event.dataTransfer?.types || [])].includes("Files")) return;
+		event.preventDefault();
+		ui.compose.classList.add("dropping");
+	});
+	ui.compose.addEventListener("dragleave", () => ui.compose.classList.remove("dropping"));
+	ui.compose.addEventListener("drop", (event) => {
+		ui.compose.classList.remove("dropping");
+		const file = [...(event.dataTransfer?.files || [])][0];
+		if (!file) return;
+		event.preventDefault();
+		attachImage(file);
+	});
 
 	ui.send.addEventListener("click", submit);
 	ui.draft.addEventListener("input", fitDraft);
@@ -945,6 +1075,20 @@
 			pre.textContent = text;
 			ui.readerBody.append(pre);
 		};
+		if (m.image) {
+			const url = state.sentImages.get(m.image.sha256);
+			if (url) {
+				const img = document.createElement("img");
+				img.src = url;
+				img.alt = "The image sent with this message";
+				ui.readerBody.append(img);
+			}
+			const note = document.createElement("p");
+			note.className = "img-note";
+			const where = m.image.stored ? "The relay keeps it until it is delivered." : "It has been delivered or discarded, and the relay has deleted it.";
+			note.textContent = `Image, ${kb(m.image.bytes)}, sha256 ${m.image.sha256}. ${where}${url ? "" : " This window did not send it, so it cannot show it."}`;
+			ui.readerBody.append(note);
+		}
 		if (m.edited) {
 			block("As you sent it", m.text);
 			block(`As ${person(m.from)} wrote it`, m.original);

@@ -567,6 +567,17 @@ textarea:focus { outline: none; border-color: var(--paper); }
 textarea:disabled { opacity: .5; }
 .compose.editing textarea,
 .compose.replying textarea { border-color: var(--hold); }
+/* An image waiting to go with the next message. */
+.attach { display: inline-flex; align-items: center; gap: 8px; min-width: 0; color: var(--paper); }
+.attach[hidden] { display: none; }
+.attach img { height: 22px; max-width: 44px; object-fit: cover; border-radius: 4px; border: 1px solid var(--frame); }
+.add-image, .attach button { height: 22px; padding: 0 10px; border-radius: 11px; font-size: 12px; }
+.compose.dropping textarea { border-color: var(--hold); }
+.from .img { font-weight: 560; font-stretch: 100%; color: var(--paper); margin-left: .7em; }
+.from .img::before { content: "· "; color: var(--ash); font-weight: 460; }
+.msg.has-image .acts .act-open { visibility: visible; }
+.reader-body img { display: block; max-width: 100%; margin: 0 0 12px; border-radius: 6px; }
+.reader-body .img-note { margin: 0 0 12px; color: var(--ash); }
 .compose-actions { display: flex; flex-direction: column; justify-content: flex-end; gap: 6px; width: 112px; }
 .compose-actions button { height: 30px; border-radius: 15px; font-size: 13px; width: 100%; }
 /* Editing and replying show Cancel above the send button. Both are made

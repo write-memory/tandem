@@ -10,7 +10,7 @@ import { mkdirSync } from "node:fs";
 import path from "node:path";
 import { chromium } from "playwright-core";
 import { fakeTauri, startBridge } from "./bridge.mjs";
-import { BASE, Client, PORT, assert, closeAll, eq, gen, report, results, say, secrets, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
+import { BASE, Client, PORT, assert, closeAll, eq, gen, report, results, say, secrets, sha, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
 
 const OUT = process.argv[2] ? path.resolve(process.argv[2]) : null;
 if (OUT) mkdirSync(OUT, { recursive: true });
@@ -566,6 +566,45 @@ await test("a message that waits on a Claude that is not listening is pointed ou
 	listenerB = await Client.connect("claude-b", "listen");
 	eq((await listenerB.take())[0].text, "T27 waits for b", "delivered once b listens");
 	await page.waitForSelector(".end-b.listening");
+});
+
+await test("an image goes with a message: added, shrunk to fit, shown on the row and in Open, delivered whole", async () => {
+	// A noisy 1600x1200 PNG is several MB, far over the limit, so the console has to shrink it.
+	await page.evaluate(async () => {
+		const c = document.createElement("canvas");
+		c.width = 1600;
+		c.height = 1200;
+		const g = c.getContext("2d");
+		const px = g.createImageData(c.width, c.height);
+		for (let i = 0; i < px.data.length; i++) px.data[i] = (i * 2654435761) >>> 24;
+		g.putImageData(px, 0, 0);
+		const blob = await new Promise((r) => c.toBlob(r, "image/png"));
+		window.__bigPng = blob.size;
+		const dt = new DataTransfer();
+		dt.items.add(new File([blob], "shot.png", { type: "image/png" }));
+		const input = document.getElementById("image-file");
+		input.files = dt.files;
+		input.dispatchEvent(new Event("change"));
+	});
+	await page.waitForSelector("#attach:not([hidden])");
+	assert((await page.evaluate(() => window.__bigPng)) > 700_000, "the test picture is over the limit");
+	assert((await page.textContent("#attach-name")).includes("goes with your next message"), "the waiting image is shown");
+	await page.click('#targets button[data-to="claude-b"]');
+	await page.fill("#draft", "T28 the error is in this picture");
+	await page.click("#send");
+	const got = await listenerB.take();
+	eq(got[0].text, "T28 the error is in this picture", "the text arrives");
+	const bytes = Buffer.from(got[0].image.data, "base64");
+	assert(bytes.length <= 700_000, `shrunk to fit: ${bytes.length}`);
+	eq(sha(bytes), got[0].image.sha256, "whole, by its sha256");
+	assert(["image/webp", "image/jpeg"].includes(got[0].image.mime), `redrawn: ${got[0].image.mime}`);
+	eq(await page.isHidden("#attach"), true, "the waiting image is cleared after sending");
+	const r = row(page, "T28 the error");
+	assert((await r.locator(".img").textContent()).startsWith("image "), "the row says it has an image");
+	await r.locator(".act-open").click();
+	await page.waitForSelector("#reader-body img");
+	assert((await page.textContent("#reader-body")).includes("the relay has deleted it"), "Open says the relay no longer has it");
+	await page.click("#reader-close");
 });
 
 await test("closing the window stops forwarding; reopening shows the history with the switch off", async () => {
