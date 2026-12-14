@@ -796,26 +796,58 @@ await group("J. a Claude says it is writing", (() => {
 			const on = await writing("claude-a");
 			eq(on.minutes, 3, "it lasts 3 minutes");
 			assert(Math.abs(on.until - on.now - 180_000) < 50, "until is 3 minutes from now");
-			let st = await con.next("state");
+			let st = await con.next("busy");
 			eq(st.presence["claude-a"].writing_until, on.until, "the console is told");
 			const since = st.presence["claude-a"].writing_since;
 			assert(since <= on.now, "and since when");
 			eq(st.presence["claude-b"].writing_until, null, "only that Claude");
 			const again = await writing("claude-a");
-			st = await con.next("state");
+			st = await con.next("busy");
 			eq(st.presence["claude-a"].writing_since, since, "renewing keeps since");
 			assert(again.until >= on.until, "and moves until on");
 			con.drop("message");
 			const sent = await say("claude-a", "J1 written", { to: "Sam" });
 			eq(sent.type, "accepted", "sent: " + JSON.stringify(sent));
-			st = await con.next("state");
+			st = await con.next("busy");
 			eq(st.presence["claude-a"].writing_until, null, "sending ends it");
 			await writing("claude-a");
-			await con.next("state");
+			await con.next("busy");
 			const off = await writing("claude-a", true);
 			eq(off.until, null, "stop ends it");
-			st = await con.next("state");
+			st = await con.next("busy");
 			eq(st.presence["claude-a"].writing_until, null, "and the console is told");
+			await con.close();
+		}],
+		["a handover shows the Claude working until it answers or its turn ends", async () => {
+			const con = await Client.connect("console", "");
+			await con.next("hello");
+			con.send({ type: "gate", open: true });
+			await con.next("state");
+			const b = await Client.connect("claude-b", "listen");
+			await b.next("hello");
+			con.drop("busy");
+			con.drop("message");
+			con.drop("update");
+			con.send({ type: "say", to: "claude-b", text: "J2 look at this" });
+			const got = await b.take();
+			eq(got[0].text, "J2 look at this", "delivered");
+			const working = await (async () => {
+				for (;;) {
+					const st = await con.next("busy");
+					if (st.presence["claude-b"].writing_kind === "working") return st.presence["claude-b"];
+				}
+			})();
+			assert(Math.abs(working.writing_until - working.writing_since - 300_000) < 50, "for 5 minutes at most");
+			const off = await writing("claude-b", true);
+			eq(off.until, null, "tandem idle ends it");
+			con.send({ type: "say", to: "claude-b", text: "J2 and this" });
+			await b.take();
+			for (;;) if ((await con.next("busy")).presence["claude-b"].writing_kind === "working") break;
+			con.drop("message");
+			const sent = await say("claude-b", "J2 done", { to: "Sam" });
+			eq(sent.type, "accepted", "sent");
+			for (;;) if ((await con.next("busy")).presence["claude-b"].writing_until === null) break;
+			await b.close();
 			await con.close();
 		}],
 	];

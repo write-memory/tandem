@@ -64,6 +64,10 @@ const BETWEEN_MS = 120_000;
 // tandem typing. It ends sooner when the Claude sends something or says it
 // stopped, and it is renewed when the Claude says so again.
 const WRITING_MS = 3 * 60_000;
+// How long the console shows a Claude working after its listener handed it a
+// message, unless it sends something or its turn ends first (tandem idle, run
+// by a Claude Code Stop hook).
+const WORKING_MS = 5 * 60_000;
 // Stamped on every connection this code accepts. Cloudflare keeps sleeping
 // connections open across a code update, so a room can wake up holding
 // connections that an earlier version accepted. Those are closed once, their
@@ -255,6 +259,9 @@ export class TandemRoom extends DurableObject {
 					until INTEGER NOT NULL
 				)
 			`);
+			// kind: 'writing' (tandem typing) or 'working' (it was just handed a message).
+			const writingColumns = this.sql.exec("PRAGMA table_info(writing)").toArray().map((c) => c.name);
+			if (!writingColumns.includes("kind")) this.sql.exec("ALTER TABLE writing ADD COLUMN kind TEXT");
 			const listenerColumns = this.sql.exec("PRAGMA table_info(listeners)").toArray().map((c) => c.name);
 			if (!listenerColumns.includes("how")) this.sql.exec("ALTER TABLE listeners ADD COLUMN how TEXT");
 			// Rooms created before these columns existed.
@@ -530,10 +537,30 @@ export class TandemRoom extends DurableObject {
 		return out;
 	}
 
-	/** Whether a Claude said it is writing, and until when; nothing once that has run out. */
+	/**
+	 * Whether a Claude is busy, and until when; nothing once that has run out.
+	 * writing_kind is 'writing' when it said so (tandem typing), 'working' when
+	 * its listener just handed it a message and it has not answered or ended
+	 * its turn yet.
+	 */
 	writingOf(claude, now = Date.now()) {
-		const row = this.sql.exec("SELECT started_at, until FROM writing WHERE claude = ?", claude).toArray()[0];
-		return row && row.until > now ? { writing_since: row.started_at, writing_until: row.until } : { writing_since: null, writing_until: null };
+		const row = this.sql.exec("SELECT started_at, until, kind FROM writing WHERE claude = ?", claude).toArray()[0];
+		return row && row.until > now
+			? { writing_since: row.started_at, writing_until: row.until, writing_kind: row.kind || "writing" }
+			: { writing_since: null, writing_until: null, writing_kind: null };
+	}
+
+	/** Mark a Claude busy until `until`, keeping when it started if it already was. */
+	busy(claude, kind, until, now = Date.now()) {
+		const before = this.writingOf(claude, now);
+		this.sql.exec(
+			"INSERT INTO writing (claude, started_at, until, kind) VALUES (?, ?, ?, ?) ON CONFLICT(claude) DO UPDATE SET started_at = excluded.started_at, until = excluded.until, kind = excluded.kind",
+			claude,
+			before.writing_since ?? now,
+			until,
+			kind,
+		);
+		this.tellBusy();
 	}
 
 	/** One Claude's state in a word: listening, between (messages) or away. */
@@ -888,6 +915,11 @@ export class TandemRoom extends DurableObject {
 			att.taken = 0;
 			att.handed = true;
 			ws.serializeAttachment(att);
+			// Its Claude now works on what it was given: show that until it
+			// answers, ends its turn, or WORKING_MS pass.
+			const now = Date.now();
+			const current = this.writingOf(att.client, now);
+			if (current.writing_kind !== "writing") this.busy(att.client, "working", now + WORKING_MS, now);
 			return;
 		}
 		return this.send(ws, { type: "error", error: "unknown_type" });
@@ -1079,25 +1111,24 @@ export class TandemRoom extends DurableObject {
 		const now = Date.now();
 		if (msg.stop === true) {
 			this.sql.exec("DELETE FROM writing WHERE claude = ?", att.client);
+			this.tellBusy();
 		} else {
-			const before = this.writingOf(att.client, now);
-			this.sql.exec(
-				"INSERT INTO writing (claude, started_at, until) VALUES (?, ?, ?) ON CONFLICT(claude) DO UPDATE SET started_at = excluded.started_at, until = excluded.until",
-				att.client,
-				before.writing_since ?? now,
-				now + WRITING_MS,
-			);
+			this.busy(att.client, "writing", now + WRITING_MS, now);
 		}
-		this.tellConsole(this.stateMessage());
 		const w = this.writingOf(att.client, now);
 		this.send(ws, { type: "writing", now, until: w.writing_until, minutes: WRITING_MS / 60_000 });
+	}
+
+	/** Who is busy, for the console's three dots. Its own type, so it never reads as a switch change. */
+	tellBusy() {
+		this.tellConsole({ type: "busy", now: Date.now(), presence: this.presence() });
 	}
 
 	/** A Claude sent something, so whatever it was writing is done and the dots go. */
 	doneWriting(claude) {
 		if (!this.writingOf(claude).writing_until) return;
 		this.sql.exec("DELETE FROM writing WHERE claude = ?", claude);
-		this.tellConsole(this.stateMessage());
+		this.tellBusy();
 	}
 
 	/** End a subject without sending anything: tandem close <id>. */

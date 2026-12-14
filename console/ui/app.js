@@ -107,11 +107,18 @@
 				}
 				state.turnedOff = false;
 				state.gate = m.gate;
+				noteBusy(m.presence);
 				state.presence = m.presence;
 				if (m.now) state.skew = Date.now() - m.now;
 				renderChannel();
 				renderTyping();
 				relabelAll();
+				return;
+			case "busy":
+				noteBusy(m.presence);
+				state.presence = m.presence;
+				if (m.now) state.skew = Date.now() - m.now;
+				renderTyping();
 				return;
 			case "message":
 				addMessage(m.message, true);
@@ -217,14 +224,15 @@
 		if (m.reason === "rate") text = `${who} reached the cap of ${m.limit} a minute at ${at}. That message was refused.`;
 		if (m.reason === "backlog") text = `${who} already has ${m.max} messages waiting. Another one was refused at ${at}.`;
 		if (m.reason === "too_long") text = `${who} sent a message longer than ${m.max} characters at ${at}. It was refused.`;
-		if (m.reason === "unread") text = `${who} tried to send at ${at} before reading what was waiting for it. That message was refused.`;
 		if (m.reason === "already_replied") text = `${who} tried to answer the same message twice at ${at}. The second reply was refused.`;
 		if (m.kind === "closed") {
 			const closed = state.messages.get(m.id);
 			text = closed ? `${who} closed the subject of the ${clock.format(new Date(closed.at))} message at ${at}.` : `${who} closed a subject at ${at}.`;
 		}
-		// Slips in how the command was typed. The Claude is told; nothing for you to do.
-		if (["empty", "not_found", "bad_recipient", "ask_needs_operator", "close_needs_reply", "close_and_reply_wanted"].includes(m.reason)) return;
+		// Slips in how the command was typed, and a send that crossed a newer
+		// message for it (it reads that first, then sends again). The Claude is
+		// told; nothing for you to do.
+		if (["unread", "empty", "not_found", "bad_recipient", "ask_needs_operator", "close_needs_reply", "close_and_reply_wanted"].includes(m.reason)) return;
 		const stick = nearEnd();
 		const note = document.createElement("p");
 		note.className = "note";
@@ -376,25 +384,32 @@
 	}
 
 	/**
-	 * Each Claude is listening, between messages, or not listening. A listener
-	 * exits to hand its Claude a message, so for a short while after a delivery
-	 * "no listener" means between messages, not away.
+	 * Each Claude is listening or not. A listener exits to hand its Claude a
+	 * message and its Claude starts it again, so right after a handover the lamp
+	 * stays lit: a gap of under STEADY_MS is not shown at all. Only a listener
+	 * that has not come back by then shows as not listening.
 	 */
+	const STEADY_MS = 60_000;
 	function renderPresence() {
+		const now = Date.now();
+		const steadyMs = window.__tandemSteadyMs ?? STEADY_MS;
 		for (const part of ui.channel.querySelectorAll(".end, .sub")) {
 			const p = state.presence[part.dataset.claude];
-			const listening = state.online && !!p?.listening;
-			const between = state.online && !listening && !!p?.between_until && p.between_until + state.skew > Date.now();
+			const connected = state.online && !!p?.listening;
+			const between = state.online && !connected && !!p?.between_until && p.between_until + state.skew > now;
+			const handingOver = between && (!p.stopped_at || now - (p.stopped_at + state.skew) < steadyMs);
+			const listening = connected || handingOver;
 			part.classList.toggle("listening", listening);
-			part.classList.toggle("between", between);
+			part.classList.toggle("handing-over", handingOver);
 			const words = part.querySelector(".presence");
 			if (words) {
 				// When it last listened, as a time of day, so a Claude that stopped is easy to spot.
-				const since = state.online && !listening && !between && p?.stopped_at ? ` since ${shortClock.format(new Date(p.stopped_at + state.skew))}` : "";
-				words.textContent = listening ? "listening" : between ? "between messages" : `not listening${since}`;
+				const since = state.online && !listening && p?.stopped_at ? ` since ${shortClock.format(new Date(p.stopped_at + state.skew))}` : "";
+				words.textContent = listening ? "listening" : `not listening${since}`;
 				const facts = [];
 				if (p?.session) facts.push(`session ${p.session}`);
-				if (state.online && !listening && p?.stopped_at) facts.push(`its listener stopped at ${clock.format(new Date(p.stopped_at + state.skew))}${stopHow(p)}`);
+				if (handingOver) facts.push("its listener just handed it a message and is being started again");
+				else if (state.online && !listening && p?.stopped_at) facts.push(`its listener stopped at ${clock.format(new Date(p.stopped_at + state.skew))}${stopHow(p)}`);
 				words.title = facts.join(", ");
 			}
 		}
@@ -443,11 +458,12 @@
 	}
 
 	/**
-	 * A Claude is writing only when it said so itself (tandem typing). The relay
-	 * keeps that for a few minutes, and ends it as soon as the Claude sends
-	 * something or says it stopped. Nothing is guessed from deliveries.
+	 * Three dots while a Claude is busy: from the moment its listener hands it
+	 * a message until it answers or its turn ends (a Claude Code Stop hook runs
+	 * tandem idle), and while it says it is writing (tandem typing). The relay
+	 * keeps that for a few minutes at most.
 	 */
-	function writingOf(claude) {
+	function busyOf(claude) {
 		const p = state.presence[claude];
 		if (!p?.writing_until) return null;
 		return p.writing_until + state.skew > Date.now() ? p : null;
@@ -458,12 +474,159 @@
 			const claude = end.dataset.claude;
 			const dots = end.querySelector(".typing");
 			if (!dots) continue;
-			const p = state.online && claude ? writingOf(claude) : null;
+			const p = state.online && claude ? busyOf(claude) : null;
 			dots.hidden = !p;
 			end.classList.toggle("working", !!p);
-			dots.title = p ? `${claude} is writing a message. It said so at ${shortClock.format(new Date(p.writing_since + state.skew))}.` : "";
+			const since = p ? shortClock.format(new Date(p.writing_since + state.skew)) : "";
+			dots.title = !p ? "" : p.writing_kind === "working" ? `${claude} is working on what it was handed at ${since}.` : `${claude} is writing a message. It said so at ${since}.`;
 		}
 	}
+
+	/**
+	 * When each Claude started and stopped working or writing, as this window
+	 * saw it, for the export. The relay keeps messages, not these moments.
+	 */
+	const busyLog = [];
+	function noteBusy(next) {
+		const now = Date.now();
+		for (const claude of [state.names.a, state.names.b]) {
+			if (!claude) continue;
+			const was = state.presence[claude]?.writing_until ? state.presence[claude].writing_kind || "writing" : null;
+			const is = next[claude]?.writing_until ? next[claude].writing_kind || "writing" : null;
+			if (was === is) continue;
+			busyLog.push({ at: now, claude, kind: is ? (is === "working" ? "started working on what it was handed" : "started writing") : "stopped working" });
+		}
+		if (busyLog.length > 1000) busyLog.splice(0, busyLog.length - 1000);
+	}
+
+	// --------------------------------------------------------------- export ----
+
+	const stamp = (ms) => {
+		const d = new Date(ms + state.skew);
+		const pad = (n) => String(n).padStart(2, "0");
+		return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${clock.format(d)}`;
+	};
+
+	async function sha256(text) {
+		const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+		return [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, "0")).join("");
+	}
+
+	/** The messages to export, oldest first: one per note to both, all of them or one subject. */
+	function exportable(subject) {
+		const seen = new Set();
+		const out = [];
+		for (const m of [...state.messages.values()].sort((x, y) => x.seq - y.seq)) {
+			if (m.group) {
+				if (seen.has(m.group)) continue;
+				seen.add(m.group);
+			}
+			if (subject !== null && m.subject !== subject) continue;
+			out.push(m);
+		}
+		return out;
+	}
+
+	function subjectsKept() {
+		const subjects = new Map();
+		for (const m of state.messages.values()) if (m.subject) subjects.set(m.subject, (subjects.get(m.subject) || 0) + 1);
+		return [...subjects.entries()];
+	}
+
+	async function exportText(subject) {
+		const list = exportable(subject);
+		const byId = new Map([...state.messages.values()].map((m) => [m.id, m]));
+		const lines = [];
+		const title = subject === null ? "everything the relay keeps" : `subject "${subject}"`;
+		lines.push(`# Tandem conversation: ${title}`, "");
+		lines.push(`Exported ${stamp(Date.now() - state.skew)} from the Tandem console of ${state.names.operator}. Claudes: ${state.names.a} and ${state.names.b}.`);
+		if (list.length) lines.push(`${list.length} message${list.length === 1 ? "" : "s"}, from ${stamp(list[0].at)} to ${stamp(list[list.length - 1].at)}.`);
+		lines.push("Times are this PC's local time. Working and writing moments are those this console window saw while it was open.", "");
+		const first = list.length ? list[0].at : 0;
+		const events = subject === null ? busyLog.filter((e) => e.at - state.skew >= first) : [];
+		let e = 0;
+		for (const m of list) {
+			while (e < events.length && events[e].at - state.skew < m.at) {
+				lines.push(`> ${stamp(events[e].at - state.skew)} · ${events[e].claude} ${events[e].kind}`, "");
+				e++;
+			}
+			const copies = m.group ? [...state.messages.values()].filter((c) => c.group === m.group) : [m];
+			const to = m.group ? "both" : person(m.to);
+			const head = [`${stamp(m.at)}`, `${person(m.from)}${m.session ? ` (session ${m.session})` : ""} → ${to}`];
+			if (m.subject) head.push(`subject "${m.subject}"`);
+			head.push(`id ${m.id}`);
+			lines.push(`## ${head.join(" · ")}`, "");
+			const facts = [];
+			if (m.reply_to) {
+				const r = byId.get(m.reply_to);
+				facts.push(`reply to ${m.reply_to}${r ? ` (${person(r.from)}, ${stamp(r.at)})` : ""}`);
+			}
+			if (m.ask) facts.push(`an ask${m.answer?.verdict ? `, ${m.answer.verdict}` : ""}${m.expires_at ? `, open until ${stamp(m.expires_at)}` : ""}`);
+			else if (m.reply_wanted) facts.push("reply wanted");
+			if (m.verdict) facts.push(`answer: ${m.verdict}`);
+			if (m.closes) facts.push("closes the subject");
+			if (m.edited) facts.push(`edited by ${state.names.operator} before it went`);
+			for (const c of copies) {
+				const who = person(c.to);
+				if (isOperator(c.to)) continue;
+				facts.push(c.state === "delivered" && c.resolved_at ? `received by ${who} ${stamp(c.resolved_at)}` : `${who}: ${labelOf(c)}`);
+			}
+			if (m.image) facts.push(`image ${m.image.mime}, ${Math.round(m.image.bytes / 1024)} KB, sha256 ${m.image.sha256}`);
+			facts.push(`text sha256 ${await sha256(m.text)}`);
+			for (const f of facts) lines.push(`- ${f}`);
+			lines.push("", "```text", m.text.replace(/```/g, "ʼʼʼ"), "```", "");
+		}
+		while (e < events.length) {
+			lines.push(`> ${stamp(events[e].at - state.skew)} · ${events[e].claude} ${events[e].kind}`, "");
+			e++;
+		}
+		return lines.join("\n");
+	}
+
+	function openExport() {
+		const what = $("export-what");
+		what.replaceChildren();
+		const all = document.createElement("option");
+		all.value = "";
+		all.textContent = `Everything the relay keeps (${exportable(null).length} messages)`;
+		what.append(all);
+		for (const [subject, n] of subjectsKept()) {
+			const o = document.createElement("option");
+			o.value = `s:${subject}`;
+			o.textContent = `Subject "${subject}" (${n})`;
+			what.append(o);
+		}
+		$("export-about").textContent = "The relay keeps the latest 200 messages. The file has each message in full, with who sent it, when, its subject, when each Claude received it, its checksum, and when each Claude worked on it while this window was open.";
+		$("export-done").textContent = "";
+		$("exporter").showModal();
+	}
+	const chosenSubject = () => {
+		const v = $("export-what").value;
+		return v.startsWith("s:") ? v.slice(2) : null;
+	};
+	const exportName = () => {
+		const d = new Date();
+		const pad = (n) => String(n).padStart(2, "0");
+		return `tandem-conversation-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}.md`;
+	};
+	$("export-open").addEventListener("click", openExport);
+	$("export-close").addEventListener("click", () => $("exporter").close());
+	$("export-save").addEventListener("click", async () => {
+		try {
+			const where = await invoke("save_export", { name: exportName(), text: await exportText(chosenSubject()) });
+			$("export-done").textContent = `Saved: ${where}`;
+		} catch (why) {
+			$("export-done").textContent = `Not saved: ${why}`;
+		}
+	});
+	$("export-copy").addEventListener("click", async () => {
+		try {
+			await navigator.clipboard.writeText(await exportText(chosenSubject()));
+			$("export-done").textContent = "Copied.";
+		} catch (why) {
+			$("export-done").textContent = `Not copied: ${why}`;
+		}
+	});
 
 	function renderMeters() {
 		const now = Date.now();

@@ -45,6 +45,9 @@ async function openPage(b = bridge) {
 	page.on("console", (m) => ["error", "warning"].includes(m.type()) && problems.push(`${m.type()}: ${m.text()}`));
 	page.on("pageerror", (e) => problems.push(`pageerror: ${e.message}`));
 	await page.addInitScript(watchHeights);
+	// Most tests close a listener and expect the lamp to go out at once; the
+	// one that checks the steady lamp through a handover sets this itself.
+	await page.addInitScript(() => (window.__tandemSteadyMs = 0));
 	await page.addInitScript(fakeTauri, b.bridgeUrl);
 	await page.goto(b.url);
 	return page;
@@ -456,14 +459,21 @@ await test("tags such as <b> show as the characters typed, and a very long line 
 	await waitStatus(page, "T25 xxxx", "discarded");
 });
 
-await test("after a delivery a Claude shows as between messages, not as gone", async () => {
+await test("after a delivery the lamp stays lit while the listener is started again, and goes out only if it does not come back", async () => {
+	await page.evaluate(() => (window.__tandemSteadyMs = 60_000));
 	await listenerB.close();
-	await page.waitForSelector(".end-b.between");
-	eq(await page.textContent(".sub-b .presence"), "between messages", "presence text");
-	eq(await page.locator(".end-b.listening").count(), 0, "lamp is not lit");
+	await sleep(1500);
+	eq(await page.locator(".end-b.listening").count(), 1, "the lamp stays lit through a handover");
+	eq(await page.textContent(".sub-b .presence"), "listening", "and the word does not change");
+	listenerB = await Client.connect("claude-b", "listen");
+	await page.waitForSelector(".end-b.listening:not(.handing-over)");
+	await page.evaluate(() => (window.__tandemSteadyMs = 800));
+	await listenerB.close();
+	await page.waitForSelector(".end-b:not(.listening)");
+	assert((await page.textContent(".sub-b .presence")).startsWith("not listening since "), "a listener that does not come back shows as not listening");
+	await page.evaluate(() => (window.__tandemSteadyMs = 0));
 	listenerB = await Client.connect("claude-b", "listen");
 	await page.waitForSelector(".end-b.listening");
-	eq(await page.textContent(".sub-b .presence"), "listening", "listening again");
 });
 
 await test("a long message is clipped in the list and readable in full with Open", async () => {
@@ -545,15 +555,8 @@ await test("a short drop puts the switch back on and says so; a long one leaves 
 	eq(await page.getAttribute("#switch", "aria-checked"), "true", "a Space typed after clicking the switch does not flip it");
 });
 
-await test("three dots show only while a Claude says it is writing, and go when it sends or stops", async () => {
-	await page.click('#targets button[data-to="claude-b"]');
-	await page.fill("#draft", "T29 can you look at this?");
-	await page.click("#send");
-	eq((await listenerB.take())[0].text, "T29 can you look at this?", "delivered");
-	await waitStatus(page, "T29 can you look", "received");
-	await sleep(1200);
-	eq(await page.isHidden(".end-b .typing"), true, "a delivery alone shows no dots");
-	const typing = async (stop = false) => {
+await test("three dots show while a Claude works on what it was handed or writes, and go when it answers or its turn ends", async () => {
+	const tell = async (stop = false) => {
 		const c = await Client.connect("claude-b", "send");
 		await c.next("hello");
 		c.send({ type: "writing", stop });
@@ -561,15 +564,28 @@ await test("three dots show only while a Claude says it is writing, and go when 
 		await c.close();
 		return answer;
 	};
-	const on = await typing();
-	assert(on.until > on.now, "the relay says until when");
+	await tell(true);
+	await page.waitForSelector(".end-b .typing[hidden]", { state: "attached" });
+	await page.click('#targets button[data-to="claude-b"]');
+	await page.fill("#draft", "T29 can you look at this?");
+	await page.click("#send");
+	eq((await listenerB.take())[0].text, "T29 can you look at this?", "delivered");
 	await page.waitForSelector(".end-b .typing:not([hidden])");
-	assert((await page.getAttribute(".end-b .typing", "title")).startsWith("claude-b is writing a message"), "the dots say what they mean");
+	assert((await page.getAttribute(".end-b .typing", "title")).startsWith("claude-b is working on what it was handed at"), "the dots say it is working");
 	await say("claude-b", "T29 looked, all fine", { to: "Sam" });
 	await page.waitForSelector(".end-b .typing[hidden]", { state: "attached" });
-	await typing();
+	const on = await tell();
+	assert(on.until > on.now, "the relay says until when");
 	await page.waitForSelector(".end-b .typing:not([hidden])");
-	await typing(true);
+	assert((await page.getAttribute(".end-b .typing", "title")).startsWith("claude-b is writing a message"), "and when it writes");
+	await tell(true);
+	await page.waitForSelector(".end-b .typing[hidden]", { state: "attached" });
+	// Handed a message that needs no answer: the dots go when its turn ends (tandem idle).
+	await page.fill("#draft", "T29 thanks, nothing to do");
+	await page.click("#send");
+	await listenerB.take();
+	await page.waitForSelector(".end-b .typing:not([hidden])");
+	await tell(true);
 	await page.waitForSelector(".end-b .typing[hidden]", { state: "attached" });
 });
 
@@ -755,6 +771,47 @@ await test("no message row ever changed height, through every state change above
 	assert(rows >= 15, `watched enough rows (${rows})`);
 	assert(changes > rows, "saw state changes");
 	assert(bad.length === 0, "rows that changed height:\n" + bad.join("\n"));
+});
+
+await test("Export saves the whole conversation, or one subject, with receipts and checksums", async () => {
+	const idle = await Client.connect("claude-b", "send");
+	await idle.next("hello");
+	idle.send({ type: "writing", stop: true });
+	await idle.next("writing");
+	await idle.close();
+	await page.waitForSelector(".end-b .typing[hidden]", { state: "attached" });
+	const lb = await Client.connect("claude-b", "listen");
+	await lb.next("hello");
+	await page.click('#targets button[data-to="claude-b"]');
+	await page.fill("#draft", "T40 handed");
+	await page.click("#send");
+	await lb.take();
+	await page.waitForSelector(".end-b .typing:not([hidden])");
+	await say("claude-b", "T40 export me", { subject: "export check", reply_wanted: true, to: "Sam" });
+	await page.click("#export-open");
+	await page.waitForSelector("#exporter[open]");
+	const options = await page.locator("#export-what option").allTextContents();
+	assert(options[0].startsWith("Everything the relay keeps ("), `first option: ${options[0]}`);
+	assert(options.some((o) => o.startsWith('Subject "export check" (')), "each subject can be chosen");
+	await page.click("#export-save");
+	await page.waitForFunction(() => document.getElementById("export-done").textContent.startsWith("Saved: "));
+	const all = bridge.state.exports.at(-1);
+	assert(/^tandem-conversation-\d{8}-\d{6}\.md$/.test(all.name), all.name);
+	assert(all.text.startsWith("# Tandem conversation: everything the relay keeps"), "a title");
+	assert(all.text.includes("T40 handed") && all.text.includes("T40 export me"), "every message");
+	assert(/received by claude-b \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(all.text), "when each Claude received it");
+	assert(all.text.includes(`text sha256 ${sha("T40 export me")}`), "the same checksum the Claudes see");
+	assert(/claude-b started working on what it was handed/.test(all.text), "working moments this window saw");
+	await page.selectOption("#export-what", 's:export check');
+	await page.click("#export-save");
+	await page.waitForFunction((n) => document.getElementById("export-done").textContent.startsWith("Saved: ") && true, bridge.state.exports.length);
+	await sleep(300);
+	const one = bridge.state.exports.at(-1);
+	assert(one.text.startsWith('# Tandem conversation: subject "export check"'), "one subject");
+	assert(!one.text.includes("T40 handed"), "only that subject");
+	assert(one.text.includes("- reply wanted"), "with what the message wants");
+	await page.click("#export-close");
+	await lb.close();
 });
 
 await test("the page raised no errors or warnings", async () => {
