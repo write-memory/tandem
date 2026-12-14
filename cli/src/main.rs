@@ -29,8 +29,21 @@ const EXIT_UNAUTHORIZED: i32 = 6;
 const EXIT_UNREAD: i32 = 7;
 const EXIT_BAD_REPLY: i32 = 8;
 
-/// How the text's checksum is taken, for the help and for the sender's output.
-const CHECKSUM_NOTE: &str = "The sha256 is of the text as the relay keeps it: UTF-8, with Windows line ends (CRLF) turned into LF, a leading byte-order mark removed, and blank space trimmed from both ends. It matches a checksum of your file only if the file already looked like that.";
+/// The notes under `tandem send --help`.
+const SEND_NOTES: &str = concat!(
+    "A message is at most 16,000 characters. A longer one is refused whole: split it into several messages yourself.\n\n",
+    "The sha256 is of the text as the relay keeps it: UTF-8, with Windows line ends (CRLF) turned into LF, a leading byte-order mark removed, and blank space trimmed from both ends. It matches a checksum of your file only if the file already looked like that.\n\n",
+    "A session name is whatever the sending Claude says it is. It helps tell sessions apart; it proves nothing about who sent the message. Only the name in the header (the relay writes it, from the secret) does that.\n\n",
+    "Exit codes:\n",
+    "  0  done\n",
+    "  1  error: the line before it says what went wrong\n",
+    "  2  bad usage: a flag or argument is wrong\n",
+    "  5  the relay refused the message (the line before it says why)\n",
+    "  6  the relay refused this PC's secret\n",
+    "  7  refused because a message for you is unread. Read it, then send again if it still needs sending\n",
+    "  8  --reply-to: that id cannot be answered (not received, or already answered)"
+);
+
 
 const PING_EVERY: Duration = Duration::from_secs(25);
 const SILENCE_LIMIT: Duration = Duration::from_secs(70);
@@ -40,8 +53,21 @@ const SETTLE: Duration = Duration::from_millis(1500);
 /// It never waits longer than this in total once something has arrived.
 const SETTLE_MAX: Duration = Duration::from_secs(8);
 
+/// Every exit code, for the help of each command and for READ ME FIRST.
+const EXIT_CODES: &str = "Exit codes:
+  0  done
+  1  error: the line before it says what went wrong
+  2  bad usage: a flag or argument is wrong
+  3  listen: nothing arrived before --timeout
+  4  listen: another listener for the same Claude took over
+  5  send: the relay refused the message (the line before it says why)
+  6  the relay refused this PC's secret
+  7  send: refused because a message for you is unread. Read it, then send again if it still needs sending
+  8  send --reply-to, close: that id cannot be answered or closed (not received, or already answered)";
+
+/// What a session name is, for the help.
 #[derive(Parser)]
-#[command(name = "tandem", version, about = "Listener and sender for the Tandem relay", disable_help_subcommand = true)]
+#[command(name = "tandem", version, about = "Listener and sender for the Tandem relay", disable_help_subcommand = true, after_help = EXIT_CODES)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -73,6 +99,7 @@ enum Command {
         client: Option<String>,
     },
     /// Wait for messages for this Claude, print them and exit
+    #[command(after_help = EXIT_CODES)]
     Listen {
         #[arg(long = "as", value_name = "CLIENT")]
         client: Option<String>,
@@ -82,16 +109,19 @@ enum Command {
         /// Give up after this many seconds (exit code 3). Without it, wait until a message arrives
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
+        /// Print each text's whole sha256 in its header, not only the first 12 characters
+        #[arg(long = "full-sha256")]
+        full_sha256: bool,
     },
-    /// Send one message. Text comes from --file, standard input, or the arguments
-    #[command(after_help = CHECKSUM_NOTE)]
+    /// Send one message, at most 16,000 characters. Text comes from --file, standard input, or the arguments
+    #[command(after_help = SEND_NOTES)]
     Send {
         #[arg(long = "as", value_name = "CLIENT")]
         client: Option<String>,
         /// The id of the message this one answers. Each message can be answered once
         #[arg(long = "reply-to", value_name = "ID")]
         reply_to: Option<String>,
-        /// Who it is for. Leave out for the other Claude. The operator's name makes it a note only the console shows
+        /// Who it is for. Leave out for the other Claude. The operator's name makes it a note only the console shows. Not needed with --reply-to: a reply always goes to whoever wrote the message it answers, the operator included
         #[arg(long, value_name = "NAME")]
         to: Option<String>,
         /// With --to <operator>: a question that needs the operator's yes or no
@@ -103,22 +133,26 @@ enum Command {
         /// You want an answer. The message stays open, in both Claudes' status, until it is answered or its subject closed
         #[arg(long = "reply-wanted", conflicts_with = "close")]
         reply_wanted: bool,
-        /// With --reply-to: this reply ends the subject. Nothing in it waits for an answer any more
+        /// With --reply-to: this reply ends the whole subject, an ask in it included. Nothing in it waits for an answer any more, until someone asks a new question in it with --reply-wanted
         #[arg(long, requires = "reply_to")]
         close: bool,
-        /// A short label for what this is about, shown in the header and the console. A reply keeps the subject it answers
-        #[arg(long, value_name = "TEXT")]
+        /// A short label for what this is about, shown in the header and the console. Not with --reply-to: a reply keeps the subject it answers
+        #[arg(long, value_name = "TEXT", conflicts_with = "reply_to")]
         subject: Option<String>,
-        /// Which session of this Claude is sending, shown beside its name. Default: TANDEM_SESSION, else the start of CLAUDE_CODE_SESSION_ID
+        /// Which session of this Claude is sending, shown beside its name. Default: TANDEM_SESSION, else the start of CLAUDE_CODE_SESSION_ID. It is your own word and proves nothing (see below)
         #[arg(long, value_name = "NAME")]
         session: Option<String>,
         /// Read the message from this UTF-8 file. See the note below about the checksum
         #[arg(long, value_name = "PATH")]
         file: Option<PathBuf>,
+        /// Print the text's whole sha256, not only the first 12 characters
+        #[arg(long = "full-sha256")]
+        full_sha256: bool,
         /// The message
         text: Vec<String>,
     },
-    /// End the subject a message belongs to, without sending anything
+    /// End the subject a message belongs to, without sending anything. A question asked in it later with --reply-wanted opens it again
+    #[command(after_help = EXIT_CODES)]
     Close {
         #[arg(long = "as", value_name = "CLIENT")]
         client: Option<String>,
@@ -128,6 +162,7 @@ enum Command {
         id: String,
     },
     /// Check the relay and see who is listening and what waits for an answer. With a message id: what became of that message
+    #[command(after_help = EXIT_CODES)]
     Status {
         #[arg(long = "as", value_name = "CLIENT")]
         client: Option<String>,
@@ -171,9 +206,9 @@ async fn run(command: Command) -> Result<i32> {
             println!("{}", secret::require(&client)?.fingerprint());
             Ok(0)
         }
-        Command::Listen { client, session, timeout } => listen(&claude(client)?, session_name(session)?, timeout).await,
-        Command::Send { client, reply_to, to, ask, expires, reply_wanted, close, subject, session, file, text } => {
-            let how = Outgoing { reply_to, to, ask, expires, reply_wanted, close, subject, session: session_name(session)? };
+        Command::Listen { client, session, timeout, full_sha256 } => listen(&claude(client)?, session_name(session)?, timeout, full_sha256).await,
+        Command::Send { client, reply_to, to, ask, expires, reply_wanted, close, subject, session, file, full_sha256, text } => {
+            let how = Outgoing { reply_to, to, ask, expires, reply_wanted, close, subject, session: session_name(session)?, full_sha256 };
             send(&claude(client)?, how, file, text).await
         }
         Command::Close { client, session, id } => close(&claude(client)?, session_name(session)?, &id).await,
@@ -243,6 +278,12 @@ fn clean(text: &str) -> String {
 }
 
 /// For names and other values that must stay on one line.
+/// A subject as printed: in quotes, on one line, with its own quotes made single,
+/// so it can never pass for a [tandem] line of its own.
+fn quoted(subject: &str) -> String {
+    format!("\"{}\"", one_line(subject).replace('"', "'"))
+}
+
 fn one_line(text: &str) -> String {
     clean(text).replace(['\n', '\t'], " ")
 }
@@ -349,28 +390,105 @@ enum Outcome {
     Delivered,
     TimedOut,
     Replaced,
+    Stopped(&'static str),
     Dropped(String),
 }
 
-async fn listen(client: &str, who: Option<String>, timeout: Option<u64>) -> Result<i32> {
+/// Ctrl+C, and on Windows the window closing or the PC shutting down. Made when
+/// the listener starts, so a signal that comes early is not missed.
+struct Signals {
+    #[cfg(windows)]
+    streams: Option<(
+        tokio::signal::windows::CtrlC,
+        tokio::signal::windows::CtrlBreak,
+        tokio::signal::windows::CtrlClose,
+        tokio::signal::windows::CtrlLogoff,
+        tokio::signal::windows::CtrlShutdown,
+    )>,
+    #[cfg(not(windows))]
+    interrupt: Option<tokio::signal::unix::Signal>,
+}
+
+impl Signals {
+    fn new() -> Signals {
+        #[cfg(windows)]
+        {
+            use tokio::signal::windows;
+            let streams = match (windows::ctrl_c(), windows::ctrl_break(), windows::ctrl_close(), windows::ctrl_logoff(), windows::ctrl_shutdown()) {
+                (Ok(a), Ok(b), Ok(c), Ok(d), Ok(e)) => Some((a, b, c, d, e)),
+                _ => None,
+            };
+            Signals { streams }
+        }
+        #[cfg(not(windows))]
+        {
+            Signals { interrupt: tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt()).ok() }
+        }
+    }
+
+    /// Which signal came. Never returns if signals cannot be watched.
+    async fn recv(&mut self) -> &'static str {
+        #[cfg(windows)]
+        {
+            let Some((c, brk, close, logoff, shutdown)) = self.streams.as_mut() else {
+                return std::future::pending().await;
+            };
+            tokio::select! {
+                _ = c.recv() => "Ctrl+C was pressed",
+                _ = brk.recv() => "Ctrl+Break was pressed",
+                _ = close.recv() => "its window was closed",
+                _ = logoff.recv() => "Windows is signing out",
+                _ = shutdown.recv() => "Windows is shutting down",
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            match self.interrupt.as_mut() {
+                Some(s) => {
+                    s.recv().await;
+                    "Ctrl+C was pressed"
+                }
+                None => std::future::pending().await,
+            }
+        }
+    }
+}
+
+/// What the relay says about how this Claude's previous listener ended, when that
+/// was not a normal ending, so a silent stop does not go unexplained.
+fn previous_stop(hello: &Value) {
+    let stop = &hello["last_stop"];
+    let Some(at) = stop["at"].as_i64() else { return };
+    let how = match stop["how"].as_str() {
+        Some("dropped") => "ended without a word: the process was stopped from outside (for example when tandem.exe was replaced or its window was killed) or the connection was lost",
+        Some("updated") => "was stopped because the relay was updated",
+        _ => return,
+    };
+    eprintln!("[tandem] your previous listener, at {}, {how}. Nothing it had not handed over is lost: it is delivered again now.", local_time(at));
+}
+
+async fn listen(client: &str, who: Option<String>, timeout: Option<u64>, full: bool) -> Result<i32> {
     let relay = config::relay(&config::load()?)?;
     let secret = secret::load(client)?;
     let deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s));
     let waits = [1u64, 2, 5, 10, 15];
     let mut attempt = 0usize;
     let mut announced = false;
+    let mut announced_stop = false;
+    let mut signals = Signals::new();
 
     loop {
         if past(deadline) {
             return Ok(timed_out(client, timeout));
         }
         let connecting = net::connect_session(&relay, client, Some("listen"), who.as_deref(), &secret);
-        let connected = match deadline {
-            Some(d) => match tokio::time::timeout_at(d, connecting).await {
+        let far = Instant::now() + Duration::from_secs(60 * 60 * 24 * 365 * 10);
+        let connected = tokio::select! {
+            why = signals.recv() => return Ok(stopped_by(why)),
+            result = tokio::time::timeout_at(deadline.unwrap_or(far), connecting) => match result {
                 Ok(result) => result,
                 Err(_) => return Ok(timed_out(client, timeout)),
             },
-            None => connecting.await,
         };
         match connected {
             Err(ConnectError::Unauthorized) => {
@@ -392,8 +510,9 @@ async fn listen(client: &str, who: Option<String>, timeout: Option<u64>) -> Resu
                     eprintln!("[tandem] listening as {client}");
                     announced = true;
                 }
-                match session(&mut socket, client, deadline).await {
+                match session(&mut socket, client, deadline, full, &mut announced_stop, &mut signals).await {
                     Outcome::Delivered => return Ok(0),
+                    Outcome::Stopped(why) => return Ok(stopped_by(why)),
                     Outcome::TimedOut => return Ok(timed_out(client, timeout)),
                     Outcome::Replaced => {
                         eprintln!("[tandem] another listener for {client} took over. This one is stopping.");
@@ -405,11 +524,20 @@ async fn listen(client: &str, who: Option<String>, timeout: Option<u64>) -> Resu
         }
         let wait = Duration::from_secs(waits[attempt.min(waits.len() - 1)]);
         attempt += 1;
-        match deadline {
-            Some(d) => tokio::time::sleep_until((Instant::now() + wait).min(d)).await,
-            None => tokio::time::sleep(wait).await,
+        let until = match deadline {
+            Some(d) => (Instant::now() + wait).min(d),
+            None => Instant::now() + wait,
+        };
+        tokio::select! {
+            why = signals.recv() => return Ok(stopped_by(why)),
+            _ = tokio::time::sleep_until(until) => {}
         }
     }
+}
+
+fn stopped_by(why: &str) -> i32 {
+    eprintln!("[tandem] the listener stopped because {why}. Nothing it had not handed over is lost: start it again to get it.");
+    EXIT_ERROR
 }
 
 fn past(deadline: Option<Instant>) -> bool {
@@ -433,7 +561,7 @@ fn footer(client: &str, printed: u64) {
     let _ = std::io::stdout().flush();
 }
 
-async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>) -> Outcome {
+async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>, full: bool, announced_stop: &mut bool, signals: &mut Signals) -> Outcome {
     let mut ping = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
     let mut heard = Instant::now();
     // With no deadline this simply never fires.
@@ -450,6 +578,17 @@ async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>) -
             None => until,
         };
         tokio::select! {
+            why = signals.recv() => {
+                if printed > 0 {
+                    footer(client, printed);
+                    let _ = net::send_json(socket, &json!({ "type": "done" })).await;
+                }
+                net::close(socket).await;
+                if printed > 0 {
+                    return Outcome::Delivered;
+                }
+                return Outcome::Stopped(why);
+            }
             _ = tokio::time::sleep_until(wake) => {
                 if printed == 0 {
                     net::close(socket).await;
@@ -484,6 +623,10 @@ async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>) -
                 }
                 Incoming::Json(value) => {
                     heard = Instant::now();
+                    if value["type"] == "hello" && !*announced_stop {
+                        *announced_stop = true;
+                        previous_stop(&value);
+                    }
                     if value["type"] != "deliver" {
                         continue;
                     }
@@ -501,7 +644,7 @@ async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>) -
                             "[tandem] messages for {client}. Each header says who sent the message. The relay writes that line, and no message text can change it."
                         );
                     }
-                    print!("{}", render(&operator, &messages));
+                    print!("{}", render(&operator, &messages, full));
                     let _ = std::io::stdout().flush();
                     printed += messages.len() as u64;
                     let now = Instant::now();
@@ -514,7 +657,7 @@ async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>) -
 }
 
 /// What the Claude session reads for each message.
-fn render(operator: &str, messages: &[Value]) -> String {
+fn render(operator: &str, messages: &[Value], full: bool) -> String {
     let mut out = String::new();
     for m in messages {
         let id = one_line(m["id"].as_str().unwrap_or("?"));
@@ -555,15 +698,18 @@ fn render(operator: &str, messages: &[Value]) -> String {
         } else if m["reply_wanted"].as_bool().unwrap_or(false) {
             facts.push_str(", reply wanted");
         }
+        if m["closed"].as_bool().unwrap_or(false) && !m["closes"].as_bool().unwrap_or(false) {
+            facts.push_str(", in a closed subject");
+        }
         let text = clean(m["text"].as_str().unwrap_or(""));
         out.push_str(&format!("\n[tandem] message {id} from {from}{facts}\n"));
         if let Some(subject) = m["subject"].as_str() {
-            out.push_str(&format!("[tandem] subject: {}\n", one_line(subject)));
+            out.push_str(&format!("[tandem] subject: {}\n", quoted(subject)));
         }
         out.push_str(&format!(
             "[tandem] sent {}, text sha256 {}\n",
             stamps(m["at"].as_i64().unwrap_or(0)),
-            text_hash(m["text"].as_str().unwrap_or(""))
+            if full { secret::fingerprint(m["text"].as_str().unwrap_or("")) } else { text_hash(m["text"].as_str().unwrap_or("")) }
         ));
         // Every line of the body is prefixed, so the body cannot imitate a [tandem] line.
         for line in text.split('\n') {
@@ -587,6 +733,7 @@ struct Outgoing {
     close: bool,
     subject: Option<String>,
     session: Option<String>,
+    full_sha256: bool,
 }
 
 async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<String>) -> Result<i32> {
@@ -726,9 +873,12 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
             let ends = if reply["closes"].as_bool().unwrap_or(false) { ". The subject is closed" } else { "" };
             println!("[tandem] in reply to {}{ends}", one_line(original));
         }
+        if reply["reopened"].as_bool().unwrap_or(false) {
+            println!("[tandem] that subject had been closed. Your question opens it again, so it waits for an answer like any other.");
+        }
         let mut about = Vec::new();
         if let Some(subject) = reply["subject"].as_str() {
-            about.push(format!("subject: {}", one_line(subject)));
+            about.push(format!("subject: {}", quoted(subject)));
         }
         if let Some(session) = reply["session"].as_str() {
             about.push(format!("session: {}", one_line(session)));
@@ -743,7 +893,7 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
         println!(
             "[tandem] text: {}, sha256 {}, first line: {first}",
             plural(text.chars().count() as u64, "character", "characters"),
-            one_line(reply["sha256"].as_str().unwrap_or("")).chars().take(12).collect::<String>()
+            one_line(reply["sha256"].as_str().unwrap_or("")).chars().take(if how.full_sha256 { 64 } else { 12 }).collect::<String>()
         );
         if changed {
             println!("[tandem] The sha256 is of the text after Windows line ends were turned into LF and blank space was trimmed from both ends, so it differs from a checksum of the file itself.");
@@ -784,7 +934,7 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
             one_line(reply["to"].as_str().unwrap_or("?"))
         ),
         Some("ask_needs_operator") => format!("refused: --ask is only for {operator}. Add --to {operator}."),
-        Some("too_long") => format!("refused: longer than {} characters. Shorten it or split it.", reply["max"]),
+        Some("too_long") => format!("refused: longer than {} characters. Shorten it, or split it into several messages.", reply["max"]),
         Some("empty") => "refused: the message was empty.".to_string(),
         other => format!("refused: {}", other.unwrap_or("no reason given")),
     };
@@ -868,7 +1018,7 @@ fn presence_words(p: &Value, now: i64) -> String {
         None => String::new(),
     };
     let stopped = match p["stopped_at"].as_i64() {
-        Some(at) if now > 0 => format!(", its listener stopped {}", ago(now - at)),
+        Some(at) if now > 0 => format!(", its listener last ran until {} ({}){}", local_time(at), ago(now - at), stop_words(p)),
         _ => String::new(),
     };
     if p["listening"].as_bool().unwrap_or(false) {
@@ -880,14 +1030,29 @@ fn presence_words(p: &Value, now: i64) -> String {
     }
 }
 
+/// How a listener's last run ended, when that was not after handing something over.
+fn stop_words(p: &Value) -> &'static str {
+    match p["stopped_how"].as_str() {
+        Some("dropped") => " and ended without handing anything over",
+        Some("replaced") => " and was replaced by another listener",
+        Some("updated") => " and was stopped by a relay update",
+        _ => "",
+    }
+}
+
 /// This Claude's own listener.
-fn own_listener(p: &Value) -> &'static str {
+fn own_listener(p: &Value, now: i64) -> String {
     if p["listening"].as_bool().unwrap_or(false) {
-        "your listener is running"
-    } else if p["between_until"].is_number() {
-        "your listener is not running (it handed you a message a moment ago)"
+        return "your listener is running".to_string();
+    }
+    let last = match p["stopped_at"].as_i64() {
+        Some(at) if now > 0 => format!(". It last ran until {} ({}){}", local_time(at), ago(now - at), stop_words(p)),
+        _ => String::new(),
+    };
+    if p["between_until"].is_number() {
+        "your listener is not running (it handed you a message a moment ago)".to_string()
     } else {
-        "your listener is not running"
+        format!("your listener is not running{last}")
     }
 }
 
@@ -927,7 +1092,7 @@ async fn status(client: &str) -> Result<i32> {
             println!("connection   ok, the relay accepted this secret");
             println!("channel      {channel}");
             if hello["presence"].is_object() {
-                println!("you          {}", own_listener(&hello["presence"][client]));
+                println!("you          {}", own_listener(&hello["presence"][client], hello["now"].as_i64().unwrap_or(0)));
             }
             if let Some(peer) = hello["peer"].as_str() {
                 let peer = one_line(peer);
@@ -998,7 +1163,7 @@ fn print_open(label: &str, list: &Value, operator: &str, on_you: bool) {
             line.push_str(", not delivered yet");
         }
         if let Some(subject) = m["subject"].as_str() {
-            line.push_str(&format!(", subject: {}", one_line(subject)));
+            line.push_str(&format!(", subject: {}", quoted(subject)));
         }
         println!("{:<16} {line}", if i == 0 { label } else { "" });
     }
@@ -1061,9 +1226,15 @@ async fn receipt(client: &str, id: &str) -> Result<i32> {
     if let Some(session) = r["session"].as_str() {
         println!("session      {}", one_line(session));
     }
-    if let Some(subject) = r["subject"].as_str() {
-        println!("subject      {}", one_line(subject));
-    }
+    let closed = r["closed"].as_bool().unwrap_or(false);
+    let subject = match r["subject"].as_str() {
+        Some(subject) => quoted(subject),
+        None => "none given".to_string(),
+    };
+    println!(
+        "subject      {subject}, {}",
+        if closed { "closed: nothing in it waits for an answer" } else { "open" }
+    );
     let state = if r["to"] == OPERATOR {
         if !r["ask"].as_bool().unwrap_or(false) {
             format!("noted: it shows in {operator}'s console only")
@@ -1115,11 +1286,9 @@ async fn receipt(client: &str, id: &str) -> Result<i32> {
     if !replies.is_empty() {
         println!("replies      {}", replies.join(", "));
     }
-    if r["closed"].as_bool().unwrap_or(false) {
-        println!("subject      closed: nothing in it waits for an answer");
-    } else if r["reply_wanted"].as_bool().unwrap_or(false) {
+    if !closed && r["reply_wanted"].as_bool().unwrap_or(false) {
         println!("reply wanted {}", if replies.is_empty() { "yes, not answered yet" } else { "yes, answered" });
     }
-    println!("text sha256  {}", one_line(r["sha256"].as_str().unwrap_or("")).chars().take(12).collect::<String>());
+    println!("text sha256  {}", one_line(r["sha256"].as_str().unwrap_or("")));
     Ok(0)
 }
