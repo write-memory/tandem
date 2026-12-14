@@ -710,6 +710,75 @@ await group("F. replies, read before write, notes and asks for the operator, rec
 	];
 })(), { only: ONLY });
 
+// A 1x1 PNG, and one of about 600 KB (random bytes after a PNG signature).
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==", "base64");
+const BIG = Buffer.concat([PNG.subarray(0, 8), Buffer.from(Array.from({ length: 600_000 }, (_, i) => (i * 7919) % 251))]);
+
+await group("I. images from the console", (() => {
+	let con, a, b;
+	return [
+		["an image goes with the operator's message, alone in its frame, and is deleted once delivered", async () => {
+			con = await Client.connect("console", "");
+			const hello = await con.next("hello");
+			eq(hello.limits.image_max, 700_000, "the console is told the limit");
+			b = await Client.connect("claude-b", "listen");
+			await b.next("hello");
+			con.send({ type: "say", to: "claude-b", text: "I1 see the picture", image: { mime: "image/png", data: BIG.toString("base64") } });
+			const shown = (await con.next("message")).message;
+			eq(shown.image.bytes, BIG.length, "the console sees its size");
+			eq(shown.image.sha256, sha(BIG), "and its sha256");
+			assert(!("data" in shown.image), "the console's copy carries no bytes");
+			con.send({ type: "say", to: "claude-b", text: "I1 after the picture" });
+			await con.next("message");
+			const first = await b.next("deliver");
+			eq(first.messages.length, 1, "the message with the image comes alone");
+			eq(first.messages[0].text, "I1 see the picture", "with its text");
+			eq(Buffer.from(first.messages[0].image.data, "base64").equals(BIG), true, "the bytes arrive whole");
+			con.drop("update");
+			b.send({ type: "ack", ids: [first.messages[0].id] });
+			await b.next("acked");
+			const delivered = (await con.next("update")).message;
+			eq(delivered.image.stored, false, "the relay deleted it once delivered");
+			const rest = await b.next("deliver");
+			eq(rest.messages[0].text, "I1 after the picture", "what waited behind it follows");
+			b.send({ type: "ack", ids: [rest.messages[0].id] });
+			await b.next("acked");
+			b.send({ type: "done" });
+			await b.close();
+		}],
+		["a note to both keeps the image until both have it; an image alone needs no text", async () => {
+			con.drop("message");
+			con.drop("update");
+			a = await Client.connect("claude-a", "listen");
+			await a.next("hello");
+			con.send({ type: "say", to: "both", text: "", image: { mime: "image/png", data: PNG.toString("base64") } });
+			const got = await a.take();
+			eq(got[0].text, "", "no text");
+			eq(Buffer.from(got[0].image.data, "base64").equals(PNG), true, "claude-a has it");
+			b = await Client.connect("claude-b", "listen");
+			await b.next("hello");
+			const later = await b.take();
+			eq(Buffer.from(later[0].image.data, "base64").equals(PNG), true, "claude-b still gets it afterwards");
+			eq(later[0].id, got[0].id, "one id for both");
+		}],
+		["only an image of an allowed type and size is taken", async () => {
+			con.drop("error");
+			con.send({ type: "say", to: "claude-a", text: "I3", image: { mime: "image/gif", data: PNG.toString("base64") } });
+			eq((await con.next("error")).error, "bad_image", "a GIF is not taken");
+			con.send({ type: "say", to: "claude-a", text: "I3", image: { mime: "image/jpeg", data: PNG.toString("base64") } });
+			eq((await con.next("error")).error, "bad_image", "the bytes must be what the type says");
+			const huge = Buffer.concat([PNG.subarray(0, 8), Buffer.alloc(710_000)]);
+			con.send({ type: "say", to: "claude-a", text: "I3", image: { mime: "image/png", data: huge.toString("base64") } });
+			const err = await con.next("error");
+			eq(err.error, "image_too_large", "too large");
+			eq(err.max, 700_000, "with the limit");
+			await a.close();
+			await b.close();
+			await con.close();
+		}],
+	];
+})(), { only: ONLY });
+
 if (SLOW) {
 	await group("D. heartbeat and idle", (() => {
 		let con, listenerB;

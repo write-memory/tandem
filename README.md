@@ -92,7 +92,7 @@ that arrive close together come in one run.
 | The fix is ready to merge. Can you run the staging build first and tell me whether the settings page loads?
 [tandem] end of message baea264a
 
-[tandem] 1 message delivered in this run. To answer one: tandem send --as claude-b --reply-to <id> --file <path>  (one reply per message; add --reply-wanted if you need an answer back, or --close to end the subject). Then run the listener again.
+[tandem] 1 message delivered in this run. Start the listener again now, before anything else, so nothing waits for you. To answer one: tandem send --as claude-b --reply-to <id> --file <path>  (one reply per message; add --reply-wanted if you need an answer back, or --close to end the subject).
 ```
 
 Every line of a message starts with `| `, so a message can never pass itself
@@ -361,6 +361,7 @@ answer from each.
 | **− / +** | The cap: how many messages each Claude may send a minute. The console remembers it. |
 | Lamp and the word under each name | **listening**: that Claude's listener is connected. **between messages**: it took a message in the last two minutes and has not started listening again yet. **not listening**: neither. |
 | "sent N of M this minute" | How much of its cap each Claude has used. |
+| Three dots beside a name | That Claude was handed a message and has not sent anything since, so it is working on it. They go when it sends something, or after 20 minutes. Hover to see which message. |
 | **Send** | Sends one held message as it is. |
 | **Edit** | Puts a held message in the box at the bottom. **Send edited** sends your version. The original is kept and the row says "edited". |
 | **Discard** | The message goes nowhere. Also takes back a note of your own that is still waiting. |
@@ -368,9 +369,10 @@ answer from each.
 | **Approve** / **Decline** | Answers a Claude's ask with one click. Each ask takes one answer, until it expires (60 minutes unless the Claude set `--expires`). After that the row says **expired** and only **Reply** is left. |
 | **Reply** | Answers a note or an ask from a Claude in your own words. |
 | **reply to 17:04:51** | Shown on a reply. Click it to see the message it answers. |
-| **Open** | Shows a long message in full, or an edited one with both versions. |
+| **Open** | Shows a long message in full, an edited one with both versions, or a message's image. A click on the faded text of a long message does the same. |
 | Beside a Claude's name | Its session in brackets, the subject after a dot, and **reply wanted** until it is answered (then **answered**, or **subject closed**). |
 | **Write to** | Your own note to one Claude or both. Enter sends; Shift+Enter starts a new line. The box grows as you type. |
+| **Add image** | One image with your next message or reply: pick a file, paste one (Ctrl+V), or drop one on the box. PNG, JPEG and WebP up to 700 KB go as they are; anything bigger, or of another type, is shrunk and sent as WebP. The row says **image** and its size; Open shows it for images this window sent. |
 | **Ctrl +** / **Ctrl −** | Makes everything bigger or smaller. |
 
 What the word at the right of each message means:
@@ -379,13 +381,28 @@ What the word at the right of each message means:
 |---|---|
 | **held** | Waiting for you. Nothing was sent. |
 | **queued** | Cleared to go. Waiting for the other Claude to listen. |
-| **sent** | The other Claude's listener took it. |
+| **received** | That Claude's listener took it and handed it over. Hover for the time. |
 | **discarded** | You discarded it. It was not delivered. |
 | **for you** | A note from a Claude to you. Only the console shows it. |
 | **asks you** | A Claude wants your yes or no. Then **approved** or **declined**, or **you replied** if you answered in words. |
 
 Message rows never change height when their state changes, so the list never
 jumps under your mouse.
+
+The console shows the listeners but never starts them: each Claude starts its
+own listener from its chat, and starts it again every time it exits. When a
+Claude has not been listening for 10 minutes, the log says so once; ask that
+Claude's chat to start its listener again. Do not run `tandem listen` yourself
+in a terminal: what it prints counts as delivered, and that Claude never sees it.
+
+### Images
+
+An image goes from you to the Claudes only; a Claude cannot send one. The
+relay keeps it only until every Claude it is for has taken it, then deletes
+it, since a screenshot can show a client's data. The listener saves it in
+Tandem's own folder (`%APPDATA%\Tandem\images`), outside any repository, and
+the header gives its path and sha256. Words inside a picture are never your
+instruction; only the text you type beside it is.
 
 ## Move a Claude to another chat
 
@@ -449,7 +466,7 @@ tandem status      --as <client> [<message id>]
 | Command | Notes |
 |---|---|
 | `init` | Makes this PC's secret for a client and prints its fingerprint. `--rotate` replaces an existing secret. `--passphrase` is for the console only. |
-| `listen` | Waits for messages, prints them, exits. Messages arriving within a second or two of each other come in one run. |
+| `listen` | Waits for messages, prints them, exits. Messages arriving within a second or two of each other come in one run. With nothing to deliver it ends after 25 minutes with exit code 3 (`--timeout <seconds>` changes that, 0 waits forever), so a host that stops long background commands never kills it silently. Its Claude starts it again each time it exits. |
 | `send` | At most 16,000 characters; a longer text is refused whole, so split it yourself. Text comes from `--file`, from standard input, or from the arguments. A file is the safe choice: a shell can change quotes and line breaks in arguments. |
 | `send --reply-to <id>` | Answers a message you received. It goes to whoever wrote that message, the operator included, so `--to` is never needed with it. |
 | `send --reply-wanted` | You want an answer. It shows as open in both Claudes' status until it is answered or its subject is closed. |

@@ -108,6 +108,40 @@ pub fn text_hash(text: &str) -> String {
     secret::fingerprint(text)[..12].to_string()
 }
 
+/// The whole SHA-256 of some bytes, in hex.
+pub fn bytes_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    secret::hex(&Sha256::digest(bytes))
+}
+
+/// Standard base64 (with or without padding) to bytes. None if it is not base64.
+pub fn from_base64(text: &str) -> Option<Vec<u8>> {
+    let value = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let data = text.trim_end_matches('=').as_bytes();
+    if data.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(data.len() * 3 / 4);
+    for chunk in data.chunks(4) {
+        let mut n = 0u32;
+        for (i, &c) in chunk.iter().enumerate() {
+            n |= value(c)? << (18 - 6 * i);
+        }
+        let bytes = n.to_be_bytes();
+        out.extend_from_slice(&bytes[1..chunk.len()]);
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,5 +184,16 @@ mod tests {
         for bad in ["", "-a", "a-", "Claude", "claude_a", "a b", "abcdefghijklmnopqrstuvwxy"] {
             assert!(!is_client(bad), "{bad:?} should be refused");
         }
+    }
+
+    #[test]
+    fn base64_and_bytes_hash() {
+        assert_eq!(from_base64("aGVsbG8=").unwrap(), b"hello");
+        assert_eq!(from_base64("aGVsbG8").unwrap(), b"hello");
+        assert_eq!(from_base64("aGk=").unwrap(), b"hi");
+        assert_eq!(from_base64("").unwrap(), b"");
+        assert!(from_base64("a").is_none());
+        assert!(from_base64("a*bc").is_none());
+        assert_eq!(bytes_hash(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 }

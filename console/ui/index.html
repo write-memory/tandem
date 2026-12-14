@@ -15,6 +15,7 @@
 		<div class="axis">
 			<div class="end end-a" data-claude="">
 				<span class="name"></span>
+				<span class="typing" hidden><i></i><i></i><i></i></span>
 				<span class="lamp" aria-hidden="true"></span>
 			</div>
 
@@ -29,6 +30,7 @@
 
 			<div class="end end-b" data-claude="">
 				<span class="lamp" aria-hidden="true"></span>
+				<span class="typing" hidden><i></i><i></i><i></i></span>
 				<span class="name"></span>
 			</div>
 		</div>
@@ -91,12 +93,19 @@
 				<button type="button" role="radio" aria-checked="false" data-to=""></button>
 				<button type="button" role="radio" aria-checked="false" data-to="both">both</button>
 			</div>
+			<button class="ghost add-image" id="add-image" type="button" title="Add one image. You can also paste one or drop one here.">Add image</button>
+			<span class="attach" id="attach" hidden>
+				<img id="attach-thumb" alt="">
+				<span id="attach-name"></span>
+				<button class="ghost" id="attach-remove" type="button" aria-label="Remove the image">Remove</button>
+			</span>
 			<span class="compose-note" id="compose-note">Your own messages go through with the switch off.</span>
 		</div>
 		<div class="compose-row">
 			<textarea id="draft" rows="3" spellcheck="true" placeholder="" aria-label="Your message" disabled></textarea>
 			<div class="compose-actions">
 				<button class="ghost" id="cancel-edit" type="button" hidden>Cancel</button>
+				<input id="image-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" hidden>
 				<button class="solid" id="send" type="button" disabled>Send</button>
 			</div>
 		</div>
