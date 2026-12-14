@@ -273,7 +273,7 @@ button:not(:disabled) { cursor: pointer; }
 
 .strip {
 	display: grid;
-	grid-template-columns: 1fr auto 1fr;
+	grid-template-columns: minmax(max-content, 1fr) minmax(0, max-content) minmax(max-content, 1fr);
 	align-items: center;
 	gap: 14px;
 	padding: 0 var(--pad);
