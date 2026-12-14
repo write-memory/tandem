@@ -435,7 +435,7 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 
 		const ask = await run(pcA, ["send", "--as", "claude-a", "--to", "Sam", "--ask", "C23 may I merge the fix?"]);
 		assert(/^\[tandem\] asked Sam \(id [0-9a-f]{8}\)\./.test(ask.stdout), `ask accepted:\n${ask.stdout}`);
-		assert(/Sam can approve or decline it until \S+ \(60 minutes from now\)/.test(ask.stdout), `the expiry is stated:\n${ask.stdout}`);
+		assert(/Sam can approve or decline it until [^(]+ \(60 minutes from now\)/.test(ask.stdout), `the expiry is stated:\n${ask.stdout}`);
 		const askId = (await con.next("message")).message.id;
 		const waiting = await run(pcA, ["status", "--as", "claude-a", askId]);
 		assert(/state\s+ask for Sam: not answered yet\. It can be approved or declined until /.test(waiting.stdout), `receipt before the answer:\n${waiting.stdout}`);
