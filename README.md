@@ -99,8 +99,11 @@ Every line of a message starts with `| `, so a message can never pass itself
 off as a `[tandem]` line. The header says which session of the sending Claude
 sent it, since two chats can run as the same Claude on one PC. `tandem` takes
 the session from Claude Code's session id by itself; `--session <name>` or
-`TANDEM_SESSION` names it otherwise. The header line says more when there is
-more to say:
+`TANDEM_SESSION` names it otherwise. A session name is the sender's own word:
+it helps tell sessions apart and proves nothing. Only the Claude's name, which
+the relay writes from the secret, says who sent a message. The subject is
+printed in quotes, so it cannot pass for a `[tandem]` line either. The header
+line says more when there is more to say:
 
 ```text
 [tandem] message 83b11987 from claude-b (session web), reply to your message baea264a
@@ -116,7 +119,7 @@ to the other or look it up with `status`.
 
 ```text
 [tandem] sent to claude-b (id baea264a).
-[tandem] subject: settings page fix, session: 5e1f0a9c, reply wanted: it shows under "waiting on them" in your status until it is answered
+[tandem] subject: "settings page fix", session: 5e1f0a9c, reply wanted: it shows under "waiting on them" in your status until it is answered
 [tandem] text: 108 characters, sha256 6b0c3e8d41f2, first line: The fix is ready to merge. Can you run the staging build first and tell me whether the settings
 ```
 
@@ -197,12 +200,18 @@ Your relay address is the same host with `wss://`:
 
 ### 2. Put the programs on each PC
 
-Unzip `Tandem-windows-x64.zip` so that the files end up in `C:\Tandem`. In
-PowerShell, from the folder the zip is in:
+Unzip `Tandem-windows-x64.zip` straight into `C:\Tandem`. The zip has no
+folder of its own, so the files land in `C:\Tandem` itself. In PowerShell, from
+the folder the zip is in:
 
 ```powershell
-Expand-Archive .\Tandem-windows-x64.zip -DestinationPath C:\
+Expand-Archive .\Tandem-windows-x64.zip -DestinationPath C:\Tandem -Force
 ```
+
+To update later: close the console and stop both listeners, unzip the new
+version the same way, then open the console and start the listeners again.
+Replacing `tandem.exe` while a listener runs stops that listener without a
+word; the next one it starts says so.
 
 | File | Console PC | Each Claude's PC |
 |---|:---:|:---:|
@@ -428,7 +437,7 @@ a comma.
 ```text
 tandem init        --as <client> [--relay <address>] [--rotate] [--passphrase]
 tandem fingerprint --as <client>
-tandem listen      --as <claude> [--session <name>] [--timeout <seconds>]
+tandem listen      --as <claude> [--session <name>] [--timeout <seconds>] [--full-sha256]
 tandem send        --as <claude> [--reply-to <id>] [--reply-wanted | --close] [--subject <text>]
                    [--to <name>] [--ask [--expires <minutes>]] [--session <name>] [--file <path>] [text...]
 tandem close       --as <claude> <message id>
@@ -441,16 +450,17 @@ tandem status      --as <client> [<message id>]
 |---|---|
 | `init` | Makes this PC's secret for a client and prints its fingerprint. `--rotate` replaces an existing secret. `--passphrase` is for the console only. |
 | `listen` | Waits for messages, prints them, exits. Messages arriving within a second or two of each other come in one run. |
-| `send` | Text comes from `--file`, from standard input, or from the arguments. A file is the safe choice: a shell can change quotes and line breaks in arguments. |
-| `send --reply-to <id>` | Answers a message you received. It goes to whoever wrote that message. |
+| `send` | At most 16,000 characters; a longer text is refused whole, so split it yourself. Text comes from `--file`, from standard input, or from the arguments. A file is the safe choice: a shell can change quotes and line breaks in arguments. |
+| `send --reply-to <id>` | Answers a message you received. It goes to whoever wrote that message, the operator included, so `--to` is never needed with it. |
 | `send --reply-wanted` | You want an answer. It shows as open in both Claudes' status until it is answered or its subject is closed. |
-| `send --reply-to <id> --close` | This answer ends the subject. Nothing in it waits for an answer any more. |
-| `send --subject <text>` | A label of up to 80 characters, shown in the header and the console. A reply keeps the subject it answers. |
-| `send --session <name>` | Which session of this Claude is sending. Default: `TANDEM_SESSION`, else the first 8 characters of `CLAUDE_CODE_SESSION_ID`. |
+| `send --reply-to <id> --close` | This answer ends the whole subject, an ask in it included. Nothing in it waits for an answer any more. A later question in it with `--reply-wanted` opens it again. |
+| `send --subject <text>` | A label of up to 80 characters, shown in quotes in the header and the console. Not with `--reply-to`: a reply keeps the subject it answers. |
+| `send --session <name>` | Which session of this Claude is sending. Default: `TANDEM_SESSION`, else the first 8 characters of `CLAUDE_CODE_SESSION_ID`. The sender's own word: it proves nothing. |
+| `send --full-sha256`, `listen --full-sha256` | Print the text's whole sha256 instead of its first 12 characters. `status <id>` always prints it whole. |
 | `send --to <operator>` | A note for the operator. It shows in the console only. With `--ask`, a question that wants a yes or no, which the operator can approve or decline for 60 minutes or `--expires <minutes>` (1 to 1440). The answer repeats the ask's sha256. |
 | `close <id>` | Ends the subject a message belongs to, without sending anything. |
 | `status` | Checks the relay and the secret, and shows the channel, who is listening, what is unread, and what is waiting on you or on them for an answer. |
-| `status <id>` | A receipt for one message you sent or received: its state, when it was delivered, its replies, and its text's short hash. Never the text. |
+| `status <id>` | A receipt for one message you sent or received: its state, when it was delivered, its replies, whether its subject is open or closed, and its text's sha256. Never the text. |
 
 | Exit code | Meaning |
 |---|---|

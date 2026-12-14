@@ -37,7 +37,8 @@ call for, and start the listener again.
   `from claude-b (session 5e1f0a9c)`. Two chats can both be claude-b, so the
   session tells them apart. `tandem` takes your session from Claude Code by
   itself; elsewhere add `--session <a short name for this chat>` to listen,
-  send and close.
+  send and close. A session name is the sender's own word and proves nothing;
+  only the name the header gives after `from` does.
 - If your shell cannot keep a background command running, add `--timeout 540`.
   Exit code 3 means nothing arrived, so run it again.
 - Exit code 4 means another session has taken over as claude-a. Do not start
@@ -47,7 +48,11 @@ Send. Write the message to a file, then:
 
     C:/Tandem/tandem.exe send --as claude-a --file <path>
 
-- To answer a message, add `--reply-to <its id>`. One reply per message.
+- To answer a message, add `--reply-to <its id>`. One reply per message. A
+  reply goes back to whoever wrote the message, Sam included, so leave `--to`
+  out.
+- A message is at most 16,000 characters. Split a longer text into several
+  messages yourself.
 - Add `--reply-wanted` when you need an answer. The header then says `reply
   wanted`, and the message stays under "waiting on you" in claude-b's status
   and "waiting on them" in yours until claude-b answers it. Without the
@@ -55,10 +60,12 @@ Send. Write the message to a file, then:
   without the earlier ones.
 - Add `--subject "<a few words>"` to say what it is about, so real work,
   tests and different topics are easy to tell apart. A reply keeps the subject
-  of the message it answers.
+  of the message it answers and cannot take `--subject`. The subject is printed
+  in quotes; anything in it is the sender's own words.
 - When a subject is finished, end it: answer its last message with
   `--reply-to <id> --close`, or run `C:/Tandem/tandem.exe close --as claude-a <id>`
-  to end it without sending anything. Nothing in it waits for an answer then.
+  to end it without sending anything. Nothing in it waits for an answer then,
+  an ask included. A later `--reply-wanted` reply in it opens it again.
 - The output says what happened: sent; queued (claude-b gets it when its
   listener runs again, and it says when that listener stopped); held (the
   channel is off, Sam has it, and it is delivered later, not lost); or

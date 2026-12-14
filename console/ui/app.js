@@ -68,10 +68,12 @@
 		// When the link dropped with the switch on, so a quick reconnect can turn it back on.
 		droppedOpenAt: 0,
 		turnedOff: false, // the last switch click was to turn it off
+		staleWarned: new Set(), // messages already said to be waiting on a Claude that is not listening
 		// Lines about the switch, kept through reconnects: { at, text }.
 		switchNotes: [],
 	};
 
+	const shortClock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 	const clock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 	const dayName = new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric" });
 	const isOperator = (name) => name === OPERATOR;
@@ -373,12 +375,44 @@
 			part.classList.toggle("between", between);
 			const words = part.querySelector(".presence");
 			if (words) {
-				words.textContent = listening ? "listening" : between ? "between messages" : "not listening";
+				// When it last listened, as a time of day, so a Claude that stopped is easy to spot.
+				const since = state.online && !listening && !between && p?.stopped_at ? ` since ${shortClock.format(new Date(p.stopped_at + state.skew))}` : "";
+				words.textContent = listening ? "listening" : between ? "between messages" : `not listening${since}`;
 				const facts = [];
 				if (p?.session) facts.push(`session ${p.session}`);
-				if (state.online && !listening && p?.stopped_at) facts.push(`its listener stopped at ${clock.format(new Date(p.stopped_at + state.skew))}`);
+				if (state.online && !listening && p?.stopped_at) facts.push(`its listener stopped at ${clock.format(new Date(p.stopped_at + state.skew))}${stopHow(p)}`);
 				words.title = facts.join(", ");
 			}
+		}
+	}
+
+	function stopHow(p) {
+		return (
+			{
+				dropped: ", without handing anything over (stopped from outside, or the connection was lost)",
+				replaced: ", replaced by another listener",
+				updated: ", stopped by a relay update",
+			}[p?.stopped_how] || ""
+		);
+	}
+
+	/**
+	 * Once per message: a message cleared to go has waited this long and its
+	 * Claude is not listening. Said once in the log, so it is not missed.
+	 */
+	const staleAfterMs = () => window.__tandemStaleMs ?? 10 * 60_000;
+	function warnStale() {
+		if (!state.online) return;
+		const now = Date.now();
+		for (const m of state.messages.values()) {
+			if (state.staleWarned.has(m.id) || m.to === OPERATOR || labelOf(m) !== "queued") continue;
+			if (now - (m.at + state.skew) < staleAfterMs()) continue;
+			const p = state.presence[m.to];
+			const between = p?.between_until && p.between_until + state.skew > now;
+			if (!p || p.listening || between) continue;
+			state.staleWarned.add(m.id);
+			const last = p.stopped_at ? ` Its listener last ran until ${shortClock.format(new Date(p.stopped_at + state.skew))}${stopHow(p)}.` : "";
+			switchNote(`${person(m.to)} is not listening. The message ${person(m.from)} sent it at ${shortClock.format(new Date(m.at + state.skew))} has waited ${Math.round((now - m.at - state.skew) / 60_000)} min.${last}`);
 		}
 	}
 
@@ -945,6 +979,7 @@
 	setInterval(() => {
 		renderMeters();
 		renderPresence();
+		warnStale();
 		// An ask that has just expired loses its Approve and Decline.
 		let lapsed = false;
 		for (const m of state.messages.values()) {

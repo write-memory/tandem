@@ -123,7 +123,7 @@ await test("each lamp follows its Claude's listener", async () => {
 	eq(await page.textContent(".sub-b .presence"), "listening", "claude-b presence text");
 	await listenerB.close();
 	await page.waitForSelector(".end-b:not(.listening)");
-	eq(await page.textContent(".sub-b .presence"), "not listening", "claude-b presence text after it left");
+	assert((await page.textContent(".sub-b .presence")).startsWith("not listening"), "claude-b presence text after it left");
 	listenerB = await Client.connect("claude-b", "listen");
 	await page.waitForSelector(".end-b.listening");
 });
@@ -442,7 +442,7 @@ await test("tags such as <b> show as the characters typed, and a very long line 
 	await row(page, "T25 xxxx").waitFor();
 	const fit = await row(page, "T25 xxxx").locator(".text").evaluate((t) => [t.scrollWidth, t.clientWidth]);
 	assert(fit[0] <= fit[1], `the long line wraps: ${fit[0]} <= ${fit[1]}`);
-	assert(await row(page, "T25 xxxx").evaluate((r) => r.classList.contains("clipped")), "past 5 lines it is clipped, with Open");
+	assert(await row(page, "T25 xxxx").evaluate((r) => r.classList.contains("clipped")), "past 3 lines it is clipped, with Open");
 	await shot(page, "ui-25-markup-and-long-line");
 	await row(page, "T25 xxxx").locator(".act-open").click();
 	const reader = await page.evaluate(() => {
@@ -478,18 +478,18 @@ await test("a long message is clipped in the list and readable in full with Open
 	await waitStatus(page, "T16 line 1", "discarded");
 });
 
-await test("blocks stop at five lines: five fit, six are clipped, and a click on the text opens it", async () => {
+await test("blocks stop at three lines: three fit, four are clipped, and a click on the text opens it", async () => {
 	const lines = (tag, n) => Array.from({ length: n }, (_, i) => `${tag} line ${i + 1}`).join("\n");
-	await say("claude-a", lines("T16a", 5));
-	await say("claude-a", lines("T16b", 6));
+	await say("claude-a", lines("T16a", 3));
+	await say("claude-a", lines("T16b", 4));
 	await row(page, "T16a line 1").waitFor();
 	await row(page, "T16b line 1").waitFor();
-	eq(await row(page, "T16a line 1").evaluate((r) => r.classList.contains("clipped")), false, "five lines fit");
-	eq(await row(page, "T16b line 1").evaluate((r) => r.classList.contains("clipped")), true, "six lines are clipped");
+	eq(await row(page, "T16a line 1").evaluate((r) => r.classList.contains("clipped")), false, "three lines fit");
+	eq(await row(page, "T16b line 1").evaluate((r) => r.classList.contains("clipped")), true, "four lines are clipped");
 	await row(page, "T16a line 1").locator(".text").click();
 	eq(await page.evaluate(() => document.querySelector("#reader").open), false, "a click on a block that fits opens nothing");
 	await row(page, "T16b line 1").locator(".text").click();
-	assert((await page.textContent("#reader-body")).includes("T16b line 6"), "the click opened it in full");
+	assert((await page.textContent("#reader-body")).includes("T16b line 4"), "the click opened it in full");
 	await page.keyboard.press("Escape");
 	for (const t of ["T16a line 1", "T16b line 1"]) await row(page, t).locator(".act-discard").click();
 	await waitStatus(page, "T16b line 1", "discarded");
@@ -543,6 +543,29 @@ await test("a short drop puts the switch back on and says so; a long one leaves 
 	await page.keyboard.press("Space");
 	await sleep(300);
 	eq(await page.getAttribute("#switch", "aria-checked"), "true", "a Space typed after clicking the switch does not flip it");
+});
+
+await test("a message that waits on a Claude that is not listening is pointed out once, and its presence says since when", async () => {
+	if ((await page.getAttribute("#switch", "aria-checked")) !== "true") {
+		await page.click("#switch");
+		await page.waitForSelector(".channel.open");
+	}
+	// A listener that stops without handing anything over: not "between messages".
+	await listenerB.close();
+	listenerB = await Client.connect("claude-b", "listen");
+	await page.waitForSelector(".end-b.listening");
+	await listenerB.close();
+	await page.waitForFunction(() => document.querySelector(".sub-b .presence").textContent.startsWith("not listening since "));
+	await page.evaluate(() => (window.__tandemStaleMs = 1500));
+	const r = await say("claude-a", "T27 waits for b");
+	eq(r.state, "queued", "cleared to go");
+	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.startsWith("claude-b is not listening. The message claude-a sent it")), null, { timeout: 10000 });
+	await sleep(2500);
+	eq(await page.locator(".switch-note", { hasText: "claude-b is not listening" }).count(), 1, "said once");
+	await page.evaluate(() => delete window.__tandemStaleMs);
+	listenerB = await Client.connect("claude-b", "listen");
+	eq((await listenerB.take())[0].text, "T27 waits for b", "delivered once b listens");
+	await page.waitForSelector(".end-b.listening");
 });
 
 await test("closing the window stops forwarding; reopening shows the history with the switch off", async () => {

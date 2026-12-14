@@ -223,6 +223,12 @@ export class TandemRoom extends DurableObject {
 					session TEXT
 				)
 			`);
+			// how: 'handed' when the listener handed its Claude what it took and
+			// left, 'closed' when it closed politely with nothing to hand over,
+			// 'dropped' when the connection just ended (the process was ended
+			// from outside, the network went, or the relay retired it).
+			const listenerColumns = this.sql.exec("PRAGMA table_info(listeners)").toArray().map((c) => c.name);
+			if (!listenerColumns.includes("how")) this.sql.exec("ALTER TABLE listeners ADD COLUMN how TEXT");
 			// Rooms created before these columns existed.
 			const columns = this.sql.exec("PRAGMA table_info(messages)").toArray().map((c) => c.name);
 			const firstVersion = !columns.includes("audience");
@@ -301,6 +307,8 @@ export class TandemRoom extends DurableObject {
 			for (const claude of this.claudes) this.flush(claude);
 		} else {
 			const session = cleanSession(url.searchParams.get("session"));
+			// How this Claude's previous listener ended, read before this connection counts.
+			const lastStop = this.sql.exec("SELECT stopped_at, how, session FROM listeners WHERE claude = ?", client).toArray()[0] ?? null;
 			server.serializeAttachment({ client, mode, at: now, gen: GENERATION, inflight: [], session });
 			this.send(server, {
 				type: "hello",
@@ -312,6 +320,7 @@ export class TandemRoom extends DurableObject {
 				presence: this.presence(),
 				unread: this.unreadFor(client).count,
 				open: this.openFor(client),
+				last_stop: lastStop ? { at: lastStop.stopped_at, how: lastStop.how ?? null, session: lastStop.session ?? null } : null,
 			});
 			if (mode === "listen") {
 				this.tellConsole(this.stateMessage());
@@ -355,15 +364,15 @@ export class TandemRoom extends DurableObject {
 		} catch {
 			// already closed
 		}
-		this.gone(ws);
+		this.gone(ws, code);
 	}
 
 	async webSocketError(ws) {
-		this.gone(ws);
+		this.gone(ws, 1006);
 	}
 
 	/** A connection ended. Tell the console if a listener left. */
-	gone(ws) {
+	gone(ws, code) {
 		let att = null;
 		try {
 			att = ws.deserializeAttachment();
@@ -372,20 +381,21 @@ export class TandemRoom extends DurableObject {
 			// already detached
 		}
 		if (att && att.mode === "listen") {
-			this.stopped(att);
+			if (!att.dead) this.stopped(att, att.handed ? "handed" : code === 1000 || code === 1005 ? "closed" : "dropped");
 			this.tellConsole(this.stateMessage(ws));
 		}
 	}
 
 	/** Remember when a Claude's listener stopped, so a sender can be told. */
-	stopped(att) {
+	stopped(att, how) {
 		if (!att || att.mode !== "listen" || !this.claudes.includes(att.client)) return;
 		try {
 			this.sql.exec(
-				"INSERT INTO listeners (claude, stopped_at, session) VALUES (?, ?, ?) ON CONFLICT(claude) DO UPDATE SET stopped_at = excluded.stopped_at, session = excluded.session",
+				"INSERT INTO listeners (claude, stopped_at, session, how) VALUES (?, ?, ?, ?) ON CONFLICT(claude) DO UPDATE SET stopped_at = excluded.stopped_at, session = excluded.session, how = excluded.how",
 				att.client,
 				Date.now(),
 				att.session ?? null,
+				how,
 			);
 		} catch {
 			// storage not ready: the stop time is only a courtesy
@@ -398,7 +408,7 @@ export class TandemRoom extends DurableObject {
 			const att = ws.deserializeAttachment();
 			if (att && !att.dead) {
 				ws.serializeAttachment({ ...att, dead: true });
-				this.stopped(att);
+				this.stopped(att, code === 4001 ? "replaced" : code === CLOSE_UPDATED ? "updated" : "dropped");
 			}
 		} catch {
 			// already detached
@@ -472,11 +482,15 @@ export class TandemRoom extends DurableObject {
 				.exec("SELECT MAX(resolved_at) AS at FROM messages WHERE recipient = ? AND state = 'delivered'", claude)
 				.one().at;
 			const until = last ? last + BETWEEN_MS : null;
-			const stop = this.sql.exec("SELECT stopped_at, session FROM listeners WHERE claude = ?", claude).toArray()[0];
+			const stop = this.sql.exec("SELECT stopped_at, session, how FROM listeners WHERE claude = ?", claude).toArray()[0];
+			// Between messages only if its last listener really handed something over.
+			const handed = !stop || !stop.how || stop.how === "handed";
 			out[claude] = {
 				listening: false,
 				since: null,
-				between_until: until && until > now ? until : null,
+				between_until: handed && until && until > now ? until : null,
+				// How its last listener stopped: handed, closed, dropped, replaced or updated.
+				stopped_how: stop?.how ?? null,
 				// When its last listener stopped, if the relay saw it stop.
 				stopped_at: stop?.stopped_at ?? null,
 				session: stop?.session ?? null,
@@ -627,6 +641,13 @@ export class TandemRoom extends DurableObject {
 		const rows = this.sql.exec("SELECT * FROM messages WHERE id = ? OR thread = ? ORDER BY seq", thread, thread).toArray();
 		for (const row of rows) this.tellConsole({ type: "update", message: this.wire(row) });
 		return true;
+	}
+
+	/** Open a closed subject again. Tell the console about every message in it. */
+	reopen(thread) {
+		this.sql.exec("DELETE FROM closed WHERE thread = ?", thread);
+		const rows = this.sql.exec("SELECT * FROM messages WHERE id = ? OR thread = ? ORDER BY seq", thread, thread).toArray();
+		for (const row of rows) this.tellConsole({ type: "update", message: this.wire(row) });
 	}
 
 	/**
@@ -785,6 +806,7 @@ export class TandemRoom extends DurableObject {
 		if (msg.type === "done" && att.mode === "listen") {
 			// The listener has handed everything it took to its Claude.
 			att.taken = 0;
+			att.handed = true;
 			ws.serializeAttachment(att);
 			return;
 		}
@@ -883,8 +905,9 @@ export class TandemRoom extends DurableObject {
 		if (closes && !original) return refuse("close_needs_reply");
 		const replyWanted = msg.reply_wanted === true || ask;
 		if (closes && replyWanted) return refuse("close_and_reply_wanted");
-		// A reply keeps the subject of the message it answers, unless it names one.
-		const subject = cleanSubject(msg.subject) ?? original?.subject ?? null;
+		// A reply keeps the subject of the message it answers. Only a reply in a
+		// subject that has none yet may name one.
+		const subject = original?.subject ?? cleanSubject(msg.subject) ?? null;
 		const thread = original ? original.thread || original.id : null;
 		let expiresAt = null;
 		if (ask) {
@@ -908,6 +931,8 @@ export class TandemRoom extends DurableObject {
 			return refuse("rate", { limit: gate.limit, retry_after_s: Math.max(1, Math.ceil((frees - now) / 1000)) });
 		}
 
+		// A question asked in a closed subject opens it again, so it cannot get lost.
+		const reopened = replyWanted && thread !== null && this.isClosed(thread);
 		const fields = { replyTo, subject, session: att.session ?? null, replyWanted, closes, thread, sha256 };
 		const about = (row) => ({
 			subject,
@@ -915,6 +940,7 @@ export class TandemRoom extends DurableObject {
 			reply_wanted: replyWanted,
 			closes,
 			closed: closes && thread ? true : false,
+			reopened,
 			reply_to: replyTo ? publicId(original) : null,
 			sha256,
 			id: publicId(row),
@@ -922,6 +948,7 @@ export class TandemRoom extends DurableObject {
 
 		// A note to the operator is for the console only: stored, shown, never delivered.
 		if (recipient === OPERATOR) {
+			if (reopened) this.reopen(thread);
 			const row = this.insert(sender, OPERATOR, text, { ...fields, ask, expiresAt });
 			this.sql.exec("UPDATE messages SET state = 'delivered', resolved_at = ? WHERE id = ?", Date.now(), row.id);
 			this.tellConsole({ type: "message", message: this.wire(this.row(row.id)) });
@@ -942,6 +969,7 @@ export class TandemRoom extends DurableObject {
 		const waiting = this.sql.exec("SELECT COUNT(*) AS n FROM messages WHERE sender = ? AND state = 'held'", sender).one().n;
 		if (waiting >= BACKLOG_MAX) return refuse("backlog", { max: BACKLOG_MAX });
 
+		if (reopened) this.reopen(thread);
 		const row = this.insert(sender, recipient, text, fields);
 		this.tellConsole({ type: "message", message: this.wire(row) });
 		if (closes) this.close(thread, sender);
