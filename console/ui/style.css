@@ -473,8 +473,8 @@ button:not(:disabled) { cursor: pointer; }
  * the new text is drawn inside that same box, so the row keeps its height. */
 .body {
 	position: relative;
-	/* Three lines; anything longer fades out and opens in full with a click or Open. */
-	max-height: calc(var(--body) * var(--lh) * 3);
+	/* Five lines; anything longer scrolls inside the box, and Show all opens it in full. */
+	max-height: calc(var(--body) * var(--lh) * 5);
 	overflow: hidden;
 	user-select: text;
 	cursor: text;
@@ -482,9 +482,18 @@ button:not(:disabled) { cursor: pointer; }
 .sizer, .text { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; }
 .sizer { visibility: hidden; }
 .text { position: absolute; inset: 0; overflow: hidden; }
+/* A long message scrolls inside its box, with a thin scrollbar. */
+.msg.clipped .text {
+	overflow-y: auto;
+	scrollbar-width: thin;
+	scrollbar-color: rgba(255, 255, 255, .28) transparent;
+}
+.msg.clipped .text::-webkit-scrollbar { width: 6px; }
+.msg.clipped .text::-webkit-scrollbar-thumb { background: rgba(255, 255, 255, .28); border-radius: 3px; }
+.msg.clipped .text::-webkit-scrollbar-thumb:hover { background: rgba(255, 255, 255, .5); }
 .msg.is-discarded .text { color: var(--smoke); }
-.msg.clipped .body { cursor: pointer; }
-.msg.clipped .body::after {
+/* A fade at the bottom says there is more; it goes once you have scrolled to the end. */
+.msg.clipped:not(.at-end) .body::after {
 	content: "";
 	position: absolute;
 	inset: auto 0 0 0;
@@ -492,7 +501,7 @@ button:not(:disabled) { cursor: pointer; }
 	background: linear-gradient(transparent, var(--tint) 92%);
 	pointer-events: none;
 }
-.msg.is-discarded.clipped .body::after { background: linear-gradient(transparent, var(--void) 92%); }
+.msg.is-discarded.clipped:not(.at-end) .body::after { background: linear-gradient(transparent, var(--void) 92%); }
 
 /* ------------------------------------------------------------ blocker ---- */
 

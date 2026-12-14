@@ -446,7 +446,7 @@ await test("tags such as <b> show as the characters typed, and a very long line 
 	await row(page, "T25 xxxx").waitFor();
 	const fit = await row(page, "T25 xxxx").locator(".text").evaluate((t) => [t.scrollWidth, t.clientWidth]);
 	assert(fit[0] <= fit[1], `the long line wraps: ${fit[0]} <= ${fit[1]}`);
-	assert(await row(page, "T25 xxxx").evaluate((r) => r.classList.contains("clipped")), "past 3 lines it is clipped, with Open");
+	assert(await row(page, "T25 xxxx").evaluate((r) => r.classList.contains("clipped")), "past 5 lines it is clipped, with Show all");
 	await shot(page, "ui-25-markup-and-long-line");
 	await row(page, "T25 xxxx").locator(".act-open").click();
 	const reader = await page.evaluate(() => {
@@ -532,10 +532,10 @@ await test("a long message is clipped in the list and readable in full with Open
 });
 
 await test("empty lines are left out of the short view, so a long message never looks complete", async () => {
-	await say("claude-a", "T16c first\n\n\nsecond\n\nthird\n\nfourth");
+	await say("claude-a", "T16c first\n\n\nsecond\n\nthird\n\nfourth\n\nfifth\n\nsixth");
 	await row(page, "T16c first").waitFor();
-	eq(await row(page, "T16c first").locator(".text").textContent(), "T16c first\nsecond\nthird\nfourth", "no empty lines in the list");
-	eq(await row(page, "T16c first").evaluate((r) => r.classList.contains("clipped")), true, "four lines of text are clipped");
+	eq(await row(page, "T16c first").locator(".text").textContent(), "T16c first\nsecond\nthird\nfourth\nfifth\nsixth", "no empty lines in the list");
+	eq(await row(page, "T16c first").evaluate((r) => r.classList.contains("clipped")), true, "six lines of text are clipped");
 	await row(page, "T16c first").locator(".act-open").click();
 	assert((await page.textContent("#reader-body")).includes("T16c first\n\n\nsecond"), "Show all has the text as sent");
 	await page.keyboard.press("Escape");
@@ -543,19 +543,22 @@ await test("empty lines are left out of the short view, so a long message never 
 	await waitStatus(page, "T16c first", "discarded");
 });
 
-await test("blocks stop at three lines: three fit, four are clipped, and a click on the text opens it", async () => {
+await test("blocks stop at five lines: five fit, and a longer one scrolls inside its box", async () => {
 	const lines = (tag, n) => Array.from({ length: n }, (_, i) => `${tag} line ${i + 1}`).join("\n");
-	await say("claude-a", lines("T16a", 3));
-	await say("claude-a", lines("T16b", 4));
+	await say("claude-a", lines("T16a", 5));
+	await say("claude-a", lines("T16b", 9));
 	await row(page, "T16a line 1").waitFor();
 	await row(page, "T16b line 1").waitFor();
-	eq(await row(page, "T16a line 1").evaluate((r) => r.classList.contains("clipped")), false, "three lines fit");
-	eq(await row(page, "T16b line 1").evaluate((r) => r.classList.contains("clipped")), true, "four lines are clipped");
-	await row(page, "T16a line 1").locator(".text").click();
-	eq(await page.evaluate(() => document.querySelector("#reader").open), false, "a click on a block that fits opens nothing");
-	await row(page, "T16b line 1").locator(".text").click();
-	assert((await page.textContent("#reader-body")).includes("T16b line 4"), "the click opened it in full");
-	await page.keyboard.press("Escape");
+	eq(await row(page, "T16a line 1").evaluate((r) => r.classList.contains("clipped")), false, "five lines fit");
+	const long = row(page, "T16b line 1");
+	eq(await long.evaluate((r) => r.classList.contains("clipped")), true, "nine lines are clipped");
+	eq(await long.evaluate((r) => r.classList.contains("at-end")), false, "and fade at the bottom");
+	await long.locator(".text").hover();
+	await page.mouse.wheel(0, 400);
+	await page.waitForFunction(() => [...document.querySelectorAll(".msg")].find((r) => r.textContent.includes("T16b line 1"))?.classList.contains("at-end"));
+	assert(await long.locator(".text").evaluate((t) => t.scrollTop > 0), "the wheel scrolls the text inside its box");
+	await long.locator(".text").click();
+	eq(await page.evaluate(() => document.querySelector("#reader").open), false, "a click on the text opens nothing, so it can be scrolled and selected");
 	for (const t of ["T16a line 1", "T16b line 1"]) await row(page, t).locator(".act-discard").click();
 	await waitStatus(page, "T16b line 1", "discarded");
 });
