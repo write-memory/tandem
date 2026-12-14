@@ -38,6 +38,11 @@ const TEXT_MAX = 16_000; // characters per message
 const FRAME_MAX = 80_000; // characters per WebSocket frame
 const BACKLOG_MAX = 20; // undelivered messages one Claude may have waiting
 const OPERATOR_BACKLOG_MAX = 50;
+const SUBJECT_MAX = 80; // characters in a subject
+const SESSION_MAX = 32; // characters in a session name
+// An ask can be answered with Approve or Decline until it expires.
+const ASK_MINUTES_DEFAULT = 60;
+const ASK_MINUTES_MAX = 24 * 60;
 const RATE_DEFAULT = 4; // messages per minute, per Claude
 const RATE_CEILING = 60;
 const RATE_WINDOW_MS = 60_000;
@@ -56,7 +61,7 @@ const BETWEEN_MS = 120_000;
 // clients sign in again, and the switch starts OFF (see the constructor).
 // Raise the number with every release that changes how the relay treats its
 // clients.
-const GENERATION = 2;
+const GENERATION = 3;
 const CLOSE_UPDATED = 4003;
 
 // ---------------------------------------------------------------- names ----
@@ -167,6 +172,14 @@ export class TandemRoom extends DurableObject {
 		// delivered anywhere but the console; it is stored as delivered.
 		// ask: 1 on a note to the operator that wants a yes or no.
 		// verdict: 'approved' or 'declined' on the operator's answer to an ask.
+		// subject: a short label the sender gave, or the one of the message it answers.
+		// session: which session of the sending Claude sent it, when it said.
+		// reply_wanted: 1 when the sender wants an answer. It stays open until
+		// the recipient answers it or the subject is closed.
+		// closes: 1 on a message that ended its subject.
+		// thread: the id of the first message of the subject, NULL on that first one.
+		// sha256: the text's SHA-256 when it was sent.
+		// expires_at: on an ask, when Approve and Decline stop being accepted.
 		ctx.blockConcurrencyWhile(async () => {
 			this.sql.exec(`
 				CREATE TABLE IF NOT EXISTS messages (
@@ -183,7 +196,31 @@ export class TandemRoom extends DurableObject {
 					audience TEXT,
 					reply_to TEXT,
 					ask INTEGER,
-					verdict TEXT
+					verdict TEXT,
+					subject TEXT,
+					session TEXT,
+					reply_wanted INTEGER,
+					closes INTEGER,
+					thread TEXT,
+					sha256 TEXT,
+					expires_at INTEGER
+				)
+			`);
+			// Subjects that were ended with --close or tandem close, by the id of
+			// the message the subject started with.
+			this.sql.exec(`
+				CREATE TABLE IF NOT EXISTS closed (
+					thread TEXT PRIMARY KEY,
+					by TEXT NOT NULL,
+					at INTEGER NOT NULL
+				)
+			`);
+			// When each Claude's last listener stopped, and which session ran it.
+			this.sql.exec(`
+				CREATE TABLE IF NOT EXISTS listeners (
+					claude TEXT PRIMARY KEY,
+					stopped_at INTEGER,
+					session TEXT
 				)
 			`);
 			// Rooms created before these columns existed.
@@ -193,6 +230,17 @@ export class TandemRoom extends DurableObject {
 			if (!columns.includes("reply_to")) this.sql.exec("ALTER TABLE messages ADD COLUMN reply_to TEXT");
 			if (!columns.includes("ask")) this.sql.exec("ALTER TABLE messages ADD COLUMN ask INTEGER");
 			if (!columns.includes("verdict")) this.sql.exec("ALTER TABLE messages ADD COLUMN verdict TEXT");
+			for (const [name, type] of [
+				["subject", "TEXT"],
+				["session", "TEXT"],
+				["reply_wanted", "INTEGER"],
+				["closes", "INTEGER"],
+				["thread", "TEXT"],
+				["sha256", "TEXT"],
+				["expires_at", "INTEGER"],
+			]) {
+				if (!columns.includes(name)) this.sql.exec(`ALTER TABLE messages ADD COLUMN ${name} ${type}`);
+			}
 			if (firstVersion) {
 				// The first version stored the operator's notes under a name of its
 				// own. Whatever was sent to one of the two Claudes by someone who is
@@ -252,7 +300,8 @@ export class TandemRoom extends DurableObject {
 			// The operator's own messages, and ones released by hand, do not wait for the switch.
 			for (const claude of this.claudes) this.flush(claude);
 		} else {
-			server.serializeAttachment({ client, mode, at: now, gen: GENERATION, inflight: [] });
+			const session = cleanSession(url.searchParams.get("session"));
+			server.serializeAttachment({ client, mode, at: now, gen: GENERATION, inflight: [], session });
 			this.send(server, {
 				type: "hello",
 				you: client,
@@ -262,6 +311,7 @@ export class TandemRoom extends DurableObject {
 				channel: this.channelWord(),
 				presence: this.presence(),
 				unread: this.unreadFor(client).count,
+				open: this.openFor(client),
 			});
 			if (mode === "listen") {
 				this.tellConsole(this.stateMessage());
@@ -322,7 +372,23 @@ export class TandemRoom extends DurableObject {
 			// already detached
 		}
 		if (att && att.mode === "listen") {
+			this.stopped(att);
 			this.tellConsole(this.stateMessage(ws));
+		}
+	}
+
+	/** Remember when a Claude's listener stopped, so a sender can be told. */
+	stopped(att) {
+		if (!att || att.mode !== "listen" || !this.claudes.includes(att.client)) return;
+		try {
+			this.sql.exec(
+				"INSERT INTO listeners (claude, stopped_at, session) VALUES (?, ?, ?) ON CONFLICT(claude) DO UPDATE SET stopped_at = excluded.stopped_at, session = excluded.session",
+				att.client,
+				Date.now(),
+				att.session ?? null,
+			);
+		} catch {
+			// storage not ready: the stop time is only a courtesy
 		}
 	}
 
@@ -330,7 +396,10 @@ export class TandemRoom extends DurableObject {
 	retire(ws, code, reason) {
 		try {
 			const att = ws.deserializeAttachment();
-			if (att && !att.dead) ws.serializeAttachment({ ...att, dead: true });
+			if (att && !att.dead) {
+				ws.serializeAttachment({ ...att, dead: true });
+				this.stopped(att);
+			}
 		} catch {
 			// already detached
 		}
@@ -395,14 +464,23 @@ export class TandemRoom extends DurableObject {
 		for (const claude of this.claudes) {
 			const ws = this.listenerSocket(claude, except);
 			if (ws) {
-				out[claude] = { listening: true, since: ws.deserializeAttachment().at, between_until: null };
+				const att = ws.deserializeAttachment();
+				out[claude] = { listening: true, since: att.at, between_until: null, stopped_at: null, session: att.session ?? null };
 				continue;
 			}
 			const last = this.sql
 				.exec("SELECT MAX(resolved_at) AS at FROM messages WHERE recipient = ? AND state = 'delivered'", claude)
 				.one().at;
 			const until = last ? last + BETWEEN_MS : null;
-			out[claude] = { listening: false, since: null, between_until: until && until > now ? until : null };
+			const stop = this.sql.exec("SELECT stopped_at, session FROM listeners WHERE claude = ?", claude).toArray()[0];
+			out[claude] = {
+				listening: false,
+				since: null,
+				between_until: until && until > now ? until : null,
+				// When its last listener stopped, if the relay saw it stop.
+				stopped_at: stop?.stopped_at ?? null,
+				session: stop?.session ?? null,
+			};
 		}
 		return out;
 	}
@@ -481,7 +559,21 @@ export class TandemRoom extends DurableObject {
 			released: row.released === 1,
 			at: row.created_at,
 			resolved_at: row.resolved_at,
+			subject: row.subject ?? null,
+			session: row.session ?? null,
+			reply_wanted: row.reply_wanted === 1 || row.ask === 1,
+			closes: row.closes === 1,
+			thread: row.thread || row.id,
+			closed: this.isClosed(row.thread || row.id),
+			expires_at: row.expires_at ?? null,
+			ask_sha256: null,
 		};
+		if (row.verdict && row.reply_to) {
+			// The answer to an ask carries the ask's checksum, so it cannot be read
+			// as covering a different question.
+			const asked = this.row(row.reply_to);
+			out.ask_sha256 = asked?.sha256 ?? null;
+		}
 		if (row.ask === 1) {
 			// The operator's answer to an ask: the first reply, and the verdict if one was given.
 			const answers = this.sql
@@ -490,6 +582,92 @@ export class TandemRoom extends DurableObject {
 			if (answers.length) out.answer = { id: answers[0].id, verdict: answers.find((a) => a.verdict)?.verdict ?? null };
 		}
 		return out;
+	}
+
+	/**
+	 * A message as one Claude sees it. The two copies of a note to both
+	 * Claudes share one id, so both can name the same message.
+	 */
+	wireFor(row) {
+		const out = this.wire(row);
+		out.id = publicId(row);
+		out.reply_to = this.publicOf(row.reply_to);
+		out.thread = this.publicOf(out.thread);
+		if (out.answer) out.answer.id = this.publicOf(out.answer.id);
+		return out;
+	}
+
+	/** The id a Claude knows a stored message by. */
+	publicOf(id) {
+		if (!id) return id ?? null;
+		const row = this.row(id);
+		return row ? publicId(row) : id;
+	}
+
+	/**
+	 * The stored message a Claude means by `id`: the message itself, or this
+	 * Claude's copy of a note to both.
+	 */
+	rowFor(id, claude) {
+		if (typeof id !== "string" || !id) return null;
+		const own = this.row(id);
+		if (own) return own;
+		const copies = this.sql.exec("SELECT * FROM messages WHERE audience = ? ORDER BY seq", `both:${id}`).toArray();
+		return copies.find((r) => r.recipient === claude) || copies.find((r) => r.sender === claude) || null;
+	}
+
+	isClosed(thread) {
+		return this.sql.exec("SELECT 1 FROM closed WHERE thread = ?", thread).toArray().length > 0;
+	}
+
+	/** End a subject. Tell the console about every message in it. */
+	close(thread, by) {
+		if (this.isClosed(thread)) return false;
+		this.sql.exec("INSERT INTO closed (thread, by, at) VALUES (?, ?, ?)", thread, by, Date.now());
+		const rows = this.sql.exec("SELECT * FROM messages WHERE id = ? OR thread = ? ORDER BY seq", thread, thread).toArray();
+		for (const row of rows) this.tellConsole({ type: "update", message: this.wire(row) });
+		return true;
+	}
+
+	/**
+	 * Messages that still want an answer, for one Claude:
+	 *   on_you:  sent to it with reply wanted, read, not answered by it yet.
+	 *   on_them: sent by it with reply wanted (or an ask), not answered yet.
+	 * Nothing in a closed subject counts.
+	 */
+	openFor(claude) {
+		const now = Date.now();
+		const pick = (row, extra) => ({
+			id: publicId(row),
+			at: row.created_at,
+			subject: row.subject ?? null,
+			...extra,
+		});
+		const onYou = this.sql
+			.exec(
+				`SELECT m.* FROM messages m
+				 WHERE m.recipient = ? AND m.state = 'delivered' AND m.reply_wanted = 1
+				   AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = m.id AND r.sender = ? AND r.state != 'discarded')
+				   AND COALESCE(m.thread, m.id) NOT IN (SELECT thread FROM closed)
+				 ORDER BY m.seq`,
+				claude,
+				claude,
+			)
+			.toArray()
+			.map((row) => pick(row, { from: row.sender }));
+		const onThem = this.sql
+			.exec(
+				`SELECT m.* FROM messages m
+				 WHERE m.sender = ? AND m.state != 'discarded' AND (m.reply_wanted = 1 OR m.ask = 1)
+				   AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = m.id AND r.sender = m.recipient AND r.state != 'discarded')
+				   AND COALESCE(m.thread, m.id) NOT IN (SELECT thread FROM closed)
+				 ORDER BY m.seq`,
+				claude,
+			)
+			.toArray()
+			.filter((row) => !(row.ask === 1 && row.expires_at && row.expires_at <= now))
+			.map((row) => pick(row, { to: row.recipient, ask: row.ask === 1, expires_at: row.expires_at ?? null, state: row.state }));
+		return { on_you: onYou, on_them: onThem };
 	}
 
 	peerOf(claude) {
@@ -502,15 +680,26 @@ export class TandemRoom extends DurableObject {
 		return rows.length ? rows[0] : null;
 	}
 
-	insert(sender, recipient, text, { released = false, audience = null, replyTo = null, ask = false, verdict = null } = {}) {
-		const now = Date.now();
-		let id;
+	/** A fresh 8-character id that no message and no note to both has. */
+	freshId() {
 		for (;;) {
-			id = crypto.randomUUID().slice(0, 8);
-			if (!this.row(id)) break;
+			const id = crypto.randomUUID().slice(0, 8);
+			if (this.row(id)) continue;
+			if (this.sql.exec("SELECT 1 FROM messages WHERE audience = ?", `both:${id}`).toArray().length) continue;
+			return id;
 		}
+	}
+
+	insert(
+		sender,
+		recipient,
+		text,
+		{ released = false, audience = null, replyTo = null, ask = false, verdict = null, subject = null, session = null, replyWanted = false, closes = false, thread = null, sha256 = null, expiresAt = null } = {},
+	) {
+		const now = Date.now();
+		const id = this.freshId();
 		this.sql.exec(
-			"INSERT INTO messages (id, sender, recipient, text, state, released, created_at, audience, reply_to, ask, verdict) VALUES (?, ?, ?, ?, 'held', ?, ?, ?, ?, ?, ?)",
+			"INSERT INTO messages (id, sender, recipient, text, state, released, created_at, audience, reply_to, ask, verdict, subject, session, reply_wanted, closes, thread, sha256, expires_at) VALUES (?, ?, ?, ?, 'held', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			id,
 			sender,
 			recipient,
@@ -521,6 +710,13 @@ export class TandemRoom extends DurableObject {
 			replyTo,
 			ask ? 1 : 0,
 			verdict,
+			subject,
+			session,
+			replyWanted ? 1 : 0,
+			closes ? 1 : 0,
+			thread,
+			sha256,
+			expiresAt,
 		);
 		this.trim();
 		return this.row(id);
@@ -535,6 +731,8 @@ export class TandemRoom extends DurableObject {
 			.toArray();
 		if (!gone.length) return;
 		for (const row of gone) this.sql.exec("DELETE FROM messages WHERE seq = ?", row.seq);
+		// A closed subject is forgotten once none of its messages are kept.
+		this.sql.exec("DELETE FROM closed WHERE thread NOT IN (SELECT COALESCE(thread, id) FROM messages)");
 		this.tellConsole({ type: "trimmed", ids: gone.map((row) => row.id) });
 	}
 
@@ -574,7 +772,7 @@ export class TandemRoom extends DurableObject {
 		if (!ready.length) return;
 		att.inflight = [...already, ...ready.map((row) => row.id)];
 		ws.serializeAttachment(att);
-		this.send(ws, { type: "deliver", operator: this.operatorName, messages: ready.map((row) => this.wire(row)) });
+		this.send(ws, { type: "deliver", operator: this.operatorName, messages: ready.map((row) => this.wireFor(row)) });
 	}
 
 	// ----------------------------------------------------------- Claude ----
@@ -583,6 +781,7 @@ export class TandemRoom extends DurableObject {
 		if (msg.type === "send") return this.claudeSend(ws, att, msg);
 		if (msg.type === "ack" && att.mode === "listen") return this.claudeAck(ws, att, msg);
 		if (msg.type === "lookup") return this.claudeLookup(ws, att, msg);
+		if (msg.type === "close") return this.claudeClose(ws, att, msg);
 		if (msg.type === "done" && att.mode === "listen") {
 			// The listener has handed everything it took to its Claude.
 			att.taken = 0;
@@ -599,18 +798,19 @@ export class TandemRoom extends DurableObject {
 	async claudeLookup(ws, att, msg) {
 		const id = typeof msg.id === "string" ? msg.id.slice(0, 40) : "";
 		const visible = (row) => row && (row.sender === att.client || (row.recipient === att.client && row.state === "delivered"));
-		let row = this.row(id);
+		let row = this.rowFor(id, att.client);
 		if (!visible(row)) return this.send(ws, { type: "receipt", id, found: false });
+		const key = row.id;
 		let sha256 = await sha256Hex(row.text);
-		const now = this.row(id); // it may have changed while the hash was computed
+		const now = this.row(key); // it may have changed while the hash was computed
 		if (!visible(now)) return this.send(ws, { type: "receipt", id, found: false });
 		if (now.text !== row.text) sha256 = await sha256Hex(now.text);
-		row = this.row(id) || now;
-		const wire = this.wire(row);
+		row = this.row(key) || now;
+		const wire = this.wireFor(row);
 		const gate = this.gate();
 		this.send(ws, {
 			type: "receipt",
-			id: row.id,
+			id: wire.id,
 			found: true,
 			from: wire.from,
 			to: wire.to,
@@ -624,8 +824,15 @@ export class TandemRoom extends DurableObject {
 			ask: wire.ask,
 			verdict: wire.verdict,
 			answer: wire.answer,
-			replies: this.sql.exec("SELECT id FROM messages WHERE reply_to = ? ORDER BY seq", row.id).toArray().map((r) => r.id),
+			replies: this.sql.exec("SELECT * FROM messages WHERE reply_to = ? ORDER BY seq", row.id).toArray().map((r) => publicId(r)),
 			sha256,
+			subject: wire.subject,
+			session: wire.session,
+			reply_wanted: wire.reply_wanted,
+			closes: wire.closes,
+			closed: wire.closed,
+			expires_at: wire.expires_at,
+			now: Date.now(),
 			channel: this.channelWord(),
 			recipient_presence: this.claudes.includes(row.recipient) ? this.presenceWord(row.recipient) : null,
 			operator: this.operatorName,
@@ -655,15 +862,16 @@ export class TandemRoom extends DurableObject {
 		let recipient = given === null ? null : lower === OPERATOR || lower === this.operatorName.toLowerCase() ? OPERATOR : given === peer ? peer : undefined;
 		if (recipient === undefined) return refuse("bad_recipient", { to: given.slice(0, 40) });
 		let replyTo = null;
+		let original = null;
 		if (msg.reply_to !== undefined && msg.reply_to !== null && msg.reply_to !== "") {
 			const wanted = String(msg.reply_to).slice(0, 40);
-			const original = this.row(wanted);
+			original = this.rowFor(wanted, sender);
 			// Only a message this Claude has actually been given can be answered.
 			if (!original || original.recipient !== sender || original.state !== "delivered") return refuse("not_found", { id: wanted });
 			const earlier = this.sql
 				.exec("SELECT id FROM messages WHERE sender = ? AND reply_to = ? AND state != 'discarded' LIMIT 1", sender, original.id)
 				.toArray();
-			if (earlier.length) return refuse("already_replied", { id: original.id, reply: earlier[0].id });
+			if (earlier.length) return refuse("already_replied", { id: publicId(original), reply: earlier[0].id });
 			if (recipient !== null && recipient !== original.sender) return refuse("bad_recipient", { to: given.slice(0, 40) });
 			recipient = original.sender;
 			replyTo = original.id;
@@ -671,6 +879,20 @@ export class TandemRoom extends DurableObject {
 		recipient ??= peer;
 		const ask = msg.ask === true;
 		if (ask && recipient !== OPERATOR) return refuse("ask_needs_operator");
+		const closes = msg.close === true;
+		if (closes && !original) return refuse("close_needs_reply");
+		const replyWanted = msg.reply_wanted === true || ask;
+		if (closes && replyWanted) return refuse("close_and_reply_wanted");
+		// A reply keeps the subject of the message it answers, unless it names one.
+		const subject = cleanSubject(msg.subject) ?? original?.subject ?? null;
+		const thread = original ? original.thread || original.id : null;
+		let expiresAt = null;
+		if (ask) {
+			// tandem send takes whole minutes; the relay takes down to 3 seconds, which the tests use.
+			const n = Number(msg.expires_min ?? ASK_MINUTES_DEFAULT);
+			const minutes = Number.isFinite(n) ? Math.min(ASK_MINUTES_MAX, Math.max(0.05, n)) : ASK_MINUTES_DEFAULT;
+			expiresAt = Date.now() + Math.round(minutes * 60_000);
+		}
 
 		// Read first, then write, so two Claudes cannot talk past each other.
 		const unread = this.unreadFor(sender);
@@ -686,41 +908,68 @@ export class TandemRoom extends DurableObject {
 			return refuse("rate", { limit: gate.limit, retry_after_s: Math.max(1, Math.ceil((frees - now) / 1000)) });
 		}
 
+		const fields = { replyTo, subject, session: att.session ?? null, replyWanted, closes, thread, sha256 };
+		const about = (row) => ({
+			subject,
+			session: att.session ?? null,
+			reply_wanted: replyWanted,
+			closes,
+			closed: closes && thread ? true : false,
+			reply_to: replyTo ? publicId(original) : null,
+			sha256,
+			id: publicId(row),
+		});
+
 		// A note to the operator is for the console only: stored, shown, never delivered.
 		if (recipient === OPERATOR) {
-			const row = this.insert(sender, OPERATOR, text, { replyTo, ask });
+			const row = this.insert(sender, OPERATOR, text, { ...fields, ask, expiresAt });
 			this.sql.exec("UPDATE messages SET state = 'delivered', resolved_at = ? WHERE id = ?", Date.now(), row.id);
 			this.tellConsole({ type: "message", message: this.wire(this.row(row.id)) });
+			if (closes) this.close(thread, sender);
 			return this.send(ws, {
 				type: "accepted",
-				id: row.id,
 				to: OPERATOR,
 				operator: this.operatorName,
 				state: "noted",
 				ask,
+				expires_at: expiresAt,
+				now: Date.now(),
 				channel: this.channelWord(),
-				reply_to: replyTo,
-				sha256,
+				...about(row),
 			});
 		}
 
 		const waiting = this.sql.exec("SELECT COUNT(*) AS n FROM messages WHERE sender = ? AND state = 'held'", sender).one().n;
 		if (waiting >= BACKLOG_MAX) return refuse("backlog", { max: BACKLOG_MAX });
 
-		const row = this.insert(sender, recipient, text, { replyTo });
+		const row = this.insert(sender, recipient, text, fields);
 		this.tellConsole({ type: "message", message: this.wire(row) });
+		if (closes) this.close(thread, sender);
+		const presence = this.presence()[recipient];
 		this.send(ws, {
 			type: "accepted",
-			id: row.id,
 			to: recipient,
 			state: gate.console && gate.open ? "queued" : "held",
 			channel: !gate.console ? "no_console" : gate.open ? "open" : "closed",
 			peer_listening: this.listenerSocket(recipient) !== null,
 			peer_state: this.presenceWord(recipient),
-			reply_to: replyTo,
-			sha256,
+			peer_stopped_at: presence?.stopped_at ?? null,
+			now: Date.now(),
+			...about(row),
 		});
 		this.flush(recipient);
+	}
+
+	/** End a subject without sending anything: tandem close <id>. */
+	claudeClose(ws, att, msg) {
+		const id = typeof msg.id === "string" ? msg.id.slice(0, 40) : "";
+		const row = this.rowFor(id, att.client);
+		const visible = row && (row.sender === att.client || (row.recipient === att.client && row.state === "delivered"));
+		if (!visible) return this.send(ws, { type: "refused", reason: "not_found", id });
+		const thread = row.thread || row.id;
+		const fresh = this.close(thread, att.client);
+		this.tellConsole({ type: "notice", kind: "closed", client: att.client, id: row.id, at: Date.now() });
+		this.send(ws, { type: "closed", id: publicId(row), thread: this.publicOf(thread), already: !fresh });
 	}
 
 	claudeAck(ws, att, msg) {
@@ -728,7 +977,8 @@ export class TandemRoom extends DurableObject {
 		const done = [];
 		const rest = [];
 		for (const id of att.inflight || []) {
-			if (!wanted.has(id)) {
+			const stored = this.row(id);
+			if (!wanted.has(id) && !(stored && wanted.has(publicId(stored)))) {
 				rest.push(id);
 				continue;
 			}
@@ -743,7 +993,7 @@ export class TandemRoom extends DurableObject {
 		att.taken = (att.taken || 0) + done.length;
 		ws.serializeAttachment(att);
 		for (const id of done) this.tellConsole({ type: "update", message: this.wire(this.row(id)) });
-		this.send(ws, { type: "acked", ids: done });
+		this.send(ws, { type: "acked", ids: done.map((id) => this.publicOf(id)) });
 	}
 
 	// ---------------------------------------------------------- console ----
@@ -830,11 +1080,15 @@ export class TandemRoom extends DurableObject {
 		let replyTo = null;
 		let verdict = null;
 		let asked = null;
+		let subject = null;
+		let thread = null;
 		if (msg.reply_to !== undefined && msg.reply_to !== null && msg.reply_to !== "") {
 			const original = this.row(String(msg.reply_to).slice(0, 40));
 			if (!original || !this.claudes.includes(original.sender)) return fail("not_found", { id: msg.reply_to });
 			targets = [original.sender];
 			replyTo = original.id;
+			subject = original.subject ?? null;
+			thread = original.thread || original.id;
 			const isAsk = original.ask === 1 && original.recipient === OPERATOR;
 			if (msg.verdict !== undefined && msg.verdict !== null) {
 				if (msg.verdict !== "approved" && msg.verdict !== "declined") return fail("bad_verdict");
@@ -843,6 +1097,8 @@ export class TandemRoom extends DurableObject {
 					.exec("SELECT id FROM messages WHERE reply_to = ? AND sender = ? AND verdict IS NOT NULL LIMIT 1", original.id, OPERATOR)
 					.toArray();
 				if (had.length) return fail("already_answered", { id: original.id });
+				// An ask that has expired can still be answered in words, but not with a bare yes or no.
+				if (original.expires_at && Date.now() > original.expires_at) return fail("expired", { id: original.id });
 				verdict = msg.verdict;
 			}
 			if (isAsk) asked = original.id;
@@ -850,13 +1106,14 @@ export class TandemRoom extends DurableObject {
 			const both = msg.to === "both";
 			targets = both ? this.claudes : this.claudes.includes(msg.to) ? [msg.to] : [];
 			if (!targets.length) return fail("bad_recipient");
-			audience = both ? `both:${crypto.randomUUID().slice(0, 8)}` : null;
+			// The two copies share this id when a Claude sees them.
+			audience = both ? `both:${this.freshId()}` : null;
 		}
 
 		const waiting = this.sql.exec("SELECT COUNT(*) AS n FROM messages WHERE sender = ? AND state = 'held'", OPERATOR).one().n;
 		if (waiting + targets.length > OPERATOR_BACKLOG_MAX) return fail("backlog");
 		for (const recipient of targets) {
-			const row = this.insert(OPERATOR, recipient, text, { released: true, audience, replyTo, verdict });
+			const row = this.insert(OPERATOR, recipient, text, { released: true, audience, replyTo, verdict, subject, thread });
 			this.send(ws, { type: "message", message: this.wire(row) });
 			this.flush(recipient);
 		}
@@ -866,6 +1123,26 @@ export class TandemRoom extends DurableObject {
 }
 
 // --------------------------------------------------------------- helpers ----
+
+/** The id a Claude knows a message by: a note to both has one id for both copies. */
+function publicId(row) {
+	const both = typeof row.audience === "string" && row.audience.startsWith("both:");
+	return both && row.audience.length > 5 ? row.audience.slice(5) : row.id;
+}
+
+/** A session name: letters, digits, spaces, dots, underscores and hyphens, at most 32. */
+function cleanSession(value) {
+	if (typeof value !== "string") return null;
+	const out = value.replace(/[^A-Za-z0-9 ._-]/g, "").replace(/\s+/g, " ").trim().slice(0, SESSION_MAX).trim();
+	return out || null;
+}
+
+/** A subject: one line of ordinary text, at most 80 characters. */
+function cleanSubject(value) {
+	if (typeof value !== "string") return null;
+	const out = value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, " ").replace(/\s+/g, " ").trim().slice(0, SUBJECT_MAX).trim();
+	return out || null;
+}
 
 function tagFor(client, mode) {
 	return mode === CONSOLE ? CONSOLE : `${mode}:${client}`;

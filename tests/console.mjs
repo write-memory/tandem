@@ -36,7 +36,7 @@ function watchHeights() {
 
 await startRelay();
 const bridge = await startBridge({ port: PORT + 100, relay: BASE, secret: secrets.console });
-const browser = await chromium.launch({ channel: "chrome", headless: true });
+const browser = await chromium.launch(process.env.TANDEM_CHROME ? { executablePath: process.env.TANDEM_CHROME, headless: true } : { channel: "chrome", headless: true });
 const context = await browser.newContext({ viewport: { width: 1180, height: 800 }, colorScheme: "dark" });
 const problems = [];
 
@@ -390,6 +390,70 @@ await test("a Claude's reply shows which message it answers", async () => {
 	await page.waitForFunction(() => [...document.querySelectorAll(".note")].some((n) => n.textContent.includes("tried to answer the same message twice")));
 	await page.click("#switch");
 	await page.waitForSelector('#switch[aria-checked="false"]');
+});
+
+await test("a Claude's session, subject and reply wanted show on its row, and answering it changes only the words", async () => {
+	await page.click("#switch");
+	await page.waitForSelector('#switch[aria-checked="true"]');
+	const q = await say("claude-a", "T23 can you run the staging build?", { reply_wanted: true, subject: "deploy plan" }, { session: "api work" });
+	eq(q.type, "accepted", "sent");
+	await listenerB.take();
+	await waitStatus(page, "T23 can you run", "sent");
+	const head = row(page, "T23 can you run").locator(".from");
+	eq(await head.locator(".sess").textContent(), "api work", "the session beside the name");
+	eq(await head.locator(".subj").textContent(), "deploy plan", "the subject");
+	eq(await head.locator(".want").textContent(), "reply wanted", "it wants an answer");
+	const before = await row(page, "T23 can you run").evaluate((r) => r.offsetHeight);
+	await say("claude-b", "T23 it loads", { reply_to: q.id, close: true });
+	await listenerA.take();
+	await page.waitForFunction(() => [...document.querySelectorAll(".msg")].some((r) => r.querySelector(".text").textContent.startsWith("T23 can you run") && r.querySelector(".want").textContent === "subject closed"));
+	eq(await row(page, "T23 it loads").locator(".want").textContent(), "closes the subject", "the closing reply says so");
+	eq(await row(page, "T23 it loads").locator(".subj").textContent(), "deploy plan", "and keeps the subject");
+	eq(await row(page, "T23 can you run").evaluate((r) => r.offsetHeight), before, "the row kept its height");
+	await shot(page, "ui-23-subjects");
+	await page.click("#switch");
+	await page.waitForSelector('#switch[aria-checked="false"]');
+});
+
+await test("an ask shows until when it can be answered, and loses Approve and Decline when it expires", async () => {
+	const ask = await say("claude-b", "T24 may I restart the build server?", { to: "Sam", ask: true, expires_min: 0.05 });
+	await waitStatus(page, "T24 may I restart", "asks you");
+	assert((await row(page, "T24 may I restart").locator(".status").getAttribute("title")).startsWith("Waiting for your answer until "), "the expiry is in the tooltip");
+	eq((await visibleActs(page, "T24 may I restart")).join("|"), "Approve|Decline|Reply", "Approve and Decline while it is open");
+	await waitStatus(page, "T24 may I restart", "expired");
+	eq((await visibleActs(page, "T24 may I restart")).join("|"), "Reply", "only Reply once it expired");
+	eq(await page.textContent("#held-text"), "Nothing is held", "an expired ask is not counted as waiting");
+	await row(page, "T24 may I restart").locator(".act-reply").click();
+	await page.fill("#draft", "T24 not now, ask me after lunch");
+	await page.click("#send");
+	const got = (await listenerB.take())[0];
+	eq(got.reply_to, ask.id, "the answer in words is tied to the ask");
+	eq(got.verdict, null, "with no yes or no");
+});
+
+await test("tags such as <b> show as the characters typed, and a very long line wraps inside its row and in Open", async () => {
+	const long = "T25 " + "x".repeat(4000) + " end";
+	await say("claude-b", "T25 <b>not bold</b> and <i>not italic</i>");
+	await row(page, "T25 <b>not bold").waitFor();
+	const shown = row(page, "T25 <b>not bold").locator(".text");
+	eq(await shown.textContent(), "T25 <b>not bold</b> and <i>not italic</i>", "the tags are shown as typed");
+	eq(await shown.locator("b, i").count(), 0, "no bold or italic element was made");
+	await say("claude-b", long);
+	await row(page, "T25 xxxx").waitFor();
+	const fit = await row(page, "T25 xxxx").locator(".text").evaluate((t) => [t.scrollWidth, t.clientWidth]);
+	assert(fit[0] <= fit[1], `the long line wraps: ${fit[0]} <= ${fit[1]}`);
+	assert(await row(page, "T25 xxxx").evaluate((r) => r.classList.contains("clipped")), "past 16 lines it is clipped, with Open");
+	await shot(page, "ui-25-markup-and-long-line");
+	await row(page, "T25 xxxx").locator(".act-open").click();
+	const reader = await page.evaluate(() => {
+		const pre = document.querySelector("#reader-body pre");
+		return [pre.scrollWidth, pre.clientWidth, pre.textContent.length];
+	});
+	assert(reader[0] <= reader[1], `it wraps in Open too: ${reader[0]} <= ${reader[1]}`);
+	eq(reader[2], long.length, "Open shows all of it");
+	await page.click("#reader-close");
+	for (const t of ["T25 <b>", "T25 xxxx"]) await row(page, t).locator(".act-discard").click();
+	await waitStatus(page, "T25 xxxx", "discarded");
 });
 
 await test("after a delivery a Claude shows as between messages, not as gone", async () => {

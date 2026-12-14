@@ -157,8 +157,12 @@
 		if (m.reason === "too_long") text = `${who} sent a message longer than ${m.max} characters at ${at}. It was refused.`;
 		if (m.reason === "unread") text = `${who} tried to send at ${at} before reading what was waiting for it. That message was refused.`;
 		if (m.reason === "already_replied") text = `${who} tried to answer the same message twice at ${at}. The second reply was refused.`;
+		if (m.kind === "closed") {
+			const closed = state.messages.get(m.id);
+			text = closed ? `${who} closed the subject of the ${clock.format(new Date(closed.at))} message at ${at}.` : `${who} closed a subject at ${at}.`;
+		}
 		// Slips in how the command was typed. The Claude is told; nothing for you to do.
-		if (["empty", "not_found", "bad_recipient", "ask_needs_operator"].includes(m.reason)) return;
+		if (["empty", "not_found", "bad_recipient", "ask_needs_operator", "close_needs_reply", "close_and_reply_wanted"].includes(m.reason)) return;
 		const stick = nearEnd();
 		const note = document.createElement("p");
 		note.className = "note";
@@ -181,6 +185,7 @@
 				already_answered: "You already answered that ask.",
 				not_an_ask: "That message is not an ask.",
 				bad_verdict: "The answer was not understood.",
+				expired: "That ask has expired. You can still answer it in words with Reply.",
 			}[code] || `The relay answered: ${code}`
 		);
 	}
@@ -311,7 +316,13 @@
 			part.classList.toggle("listening", listening);
 			part.classList.toggle("between", between);
 			const words = part.querySelector(".presence");
-			if (words) words.textContent = listening ? "listening" : between ? "between messages" : "not listening";
+			if (words) {
+				words.textContent = listening ? "listening" : between ? "between messages" : "not listening";
+				const facts = [];
+				if (p?.session) facts.push(`session ${p.session}`);
+				if (state.online && !listening && p?.stopped_at) facts.push(`its listener stopped at ${clock.format(new Date(p.stopped_at + state.skew))}`);
+				words.title = facts.join(", ");
+			}
 		}
 	}
 
@@ -368,13 +379,30 @@
 	function labelOf(m) {
 		if (m.to === OPERATOR) {
 			if (!m.ask) return "for you";
-			if (!m.answer) return "asks you";
+			if (!m.answer) return expired(m) ? "expired" : "asks you";
 			// A reply in words leaves the ask open for a yes or no.
 			return m.answer.verdict || "you replied";
 		}
 		if (m.state === "delivered") return "sent";
 		if (m.state === "discarded") return "discarded";
 		return m.released || (state.online && state.gate.open) ? "queued" : "held";
+	}
+
+	/** An ask whose time for Approve and Decline has run out. */
+	const expired = (m) => !!m.ask && !!m.expires_at && m.expires_at <= Date.now() - state.skew;
+
+	/** Whether a message was answered by the one it went to. */
+	const answered = (m) => {
+		for (const other of state.messages.values()) if (other.reply_to === m.id && other.from === m.to && other.state !== "discarded") return true;
+		return false;
+	};
+
+	/** What a message wants, in a few words: an answer, or nothing any more. */
+	function wants(m) {
+		if (m.closes) return "closes the subject";
+		if (!m.reply_wanted || m.ask) return "";
+		if (m.closed) return "subject closed";
+		return answered(m) ? "answered" : "reply wanted";
 	}
 
 	function addMessage(m, live) {
@@ -417,12 +445,30 @@
 		const mine = isOperator(m.from);
 		const toMe = m.to === OPERATOR;
 		const toWords = mine ? (m.also_to ? "to both" : `to ${m.to}`) : toMe ? `to ${state.names.operator}` : "";
+		if (m.session && !mine) {
+			// Which session of that Claude sent it.
+			const session = document.createElement("span");
+			session.className = "sess";
+			session.textContent = m.session;
+			session.title = `Sent by the session named ${m.session}`;
+			from.append(session);
+		}
 		if (toWords) {
 			const to = document.createElement("span");
 			to.className = "to";
 			to.textContent = toWords;
 			from.append(to);
 		}
+		if (m.subject) {
+			const subject = document.createElement("span");
+			subject.className = "subj";
+			subject.textContent = m.subject;
+			subject.title = `Subject: ${m.subject}`;
+			from.append(subject);
+		}
+		const want = document.createElement("span");
+		want.className = "want";
+		from.append(want);
 		if (m.reply_to) {
 			// Which message this one answers, named by its time. Clicking shows it.
 			const original = state.messages.get(m.reply_to);
@@ -485,6 +531,8 @@
 		state.rows.set(m.id, row);
 		ui.empty.hidden = true;
 		paintRow(m);
+		// The message this one answers may no longer want a reply.
+		if (m.reply_to && state.messages.has(m.reply_to)) paintRow(state.messages.get(m.reply_to));
 		if (stick) scrollToEnd();
 	}
 
@@ -502,8 +550,15 @@
 		for (const name of ["held", "queued", "sent", "discarded"]) row.classList.toggle(`is-${name}`, !toMe && name === label);
 		row.classList.toggle("is-note", toMe);
 		row.classList.toggle("is-ask", label === "asks you");
-		// Approve and Decline stay until one of them has been used.
-		row.classList.toggle("can-answer", toMe && !!m.ask && !m.answer?.verdict);
+		row.classList.toggle("is-expired", toMe && expired(m) && !m.answer?.verdict);
+		// Approve and Decline stay until one of them has been used, or the ask expires.
+		row.classList.toggle("can-answer", toMe && !!m.ask && !m.answer?.verdict && !expired(m));
+		const want = row.querySelector(".want");
+		if (want) {
+			const words = wants(m);
+			want.textContent = words;
+			want.dataset.state = words.replace(/ /g, "-");
+		}
 		row.classList.toggle("is-edited", !!m.edited);
 		const status = row.querySelector(".status");
 		status.textContent = m.edited ? `${label}, edited` : label;
@@ -514,7 +569,10 @@
 						queued: `Cleared to go. Waiting for ${m.to} to listen.`,
 						held: "Waiting for you. Nothing was sent.",
 						"for you": "Only you see this. It was not sent to the other Claude.",
-						"asks you": "Waiting for your answer. Only you see this.",
+						"asks you": m.expires_at
+							? `Waiting for your answer until ${clock.format(new Date(m.expires_at + state.skew))}. Only you see this.`
+							: "Waiting for your answer. Only you see this.",
+						expired: "Approve and Decline are no longer possible. You can still answer in words with Reply.",
 					}[label] || "";
 		// Height comes from the text as first written, shown or not.
 		row.querySelector(".sizer").textContent = (m.original ?? m.text) || " ";
@@ -771,7 +829,9 @@
 
 	function openReader(m) {
 		const to = m.also_to ? `${m.to} and ${m.also_to}` : person(m.to);
-		ui.readerTitle.textContent = `${person(m.from)} to ${to}, ${clock.format(new Date(m.at))}`;
+		const session = m.session && !isOperator(m.from) ? ` (session ${m.session})` : "";
+		const subject = m.subject ? `, subject: ${m.subject}` : "";
+		ui.readerTitle.textContent = `${person(m.from)}${session} to ${to}, ${clock.format(new Date(m.at))}${subject}`;
 		ui.readerBody.replaceChildren();
 		const block = (heading, text) => {
 			if (heading) {
@@ -817,6 +877,17 @@
 	setInterval(() => {
 		renderMeters();
 		renderPresence();
+		// An ask that has just expired loses its Approve and Decline.
+		let lapsed = false;
+		for (const m of state.messages.values()) {
+			if (!m.ask || m.answer?.verdict || !expired(m)) continue;
+			const row = state.rows.get(m.id);
+			if (row && !row.classList.contains("is-expired")) {
+				paintRow(m);
+				lapsed = true;
+			}
+		}
+		if (lapsed) renderHeld();
 		// Ask the relay for a fresh picture now and then, so a listener that
 		// vanished without saying goodbye stops showing as listening.
 		if (state.online && ++ticks % 30 === 0) send({ type: "sync" });

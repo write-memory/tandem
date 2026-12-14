@@ -3,7 +3,7 @@
 
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import WebSocket from "ws";
@@ -99,7 +99,7 @@ export class Client {
 	/** Resolves with a connected client, or rejects with { status } when the handshake is refused. */
 	static connect(client, mode, opts = {}) {
 		const secret = "secret" in opts ? opts.secret : secrets[client];
-		const url = `${BASE}/ws?client=${encodeURIComponent(client)}${mode ? `&mode=${mode}` : ""}`;
+		const url = `${BASE}/ws?client=${encodeURIComponent(client)}${mode ? `&mode=${mode}` : ""}${opts.session ? `&session=${encodeURIComponent(opts.session)}` : ""}`;
 		const headers = secret === null ? {} : { Authorization: `Bearer ${secret}` };
 		return new Promise((resolve, reject) => {
 			const ws = new WebSocket(url, { headers });
@@ -189,8 +189,8 @@ export class Client {
 }
 
 /** One Claude message through a short-lived send connection, like the CLI does. */
-export async function say(claude, text, extra = {}) {
-	const c = await Client.connect(claude, "send");
+export async function say(claude, text, extra = {}, { session } = {}) {
+	const c = await Client.connect(claude, "send", { session });
 	await c.next("hello");
 	const t0 = c.send({ type: "send", text, ...extra });
 	const reply = await Promise.race([c.next("accepted"), c.next("refused")]);
@@ -202,6 +202,23 @@ export async function say(claude, text, extra = {}) {
 
 export async function closeAll() {
 	await Promise.all(open.splice(0).map((c) => c.close().catch(() => {})));
+}
+
+/**
+ * A copy of the relay that leaves its stamp off the connections it accepts.
+ * To the room, those look like connections an earlier version accepted, which
+ * is what it finds after an update: Cloudflare keeps sleeping connections open
+ * across a code update.
+ */
+export function relayWithoutStamp() {
+	const dir = mkdtempSync(path.join(tmpdir(), "tandem-earlier-"));
+	mkdirSync(path.join(dir, "src"));
+	for (const file of ["package.json", "wrangler.jsonc"]) cpSync(path.join(RELAY_DIR, file), path.join(dir, file));
+	symlinkSync(path.join(RELAY_DIR, "node_modules"), path.join(dir, "node_modules"));
+	const parts = readFileSync(path.join(RELAY_DIR, "src/index.js"), "utf8").split("gen: GENERATION, ");
+	eq(parts.length, 3, "the relay stamps both kinds of connection");
+	writeFileSync(path.join(dir, "src/index.js"), parts.join(""));
+	return dir;
 }
 
 // ------------------------------------------------------------ runner ----

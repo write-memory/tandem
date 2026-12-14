@@ -6,7 +6,9 @@
 //!
 //! Exit codes: 0 done, 1 error, 2 bad usage, 3 nothing arrived before --timeout,
 //! 4 another listener took over, 5 the relay refused the message, 6 the relay
-//! refused this PC's secret.
+//! refused this PC's secret, 7 refused because a message for you is unread
+//! (read it, then send again if it still needs sending), 8 refused because the
+//! --reply-to id cannot be answered.
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
@@ -16,7 +18,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 use tandem_core::net::{self, ConnectError, Incoming, Socket};
 use tandem_core::secret::Stored;
-use tandem_core::{config, is_claude, is_client, secret, stamps, text_hash, CONSOLE, OPERATOR};
+use tandem_core::{ago, config, is_claude, is_client, is_session, local_time, secret, stamps, text_hash, CONSOLE, OPERATOR};
 use tokio::time::Instant;
 
 const EXIT_ERROR: i32 = 1;
@@ -24,6 +26,11 @@ const EXIT_TIMEOUT: i32 = 3;
 const EXIT_REPLACED: i32 = 4;
 const EXIT_REFUSED: i32 = 5;
 const EXIT_UNAUTHORIZED: i32 = 6;
+const EXIT_UNREAD: i32 = 7;
+const EXIT_BAD_REPLY: i32 = 8;
+
+/// How the text's checksum is taken, for the help and for the sender's output.
+const CHECKSUM_NOTE: &str = "The sha256 is of the text as the relay keeps it: UTF-8, with Windows line ends (CRLF) turned into LF, a leading byte-order mark removed, and blank space trimmed from both ends. It matches a checksum of your file only if the file already looked like that.";
 
 const PING_EVERY: Duration = Duration::from_secs(25);
 const SILENCE_LIMIT: Duration = Duration::from_secs(70);
@@ -69,11 +76,15 @@ enum Command {
     Listen {
         #[arg(long = "as", value_name = "CLIENT")]
         client: Option<String>,
+        /// Which session of this Claude is listening (see send --session)
+        #[arg(long, value_name = "NAME")]
+        session: Option<String>,
         /// Give up after this many seconds (exit code 3). Without it, wait until a message arrives
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
     },
     /// Send one message. Text comes from --file, standard input, or the arguments
+    #[command(after_help = CHECKSUM_NOTE)]
     Send {
         #[arg(long = "as", value_name = "CLIENT")]
         client: Option<String>,
@@ -86,13 +97,37 @@ enum Command {
         /// With --to <operator>: a question that needs the operator's yes or no
         #[arg(long)]
         ask: bool,
-        /// Read the message from this UTF-8 file
+        /// With --ask: minutes until Approve and Decline stop working (1 to 1440, default 60)
+        #[arg(long, value_name = "MINUTES", requires = "ask", value_parser = clap::value_parser!(u32).range(1..=1440))]
+        expires: Option<u32>,
+        /// You want an answer. The message stays open, in both Claudes' status, until it is answered or its subject closed
+        #[arg(long = "reply-wanted", conflicts_with = "close")]
+        reply_wanted: bool,
+        /// With --reply-to: this reply ends the subject. Nothing in it waits for an answer any more
+        #[arg(long, requires = "reply_to")]
+        close: bool,
+        /// A short label for what this is about, shown in the header and the console. A reply keeps the subject it answers
+        #[arg(long, value_name = "TEXT")]
+        subject: Option<String>,
+        /// Which session of this Claude is sending, shown beside its name. Default: TANDEM_SESSION, else the start of CLAUDE_CODE_SESSION_ID
+        #[arg(long, value_name = "NAME")]
+        session: Option<String>,
+        /// Read the message from this UTF-8 file. See the note below about the checksum
         #[arg(long, value_name = "PATH")]
         file: Option<PathBuf>,
         /// The message
         text: Vec<String>,
     },
-    /// Check the relay and see who is listening. With a message id: what became of that message
+    /// End the subject a message belongs to, without sending anything
+    Close {
+        #[arg(long = "as", value_name = "CLIENT")]
+        client: Option<String>,
+        #[arg(long, value_name = "NAME")]
+        session: Option<String>,
+        /// A message you sent or received in that subject
+        id: String,
+    },
+    /// Check the relay and see who is listening and what waits for an answer. With a message id: what became of that message
     Status {
         #[arg(long = "as", value_name = "CLIENT")]
         client: Option<String>,
@@ -136,10 +171,12 @@ async fn run(command: Command) -> Result<i32> {
             println!("{}", secret::require(&client)?.fingerprint());
             Ok(0)
         }
-        Command::Listen { client, timeout } => listen(&claude(client)?, timeout).await,
-        Command::Send { client, reply_to, to, ask, file, text } => {
-            send(&claude(client)?, Outgoing { reply_to, to, ask }, file, text).await
+        Command::Listen { client, session, timeout } => listen(&claude(client)?, session_name(session)?, timeout).await,
+        Command::Send { client, reply_to, to, ask, expires, reply_wanted, close, subject, session, file, text } => {
+            let how = Outgoing { reply_to, to, ask, expires, reply_wanted, close, subject, session: session_name(session)? };
+            send(&claude(client)?, how, file, text).await
         }
+        Command::Close { client, session, id } => close(&claude(client)?, session_name(session)?, &id).await,
         Command::Status { client, id: None } => status(&any_client(client)?).await,
         Command::Status { client, id: Some(id) } => receipt(&claude(client)?, &id).await,
     }
@@ -171,13 +208,35 @@ fn claude(flag: Option<String>) -> Result<String> {
     Ok(name)
 }
 
+/// The session name: --session, else TANDEM_SESSION, else the first 8
+/// characters of the Claude Code session id. None when there is none of these.
+fn session_name(flag: Option<String>) -> Result<Option<String>> {
+    if let Some(name) = flag.or_else(|| std::env::var("TANDEM_SESSION").ok().filter(|v| !v.trim().is_empty())) {
+        let name = name.trim().to_string();
+        if !is_session(&name) {
+            bail!("\"{name}\" cannot be a session name: use 1 to 32 letters, digits, spaces, dots, underscores and hyphens");
+        }
+        return Ok(Some(name));
+    }
+    let id: String = std::env::var("CLAUDE_CODE_SESSION_ID")
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(8)
+        .collect();
+    Ok(if id.is_empty() { None } else { Some(id) })
+}
+
 fn key_name(client: &str) -> String {
     format!("TANDEM_KEY_{}", client.to_ascii_uppercase().replace('-', "_"))
 }
 
 /// Keep newlines and tabs, replace other control characters.
 fn clean(text: &str) -> String {
+    // Unicode's own line and paragraph separators become real line ends, so the
+    // text after them is prefixed like every other line.
     text.replace("\r\n", "\n")
+        .replace(['\u{2028}', '\u{2029}'], "\n")
         .chars()
         .map(|c| if c == '\n' || c == '\t' || !c.is_control() { c } else { '\u{FFFD}' })
         .collect()
@@ -293,7 +352,7 @@ enum Outcome {
     Dropped(String),
 }
 
-async fn listen(client: &str, timeout: Option<u64>) -> Result<i32> {
+async fn listen(client: &str, who: Option<String>, timeout: Option<u64>) -> Result<i32> {
     let relay = config::relay(&config::load()?)?;
     let secret = secret::load(client)?;
     let deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s));
@@ -305,7 +364,7 @@ async fn listen(client: &str, timeout: Option<u64>) -> Result<i32> {
         if past(deadline) {
             return Ok(timed_out(client, timeout));
         }
-        let connecting = net::connect(&relay, client, Some("listen"), &secret);
+        let connecting = net::connect_session(&relay, client, Some("listen"), who.as_deref(), &secret);
         let connected = match deadline {
             Some(d) => match tokio::time::timeout_at(d, connecting).await {
                 Ok(result) => result,
@@ -368,7 +427,7 @@ fn timed_out(client: &str, timeout: Option<u64>) -> i32 {
 /// The last lines of a run that delivered something.
 fn footer(client: &str, printed: u64) {
     println!(
-        "\n[tandem] {} delivered in this run. To answer one: tandem send --as {client} --reply-to <id> --file <path>  (one reply per message). Then run the listener again.",
+        "\n[tandem] {} delivered in this run. To answer one: tandem send --as {client} --reply-to <id> --file <path>  (one reply per message; add --reply-wanted if you need an answer back, or --close to end the subject). Then run the listener again.",
         plural(printed, "message", "messages")
     );
     let _ = std::io::stdout().flush();
@@ -466,21 +525,41 @@ fn render(operator: &str, messages: &[Value]) -> String {
             one_line(m["from"].as_str().unwrap_or("?"))
         };
         let mut facts = String::new();
+        // The session is checked here as well as by the relay, so it can never carry more than a plain name.
+        if let Some(session) = m["session"].as_str().filter(|s| is_session(s)) {
+            if !from_operator {
+                facts.push_str(&format!(" (session {session})"));
+            }
+        }
         if let Some(peer) = m["also_to"].as_str() {
             facts.push_str(&format!(", also sent to {}", one_line(peer)));
         }
         if let Some(original) = m["reply_to"].as_str() {
             let original = one_line(original);
             match m["verdict"].as_str() {
-                Some(verdict) if from_operator => facts.push_str(&format!(", answer to your ask {original}: {}", one_line(verdict))),
+                Some(verdict) if from_operator => {
+                    let checked = match m["ask_sha256"].as_str() {
+                        Some(hash) => format!(" (ask text sha256 {})", one_line(hash).chars().take(12).collect::<String>()),
+                        None => String::new(),
+                    };
+                    facts.push_str(&format!(", answer to your ask {original}{checked}: {}", one_line(verdict)))
+                }
                 _ => facts.push_str(&format!(", reply to your message {original}")),
             }
         }
         if m["edited"].as_bool().unwrap_or(false) {
             facts.push_str(&format!(", edited by {operator} before it was sent"));
         }
+        if m["closes"].as_bool().unwrap_or(false) {
+            facts.push_str(", closes the subject");
+        } else if m["reply_wanted"].as_bool().unwrap_or(false) {
+            facts.push_str(", reply wanted");
+        }
         let text = clean(m["text"].as_str().unwrap_or(""));
         out.push_str(&format!("\n[tandem] message {id} from {from}{facts}\n"));
+        if let Some(subject) = m["subject"].as_str() {
+            out.push_str(&format!("[tandem] subject: {}\n", one_line(subject)));
+        }
         out.push_str(&format!(
             "[tandem] sent {}, text sha256 {}\n",
             stamps(m["at"].as_i64().unwrap_or(0)),
@@ -503,6 +582,11 @@ struct Outgoing {
     reply_to: Option<String>,
     to: Option<String>,
     ask: bool,
+    expires: Option<u32>,
+    reply_wanted: bool,
+    close: bool,
+    subject: Option<String>,
+    session: Option<String>,
 }
 
 async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<String>) -> Result<i32> {
@@ -518,17 +602,25 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
     } else {
         String::new()
     };
+    let raw_len = text.len();
+    let had_crlf = text.contains("\r\n");
     let text = text.trim_start_matches('\u{FEFF}').replace("\r\n", "\n").trim().to_string();
+    let changed = had_crlf || text.len() != raw_len;
     if text.is_empty() {
         bail!("nothing to send. Usage: tandem send --as {client} --file <path>");
     }
     if how.ask && how.to.is_none() && how.reply_to.is_none() {
         bail!("--ask is a question for the operator. Add --to <the operator's name>");
     }
+    if let Some(subject) = &how.subject {
+        if one_line(subject).trim().is_empty() || subject.chars().count() > 80 {
+            bail!("a subject is one line of 1 to 80 characters");
+        }
+    }
 
     let relay = config::relay(&config::load()?)?;
     let secret = secret::load(client)?;
-    let mut socket = match net::connect(&relay, client, Some("send"), &secret).await {
+    let mut socket = match net::connect_session(&relay, client, Some("send"), how.session.as_deref(), &secret).await {
         Ok(socket) => socket,
         Err(ConnectError::Unauthorized) => {
             eprintln!("[tandem] the relay refused this PC's secret for {client}. The message was not sent.");
@@ -545,6 +637,18 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
     }
     if how.ask {
         message["ask"] = json!(true);
+        if let Some(minutes) = how.expires {
+            message["expires_min"] = json!(minutes);
+        }
+    }
+    if how.reply_wanted {
+        message["reply_wanted"] = json!(true);
+    }
+    if how.close {
+        message["close"] = json!(true);
+    }
+    if let Some(subject) = &how.subject {
+        message["subject"] = json!(one_line(subject).trim());
     }
     net::send_json(&mut socket, &message)
         .await
@@ -574,9 +678,18 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
         let to_operator = reply["to"] == OPERATOR;
         let peer = one_line(reply["to"].as_str().unwrap_or("the other Claude"));
         let closed = reply["channel"] == "no_console";
+        let now = reply["now"].as_i64().unwrap_or(0);
         let line = if to_operator {
             let kind = if reply["ask"].as_bool().unwrap_or(false) {
-                format!("asked {operator} (id {id}). It shows in the Tandem console only, and the answer arrives through your listener.")
+                let until = match reply["expires_at"].as_i64() {
+                    Some(at) => format!(
+                        " {operator} can approve or decline it until {} ({} from now); after that only an answer in words is possible.",
+                        local_time(at),
+                        ago(at - now).trim_end_matches(" ago")
+                    ),
+                    None => String::new(),
+                };
+                format!("asked {operator} (id {id}). It shows in the Tandem console only, and the answer arrives through your listener.{until}")
             } else {
                 format!("noted for {operator} (id {id}). It shows in the Tandem console only.")
             };
@@ -586,14 +699,20 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
                 kind
             }
         } else {
+            // When the other Claude's listener stopped, if the relay saw it stop.
+            let stopped = match reply["peer_stopped_at"].as_i64() {
+                Some(at) if now > 0 => format!(", its listener stopped {}", ago(now - at)),
+                _ => String::new(),
+            };
             match (reply["state"].as_str(), reply["peer_state"].as_str()) {
                 (Some("queued"), Some("listening")) => format!("sent to {peer} (id {id})."),
-                (Some("queued"), Some("between")) => {
-                    format!("queued for {peer} (id {id}). It is between messages and gets this when it next listens.")
-                }
-                (Some("queued"), _) => {
-                    format!("queued for {peer} (id {id}). It is not listening right now and gets this when it next listens.")
-                }
+                (Some("queued"), Some("between")) => format!(
+                    "queued for {peer} (id {id}). It is delivered when {peer} listens again{stopped}. {peer} took a message a moment ago, so it is probably reading it."
+                ),
+                (Some("queued"), _) => format!(
+                    "queued for {peer} (id {id}). It is delivered when {peer} listens again{}.",
+                    if stopped.is_empty() { ", which it is not doing right now".to_string() } else { stopped.clone() }
+                ),
                 _ if closed => format!(
                     "held (id {id}). The Tandem console is closed, so nothing is forwarded. It is kept, not lost: {operator} sees it when the console opens. Do not resend."
                 ),
@@ -604,7 +723,21 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
         };
         println!("[tandem] {line}");
         if let Some(original) = reply["reply_to"].as_str() {
-            println!("[tandem] in reply to {}", one_line(original));
+            let ends = if reply["closes"].as_bool().unwrap_or(false) { ". The subject is closed" } else { "" };
+            println!("[tandem] in reply to {}{ends}", one_line(original));
+        }
+        let mut about = Vec::new();
+        if let Some(subject) = reply["subject"].as_str() {
+            about.push(format!("subject: {}", one_line(subject)));
+        }
+        if let Some(session) = reply["session"].as_str() {
+            about.push(format!("session: {}", one_line(session)));
+        }
+        if reply["reply_wanted"].as_bool().unwrap_or(false) {
+            about.push("reply wanted: it shows under \"waiting on them\" in your status until it is answered".to_string());
+        }
+        if !about.is_empty() {
+            println!("[tandem] {}", about.join(", "));
         }
         let first: String = one_line(text.split('\n').next().unwrap_or("")).chars().take(100).collect();
         println!(
@@ -612,8 +745,12 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
             plural(text.chars().count() as u64, "character", "characters"),
             one_line(reply["sha256"].as_str().unwrap_or("")).chars().take(12).collect::<String>()
         );
+        if changed {
+            println!("[tandem] The sha256 is of the text after Windows line ends were turned into LF and blank space was trimmed from both ends, so it differs from a checksum of the file itself.");
+        }
         return Ok(0);
     }
+    let reason = reply["reason"].as_str().unwrap_or("");
     let line = match reply["reason"].as_str() {
         Some("rate") => format!(
             "refused: the cap of {} messages per minute is reached. Earliest retry in {} s. Do not retry in a loop.",
@@ -626,11 +763,13 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
         Some("unread") => {
             let n = reply["count"].as_u64().unwrap_or(1);
             format!(
-                "refused: {} for you {} not been read yet. Read your listener's output first (start the listener if it is not running), then decide whether this still needs sending.",
+                "refused: {} for you {} not been read yet. Read your listener's output first (start the listener if it is not running). Then send this again if it still needs sending: this is the one refusal that may be resent.",
                 plural(n, "message", "messages"),
                 if n == 1 { "has" } else { "have" }
             )
         }
+        Some("close_needs_reply") => "refused: --close ends the subject of a message you answer. Add --reply-to <id>.".to_string(),
+        Some("close_and_reply_wanted") => "refused: a message cannot both want a reply and close its subject.".to_string(),
         Some("already_replied") => format!(
             "refused: you already replied to {} (your reply is {}). One reply per message.",
             one_line(reply["id"].as_str().unwrap_or("?")),
@@ -650,7 +789,56 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
         other => format!("refused: {}", other.unwrap_or("no reason given")),
     };
     println!("[tandem] {line} The message was not sent.");
-    Ok(EXIT_REFUSED)
+    Ok(match reason {
+        "unread" => EXIT_UNREAD,
+        "not_found" | "already_replied" => EXIT_BAD_REPLY,
+        _ => EXIT_REFUSED,
+    })
+}
+
+// ----------------------------------------------------------------- close ----
+
+async fn close(client: &str, session: Option<String>, id: &str) -> Result<i32> {
+    let relay = config::relay(&config::load()?)?;
+    let secret = secret::load(client)?;
+    let mut socket = match net::connect_session(&relay, client, Some("send"), session.as_deref(), &secret).await {
+        Ok(socket) => socket,
+        Err(ConnectError::Unauthorized) => {
+            eprintln!("[tandem] the relay refused this PC's secret for {client}.");
+            return Ok(EXIT_UNAUTHORIZED);
+        }
+        Err(e) => bail!("{e}"),
+    };
+    net::send_json(&mut socket, &json!({ "type": "close", "id": id.trim() }))
+        .await
+        .map_err(|why| anyhow::anyhow!("{why}"))?;
+    let answer = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            match net::next(&mut socket).await {
+                Incoming::Json(v) if v["type"] == "closed" || v["type"] == "refused" => return Some(v),
+                Incoming::Closed { .. } => return None,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten();
+    net::close(&mut socket).await;
+    let Some(answer) = answer else {
+        bail!("the relay did not answer");
+    };
+    if answer["type"] == "refused" {
+        println!("[tandem] no message {} that {client} sent or has received. Nothing was closed.", one_line(id.trim()));
+        return Ok(EXIT_BAD_REPLY);
+    }
+    let thread = one_line(answer["thread"].as_str().unwrap_or("?"));
+    if answer["already"].as_bool().unwrap_or(false) {
+        println!("[tandem] the subject that starts with message {thread} was already closed.");
+    } else {
+        println!("[tandem] closed the subject that starts with message {thread}. Nothing in it waits for an answer any more.");
+    }
+    Ok(0)
 }
 
 // ---------------------------------------------------------------- status ----
@@ -673,14 +861,22 @@ async fn greet(relay: &str, client: &str, secret: &str) -> std::result::Result<(
     Ok((socket, hello))
 }
 
-/// The other Claude's state in a word or two.
-fn presence_words(p: &Value) -> &'static str {
+/// The other Claude's state in a few words.
+fn presence_words(p: &Value, now: i64) -> String {
+    let session = match p["session"].as_str().filter(|s| is_session(s)) {
+        Some(name) => format!(" (session {name})"),
+        None => String::new(),
+    };
+    let stopped = match p["stopped_at"].as_i64() {
+        Some(at) if now > 0 => format!(", its listener stopped {}", ago(now - at)),
+        _ => String::new(),
+    };
     if p["listening"].as_bool().unwrap_or(false) {
-        "listening"
+        format!("listening{session}")
     } else if p["between_until"].is_number() {
-        "between messages"
+        format!("between messages{stopped}{session}. Messages are delivered when it listens again")
     } else {
-        "not listening"
+        format!("not listening{stopped}{session}. Messages are delivered when it listens again")
     }
 }
 
@@ -736,7 +932,8 @@ async fn status(client: &str) -> Result<i32> {
             if let Some(peer) = hello["peer"].as_str() {
                 let peer = one_line(peer);
                 if hello["presence"].is_object() {
-                    println!("other Claude {peer}, {}", presence_words(&hello["presence"][peer.as_str()]));
+                    let now = hello["now"].as_i64().unwrap_or(0);
+                    println!("other Claude {peer}, {}", presence_words(&hello["presence"][peer.as_str()], now));
                 } else {
                     println!("other Claude {peer}");
                 }
@@ -745,13 +942,18 @@ async fn status(client: &str) -> Result<i32> {
                 println!("operator     {}", operator_in(&hello));
             }
             match hello["unread"].as_u64() {
-                Some(0) => println!("unread       nothing is waiting for you"),
+                Some(0) => println!("unread       none"),
                 Some(n) => println!(
                     "unread       {} waiting for you. Run the listener to read {}.",
                     plural(n, "message is", "messages are"),
                     if n == 1 { "it" } else { "them" }
                 ),
                 None => {}
+            }
+            if hello["open"].is_object() {
+                let operator = operator_in(&hello);
+                print_open("waiting on you", &hello["open"]["on_you"], &operator, true);
+                print_open("waiting on them", &hello["open"]["on_them"], &operator, false);
             }
             Ok(0)
         }
@@ -764,6 +966,44 @@ async fn status(client: &str) -> Result<i32> {
             println!("connection   FAILED: {e}");
             Ok(EXIT_ERROR)
         }
+    }
+}
+
+/// One "waiting on" list: messages with reply wanted that have no answer yet.
+fn print_open(label: &str, list: &Value, operator: &str, on_you: bool) {
+    let items = list.as_array().cloned().unwrap_or_default();
+    if items.is_empty() {
+        println!("{label:<16} nothing{}", if on_you { " wants an answer from you" } else { " you sent is waiting for an answer" });
+        return;
+    }
+    for (i, m) in items.iter().enumerate() {
+        let who = |v: &Value| match v.as_str() {
+            Some(OPERATOR) => operator.to_string(),
+            Some(name) => one_line(name),
+            None => "?".to_string(),
+        };
+        let mut line = format!(
+            "{} {}",
+            one_line(m["id"].as_str().unwrap_or("?")),
+            if on_you { format!("from {}", who(&m["from"])) } else { format!("to {}", who(&m["to"])) }
+        );
+        if m["ask"].as_bool().unwrap_or(false) {
+            line.push_str(", an ask");
+        }
+        line.push_str(&format!(", sent {}", local_time(m["at"].as_i64().unwrap_or(0))));
+        if let Some(at) = m["expires_at"].as_i64() {
+            line.push_str(&format!(", expires {}", local_time(at)));
+        }
+        if m["state"] == "held" {
+            line.push_str(", not delivered yet");
+        }
+        if let Some(subject) = m["subject"].as_str() {
+            line.push_str(&format!(", subject: {}", one_line(subject)));
+        }
+        println!("{:<16} {line}", if i == 0 { label } else { "" });
+    }
+    if on_you {
+        println!("{:16} Answer with --reply-to <id>, or end a subject with tandem close <id>.", "");
     }
 }
 
@@ -818,6 +1058,12 @@ async fn receipt(client: &str, id: &str) -> Result<i32> {
         None => println!("to           {to}"),
     }
     println!("sent         {}", when(&r["at"]));
+    if let Some(session) = r["session"].as_str() {
+        println!("session      {}", one_line(session));
+    }
+    if let Some(subject) = r["subject"].as_str() {
+        println!("subject      {}", one_line(subject));
+    }
     let state = if r["to"] == OPERATOR {
         if !r["ask"].as_bool().unwrap_or(false) {
             format!("noted: it shows in {operator}'s console only")
@@ -825,7 +1071,13 @@ async fn receipt(client: &str, id: &str) -> Result<i32> {
             match (r["answer"]["verdict"].as_str(), r["answer"]["id"].as_str()) {
                 (Some(verdict), Some(answer)) => format!("ask for {operator}: {} (answer {})", one_line(verdict), one_line(answer)),
                 (None, Some(answer)) => format!("ask for {operator}: answered in words (answer {})", one_line(answer)),
-                _ => format!("ask for {operator}: not answered yet"),
+                _ => match r["expires_at"].as_i64() {
+                    Some(at) if at <= r["now"].as_i64().unwrap_or(0) => {
+                        format!("ask for {operator}: expired {} without an answer. Ask again if it still matters", local_time(at))
+                    }
+                    Some(at) => format!("ask for {operator}: not answered yet. It can be approved or declined until {}", local_time(at)),
+                    None => format!("ask for {operator}: not answered yet"),
+                },
             }
         }
     } else {
@@ -862,6 +1114,11 @@ async fn receipt(client: &str, id: &str) -> Result<i32> {
         .unwrap_or_default();
     if !replies.is_empty() {
         println!("replies      {}", replies.join(", "));
+    }
+    if r["closed"].as_bool().unwrap_or(false) {
+        println!("subject      closed: nothing in it waits for an answer");
+    } else if r["reply_wanted"].as_bool().unwrap_or(false) {
+        println!("reply wanted {}", if replies.is_empty() { "yes, not answered yet" } else { "yes, answered" });
     }
     println!("text sha256  {}", one_line(r["sha256"].as_str().unwrap_or("")).chars().take(12).collect::<String>());
     Ok(0)

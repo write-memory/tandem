@@ -29,6 +29,45 @@ pub fn is_client(name: &str) -> bool {
     name == CONSOLE || is_claude(name)
 }
 
+/// A session name: what tells two sessions of the same Claude apart. 1 to 32
+/// letters, digits, spaces, dots, underscores and hyphens, not starting or
+/// ending with a space.
+pub fn is_session(name: &str) -> bool {
+    let n = name.chars().count();
+    (1..=32).contains(&n)
+        && name.trim() == name
+        && !name.contains("  ")
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'))
+}
+
+/// How long ago something happened, in words: `3 seconds ago`, `4 minutes ago`.
+pub fn ago(ms: i64) -> String {
+    let secs = (ms.max(0) + 500) / 1000;
+    let (n, unit) = if secs < 90 {
+        (secs, "second")
+    } else if secs < 90 * 60 {
+        ((secs + 30) / 60, "minute")
+    } else if secs < 36 * 3600 {
+        ((secs + 1800) / 3600, "hour")
+    } else {
+        ((secs + 43_200) / 86_400, "day")
+    };
+    if n == 0 {
+        return "just now".to_string();
+    }
+    format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" })
+}
+
+/// Local clock time, with the date when it is not today: `17:04:51` or `2026-12-12 17:04`.
+pub fn local_time(ms: i64) -> String {
+    use chrono::TimeZone;
+    match chrono::Local.timestamp_millis_opt(ms).single() {
+        Some(t) if t.date_naive() == chrono::Local::now().date_naive() => t.format("%H:%M:%S").to_string(),
+        Some(t) => t.format("%Y-%m-%d %H:%M").to_string(),
+        None => utc_stamp(ms),
+    }
+}
+
 /// `YYYY-MM-DD HH:MM:SS UTC` for a Unix time in milliseconds.
 pub fn utc_stamp(ms: i64) -> String {
     let secs = ms.div_euclid(1000);
@@ -86,6 +125,22 @@ mod tests {
         assert!(both.ends_with("(2026-12-13 22:22:05 UTC)"), "{both}");
         assert_eq!(both.len(), "2026-12-13 14:22:05 -08:00 (2026-12-13 22:22:05 UTC)".len());
         assert_eq!(text_hash("abc"), "ba7816bf8f01");
+    }
+
+    #[test]
+    fn sessions_and_ages() {
+        for good in ["api", "api refactor", "1a2b3c4d", "web.v2_test-1", "abcdefghijklmnopqrstuvwxyz012345"] {
+            assert!(is_session(good), "{good:?}");
+        }
+        for bad in ["", " a", "a ", "a  b", "a,b", "Sam (typed in the Tandem console)", "x\ny", "é", "abcdefghijklmnopqrstuvwxyz0123456"] {
+            assert!(!is_session(bad), "{bad:?}");
+        }
+        assert_eq!(ago(3_000), "3 seconds ago");
+        assert_eq!(ago(1_000), "1 second ago");
+        assert_eq!(ago(200), "just now");
+        assert_eq!(ago(4 * 60_000), "4 minutes ago");
+        assert_eq!(ago(3 * 3_600_000), "3 hours ago");
+        assert_eq!(ago(3 * 86_400_000), "3 days ago");
     }
 
     #[test]

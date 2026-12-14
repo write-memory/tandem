@@ -10,7 +10,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writ
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { Client, NAMES, OPERATOR_NAME, PORT, RELAY_DIR, assert, closeAll, eq, gen, group, keyVarFor, report, say, secrets, sha, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
+import { Client, NAMES, OPERATOR_NAME, PORT, RELAY_DIR, assert, closeAll, eq, gen, group, keyVarFor, relayWithoutStamp, report, say, secrets, sha, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
 
 const SLOW = process.argv.includes("--slow");
 const ONLY = (process.argv.find((a) => a.startsWith("--only=")) || "").slice(7);
@@ -224,7 +224,7 @@ await group("A. core flow", (() => {
 			eq(copyB.text, "A12 to both", "claude-b copy");
 			eq(copyA.also_to, "claude-b", "claude-a's copy says it also went to claude-b");
 			eq(copyB.also_to, "claude-a", "claude-b's copy says it also went to claude-a");
-			assert(/^[0-9a-f]{8}$/.test(copyA.group) && copyA.group === copyB.group, "the two copies share a group");
+			assert(/^[0-9a-f]{8}$/.test(copyA.id) && copyA.id === copyB.id, "the two copies share one id, so each Claude can name it to the other");
 			eq(got[0].group, null, "a note to one Claude has no group");
 			con.send({ type: "say", to: "claude-xx", text: "nope" });
 			eq((await con.next("error")).error, "bad_recipient", "bad recipient");
@@ -585,6 +585,69 @@ await group("F. replies, read before write, notes and asks for the operator, rec
 			con.drop("message");
 			con.drop("update");
 		}],
+		["an ask carries its expiry, the answer repeats the ask's checksum, and an expired ask takes no verdict", async () => {
+			const ask = await say("claude-a", "F5b may I deploy?", { to: "Sam", ask: true, expires_min: 0.05 });
+			assert(ask.expires_at > ask.now && ask.expires_at - ask.now <= 3_500, `expires in about 3 s (${ask.expires_at - ask.now} ms)`);
+			const shown = (await con.next("message")).message;
+			eq(shown.expires_at, ask.expires_at, "the console sees the expiry");
+			const fresh = await say("claude-a", "F5c may I also tag it?", { to: "Sam", ask: true });
+			assert(Math.abs(fresh.expires_at - fresh.now - 60 * 60_000) < 2_000, "an hour unless the sender says otherwise");
+			await sleep(3_300);
+			con.send({ type: "say", reply_to: ask.id, verdict: "approved", text: "Approved." });
+			eq((await con.next("error")).error, "expired", "too late for Approve");
+			con.send({ type: "say", reply_to: fresh.id, verdict: "approved", text: "Approved." });
+			const got = (await a.take())[0];
+			eq(got.verdict, "approved", "the fresh one can be approved");
+			eq(got.ask_sha256, fresh.sha256, "and the answer carries the ask's checksum");
+			con.send({ type: "say", reply_to: ask.id, text: "Not yet, ask me again after lunch." });
+			eq((await a.take())[0].verdict, null, "an expired ask can still be answered in words");
+			con.drop("message");
+			con.drop("update");
+		}],
+		["reply wanted stays open for both Claudes until it is answered or the subject closed", async () => {
+			const lookOpen = async (client) => {
+				const c = await Client.connect(client, "send");
+				const hello = await c.next("hello");
+				await c.close();
+				return hello.open;
+			};
+			const q = await say("claude-a", "F5d want an answer", { reply_wanted: true, subject: "  the\nsubject  " });
+			eq(q.subject, "the subject", "the subject is one line");
+			const got = (await b.take())[0];
+			eq(got.reply_wanted, true, "delivered with reply wanted");
+			eq(got.subject, "the subject", "and its subject");
+			eq((await lookOpen("claude-b")).on_you.map((m) => m.id).join(), q.id, "b owes an answer");
+			eq((await lookOpen("claude-a")).on_them.map((m) => m.id).join(), q.id, "a waits for it");
+			const r = await say("claude-b", "F5d here it is", { reply_to: q.id, reply_wanted: true });
+			eq(r.subject, "the subject", "the reply keeps the subject");
+			await a.take();
+			eq((await lookOpen("claude-b")).on_you.length, 0, "answered");
+			eq((await lookOpen("claude-a")).on_you.map((m) => m.id).join(), r.id, "and now a owes one");
+			eq((await say("claude-a", "F5d close", { close: true })).reason, "close_needs_reply", "--close needs a reply");
+			const c = await say("claude-a", "F5d done", { reply_to: r.id, close: true });
+			eq(c.closed, true, "closed");
+			await b.take();
+			for (const who of ["claude-a", "claude-b"]) {
+				const o = await lookOpen(who);
+				eq(o.on_you.length + o.on_them.length, 0, `nothing open for ${who}`);
+			}
+			con.drop("message");
+			con.drop("update");
+			con.drop("notice");
+		}],
+		["a sender learns when the other Claude's listener stopped, and which session ran it", async () => {
+			await b.close();
+			const b2 = await Client.connect("claude-b", "listen", {});
+			await b2.next("hello");
+			await b2.close();
+			await sleep(1_200);
+			const r = await say("claude-a", "F5e while b is away");
+			assert(r.peer_stopped_at && r.now - r.peer_stopped_at >= 1_000 && r.now - r.peer_stopped_at < 5_000, `stopped about a second ago (${r.now - r.peer_stopped_at} ms)`);
+			b = await Client.connect("claude-b", "listen");
+			await b.take();
+			con.drop("message");
+			con.drop("update");
+		}],
 		["the operator can reply to any Claude's message; a verdict needs an ask", async () => {
 			const m = await say("claude-b", "F6 plain message");
 			await a.take();
@@ -675,23 +738,6 @@ if (SLOW) {
 			}],
 		];
 	})(), { only: ONLY });
-}
-
-/**
- * A copy of the relay that leaves its stamp off the connections it accepts.
- * To the room, those look like connections an earlier version accepted, which
- * is what it finds after an update: Cloudflare keeps sleeping connections open
- * across a code update.
- */
-function relayWithoutStamp() {
-	const dir = mkdtempSync(path.join(tmpdir(), "tandem-earlier-"));
-	mkdirSync(path.join(dir, "src"));
-	for (const file of ["package.json", "wrangler.jsonc"]) cpSync(path.join(RELAY_DIR, file), path.join(dir, file));
-	symlinkSync(path.join(RELAY_DIR, "node_modules"), path.join(dir, "node_modules"));
-	const parts = readFileSync(path.join(RELAY_DIR, "src/index.js"), "utf8").split("gen: GENERATION, ");
-	eq(parts.length, 3, "the relay stamps both kinds of connection");
-	writeFileSync(path.join(dir, "src/index.js"), parts.join(""));
-	return dir;
 }
 
 if (SLOW) {

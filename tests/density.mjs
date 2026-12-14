@@ -41,7 +41,7 @@ export const SAMPLE = [
 
 await startRelay();
 const bridge = await startBridge({ port: PORT + 100, relay: BASE, secret: secrets.console, pref: 30 });
-const browser = await chromium.launch({ channel: "chrome", headless: true });
+const browser = await chromium.launch(process.env.TANDEM_CHROME ? { executablePath: process.env.TANDEM_CHROME, headless: true } : { channel: "chrome", headless: true });
 const page = await browser.newPage({ viewport: { width: WIDTH, height: HEIGHT }, deviceScaleFactor: SCALE, colorScheme: "dark" });
 const problems = [];
 page.on("console", (m) => ["error", "warning"].includes(m.type()) && problems.push(`${m.type()}: ${m.text()}`));
