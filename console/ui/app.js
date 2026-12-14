@@ -26,6 +26,7 @@
 		discardAll: $("discard-all"),
 		toast: $("toast"),
 		relay: $("relay-status"),
+		relayWord: $("relay-word"),
 		log: $("log"),
 		empty: $("empty"),
 		blocker: $("blocker"),
@@ -121,13 +122,13 @@
 				renderTyping();
 				return;
 			case "message":
-				addMessage(m.message, true);
-				renderHeld();
-				renderMeters();
-				return;
+				if (holdForDots(m.message)) return;
+				return showMessage(m.message);
 			case "update":
+				if (pending.has(m.message.id)) return void pending.set(m.message.id, m.message);
 				return onUpdate(m.message);
 			case "trimmed":
+				for (const id of m.ids) pending.delete(id);
 				for (const id of m.ids) removeMessage(id);
 				return;
 			case "notice":
@@ -137,7 +138,64 @@
 		}
 	}
 
+	function showMessage(message) {
+		addMessage(message, true);
+		renderHeld();
+		renderMeters();
+	}
+
+	/**
+	 * A Claude's message often arrives a moment after its dots go up, or with
+	 * no dots at all, so the dots would only flash. Its message waits on screen
+	 * until the dots have shown for DOTS_MS, so a person can see them. The
+	 * Claude it went to shows no dots until it is on screen. Only this window waits: delivery,
+	 * times and receipts are untouched, and the row shows the real send time.
+	 */
+	const DOTS_MS = 2_000;
+	const pending = new Map(); // message id -> the newest copy, until it is shown
+	const dotsShown = new Map(); // claude -> presence-like entry while its dots are held up
+	const dotsWait = new Map(); // claude -> { ids, timer }
+	function holdForDots(message) {
+		const claude = message.from;
+		if (isOperator(claude) || ![state.names.a, state.names.b].includes(claude)) return false;
+		const ms = window.__tandemDotsMs ?? DOTS_MS;
+		if (ms <= 0 || state.messages.has(message.id)) return false;
+		const now = Date.now();
+		const wait = dotsWait.get(claude);
+		if (wait) {
+			// Its dots are already being held up: this one joins the queue.
+			wait.ids.push(message.id);
+			pending.set(message.id, message);
+			return true;
+		}
+		const p = state.presence[claude];
+		const live = p?.writing_until && p.writing_until + state.skew > now;
+		const since = live ? Math.min(now, p.writing_since + state.skew) : now;
+		if (now - since >= ms) return false;
+		dotsShown.set(claude, { writing_since: since - state.skew, writing_until: since - state.skew + ms, writing_kind: live ? p.writing_kind || "writing" : "writing" });
+		pending.set(message.id, message);
+		const ids = [message.id];
+		const timer = setTimeout(() => {
+			dotsWait.delete(claude);
+			dotsShown.delete(claude);
+			for (const id of ids) {
+				const m = pending.get(id);
+				pending.delete(id);
+				if (m) showMessage(m);
+			}
+			renderTyping();
+		}, since + ms - now);
+		dotsWait.set(claude, { ids, timer });
+		renderTyping();
+		return true;
+	}
+
 	function onHello(m) {
+		// The relay sends everything again, so nothing waits any more.
+		for (const wait of dotsWait.values()) clearTimeout(wait.timer);
+		dotsWait.clear();
+		dotsShown.clear();
+		pending.clear();
 		state.online = true;
 		if (m.names) applyNames(m.names);
 		state.gate = m.gate;
@@ -169,9 +227,13 @@
 			const now = Date.now();
 			const away = now - state.droppedOpenAt;
 			state.droppedOpenAt = 0;
+			clearTimeout(state.dropTimer);
+			if (state.lastDrop) state.lastDrop.back = now;
+			if (state.linkInfo) renderLink(state.linkInfo);
 			if (away <= restoreWithinMs()) {
+				// A short drop is not worth a line: the switch simply stays on, and
+				// the relay lamp at the top right says when it happened.
 				if (!m.gate.open) send({ type: "gate", open: true });
-				switchNote(`Reconnected at ${clock.format(new Date(now))}, ${seconds(away)} later. The switch is back on.`);
 			} else {
 				switchNote(`Reconnected at ${clock.format(new Date(now))}, ${minutes(away)} later. The switch stays off because the connection was down for more than a minute. Turn it on when you are ready.`);
 			}
@@ -264,6 +326,37 @@
 
 	// ----------------------------------------------------------- link ----
 
+	/**
+	 * The relay lamp at the top right: green while connected, amber while it
+	 * connects again, red when something needs you. Short drops leave no line
+	 * in the log; the lamp's tooltip says when the last one was.
+	 */
+	function renderLink(link) {
+		state.linkInfo = link;
+		const words = {
+			connecting: "Reconnecting…",
+			connected: "Relay",
+			offline: "Relay not reachable. Trying again.",
+			setup: "Not set up",
+			locked: "Locked",
+			unauthorized: "Secret refused",
+			replaced: "Stopped",
+		};
+		const tone = link.state === "connected" ? "ok" : link.state === "connecting" || link.state === "offline" ? "wait" : "bad";
+		ui.relay.dataset.state = link.state;
+		ui.relay.className = `relay ${tone}`;
+		ui.relayWord.textContent = words[link.state] || link.state;
+		const drop = state.lastDrop
+			? ` The last drop was at ${clock.format(new Date(state.lastDrop.at))}${state.lastDrop.back ? `, back ${seconds(state.lastDrop.back - state.lastDrop.at)} later` : ""}.`
+			: "";
+		const said = {
+			connected: "Connected to the relay.",
+			connecting: "Connecting to the relay.",
+			offline: "The relay cannot be reached. The console keeps trying.",
+		}[link.state];
+		ui.relay.title = `${said || words[link.state] || link.state}${drop}${link.detail && link.state !== "connected" ? ` ${link.detail}` : ""}`;
+	}
+
 	function onLink(link) {
 		if (!link || !link.state) return;
 		const was = state.online;
@@ -273,9 +366,19 @@
 			// secret or a lock is not: those need you.
 			if (was && state.gate.open) {
 				const dropped = link.state === "offline" || link.state === "connecting";
-				if (dropped) state.droppedOpenAt = Date.now();
-				const why = dropped ? "the connection to the relay dropped" : "the console stopped talking to the relay";
-				switchNote(`The switch went off at ${clock.format(new Date())} because ${why}.${dropped ? " It comes back on if the console reconnects within a minute." : ""}`);
+				if (dropped) {
+					// Say nothing yet: most drops last a few seconds and the switch
+					// comes back on by itself. Only one that lasts says so in the log.
+					const at = Date.now();
+					state.droppedOpenAt = at;
+					clearTimeout(state.dropTimer);
+					state.dropTimer = setTimeout(() => {
+						if (state.online) return;
+						switchNote(`The switch went off at ${clock.format(new Date(at))} because the connection to the relay dropped, and the console has not reconnected for a minute. It stays off once it reconnects; turn it on when you are ready.`);
+					}, restoreWithinMs());
+				} else {
+					switchNote(`The switch went off at ${clock.format(new Date())} because the console stopped talking to the relay.`);
+				}
 			}
 			state.online = false;
 			state.gate = { console: false, open: false, limit: state.gate.limit };
@@ -283,18 +386,10 @@
 			leaveCompose();
 			relabelAll();
 		}
-		const words = {
-			connecting: "Connecting to the relay",
-			connected: "Relay connected",
-			offline: "Relay not reachable. Trying again.",
-			setup: "Not set up",
-			locked: "Locked",
-			unauthorized: "Secret refused",
-			replaced: "Stopped",
-		};
-		ui.relay.textContent = words[link.state] || link.state;
-		ui.relay.title = link.state === "offline" || link.state === "connected" ? link.detail || "" : "";
-		ui.relay.classList.toggle("bad", link.state !== "connected" && link.state !== "connecting");
+		if (link.state === "connecting" || link.state === "offline") {
+			if (was) state.lastDrop = { at: Date.now(), back: null };
+		}
+		renderLink(link);
 
 		const block = {
 			setup: {
@@ -464,6 +559,10 @@
 	 * keeps that for a few minutes at most.
 	 */
 	function busyOf(claude) {
+		const shown = dotsShown.get(claude);
+		if (shown) return shown;
+		// The message it was handed is not on screen yet, so neither are its dots.
+		for (const m of pending.values()) if (m.to === claude || m.also_to === claude) return null;
 		const p = state.presence[claude];
 		if (!p?.writing_until) return null;
 		return p.writing_until + state.skew > Date.now() ? p : null;
@@ -521,23 +620,33 @@
 				if (seen.has(m.group)) continue;
 				seen.add(m.group);
 			}
-			if (subject !== null && m.subject !== subject) continue;
+			if (subject !== null && m.thread !== subject) continue;
 			out.push(m);
 		}
 		return out;
 	}
 
+	/** Each subject the relay keeps messages of, by the id of its first message. */
 	function subjectsKept() {
 		const subjects = new Map();
-		for (const m of state.messages.values()) if (m.subject) subjects.set(m.subject, (subjects.get(m.subject) || 0) + 1);
+		for (const m of exportable(null)) {
+			if (!m.subject || !m.thread) continue;
+			const s = subjects.get(m.thread) || { subject: m.subject, id: subjectId(m), n: 0 };
+			s.n++;
+			subjects.set(m.thread, s);
+		}
 		return [...subjects.entries()];
 	}
+
+	/** The short id the Claudes know a subject by. */
+	const subjectId = (m) => String(m.thread_id || m.thread || "").slice(0, 8);
 
 	async function exportText(subject) {
 		const list = exportable(subject);
 		const byId = new Map([...state.messages.values()].map((m) => [m.id, m]));
 		const lines = [];
-		const title = subject === null ? "everything the relay keeps" : `subject "${subject}"`;
+		const named = subject === null ? null : list.find((m) => m.subject);
+		const title = subject === null ? "everything the relay keeps" : `subject "${named?.subject ?? ""}" (subject ${named ? subjectId(named) : ""})`;
 		lines.push(`# Tandem conversation: ${title}`, "");
 		lines.push(`Exported ${stamp(Date.now() - state.skew)} from the Tandem console of ${state.names.operator}. Claudes: ${state.names.a} and ${state.names.b}.`);
 		if (list.length) lines.push(`${list.length} message${list.length === 1 ? "" : "s"}, from ${stamp(list[0].at)} to ${stamp(list[list.length - 1].at)}.`);
@@ -553,7 +662,7 @@
 			const copies = m.group ? [...state.messages.values()].filter((c) => c.group === m.group) : [m];
 			const to = m.group ? "both" : person(m.to);
 			const head = [`${stamp(m.at)}`, `${person(m.from)}${m.session ? ` (session ${m.session})` : ""} → ${to}`];
-			if (m.subject) head.push(`subject "${m.subject}"`);
+			if (m.subject) head.push(`subject "${m.subject}" (${subjectId(m)})`);
 			head.push(`id ${m.id}`);
 			lines.push(`## ${head.join(" · ")}`, "");
 			const facts = [];
@@ -590,10 +699,10 @@
 		all.value = "";
 		all.textContent = `Everything the relay keeps (${exportable(null).length} messages)`;
 		what.append(all);
-		for (const [subject, n] of subjectsKept()) {
+		for (const [thread, s] of subjectsKept()) {
 			const o = document.createElement("option");
-			o.value = `s:${subject}`;
-			o.textContent = `Subject "${subject}" (${n})`;
+			o.value = `s:${thread}`;
+			o.textContent = `Subject "${s.subject}" · ${s.id} (${s.n})`;
 			what.append(o);
 		}
 		$("export-about").textContent = "The relay keeps the latest 200 messages. The file has each message in full, with who sent it, when, its subject, when each Claude received it, its checksum, and when each Claude worked on it while this window was open.";
@@ -765,7 +874,11 @@
 			const subject = document.createElement("span");
 			subject.className = "subj";
 			subject.textContent = m.subject;
-			subject.title = `Subject: ${m.subject}`;
+			const sid = document.createElement("span");
+			sid.className = "subj-id";
+			sid.textContent = subjectId(m);
+			subject.append(sid);
+			subject.title = `Subject: ${m.subject}. Its id, the first message's, is ${subjectId(m)}; the Claudes see the same id.`;
 			from.append(subject);
 		}
 		if (m.image) {
@@ -796,20 +909,20 @@
 		const buttons = mine
 			? [
 					["act-discard", "Discard", "ghost"],
-					["act-open", "Open", "ghost"],
+					["act-open", "Show all", "ghost"],
 				]
 			: toMe
 				? [
 						["act-approve", "Approve", "solid"],
 						["act-decline", "Decline", "ghost"],
 						["act-reply", "Reply", "ghost"],
-						["act-open", "Open", "ghost"],
+						["act-open", "Show all", "ghost"],
 					]
 				: [
 						["act-send", "Send", "solid"],
 						["act-edit", "Edit", "ghost"],
 						["act-discard", "Discard", "ghost"],
-						["act-open", "Open", "ghost"],
+						["act-open", "Show all", "ghost"],
 					];
 		for (const [cls, text, kind] of buttons) {
 			const b = document.createElement("button");
@@ -886,11 +999,20 @@
 						expired: "Approve and Decline are no longer possible. You can still answer in words with Reply.",
 					}[label] || "";
 		// Height comes from the text as first written, shown or not.
-		row.querySelector(".sizer").textContent = (m.original ?? m.text) || " ";
-		row.querySelector(".text").textContent = m.text;
+		row.querySelector(".sizer").textContent = preview(m.original ?? m.text) || " ";
+		row.querySelector(".text").textContent = preview(m.text);
 		const live = state.online;
 		for (const b of row.querySelectorAll(".acts button")) b.disabled = b.dataset.act !== "open" && !live;
 		measure(row);
+	}
+
+	/**
+	 * The list shows three lines of a message. Empty lines would use them up
+	 * and make a long message look complete, so the list leaves them out.
+	 * Show all, and the export, have the text exactly as sent.
+	 */
+	function preview(text) {
+		return (text || "").replace(/\n[ \t]*(?=\n)/g, "").replace(/^\s*\n/, "");
 	}
 
 	function measure(row) {
@@ -1262,7 +1384,7 @@
 	function openReader(m) {
 		const to = m.also_to ? `${m.to} and ${m.also_to}` : person(m.to);
 		const session = m.session && !isOperator(m.from) ? ` (session ${m.session})` : "";
-		const subject = m.subject ? `, subject: ${m.subject}` : "";
+		const subject = m.subject ? `, subject: ${m.subject} (${subjectId(m)})` : "";
 		ui.readerTitle.textContent = `${person(m.from)}${session} to ${to}, ${clock.format(new Date(m.at))}${subject}`;
 		ui.readerBody.replaceChildren();
 		const block = (heading, text) => {
@@ -1351,8 +1473,8 @@
 	}
 
 	boot().catch((why) => {
-		ui.relay.textContent = "The console could not start";
-		ui.relay.classList.add("bad");
+		ui.relayWord.textContent = "The console could not start";
+		ui.relay.className = "relay bad";
 		ui.relay.title = String(why);
 	});
 })();

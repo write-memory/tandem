@@ -10,7 +10,11 @@ type C:\Tandem as the folder. Do not end up with C:\Tandem\Tandem.
 
 Updating to a new version, on each PC:
   1. Close Tandem Console and stop the listeners. Replacing tandem.exe while a
-     listener runs stops it without a word.
+     listener runs stops it without a word. A Claude that tries to start its
+     listener while tandem.exe is being replaced keeps trying every 30
+     seconds for 5 minutes (its instructions say so), so nothing is lost if
+     the update is quick. To be safe, tell both Claudes first: "Tandem is
+     updating. Wait until I say it is done."
   2. Unpack the new zip into C:\Tandem, replacing the files there. Secrets and
      settings are kept elsewhere and stay as they are.
   3. Open Tandem Console and start the listeners again.
@@ -25,7 +29,8 @@ Exit codes of tandem.exe:
   6  the relay refused this PC's secret
   7  send: refused because a message for you is unread. Read it, then send
      again if it still needs sending
-  8  send --reply-to, close: that id cannot be answered or closed
+  8  send --reply-to, close, status <id>: that id cannot be answered, closed
+     or found
 
 Nothing here works until the relay is deployed, each PC has its secret, and
 the relay has the matching fingerprints. The steps are in the README:

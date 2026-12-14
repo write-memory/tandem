@@ -47,12 +47,12 @@ async function openPage(b = bridge) {
 	await page.addInitScript(watchHeights);
 	// Most tests close a listener and expect the lamp to go out at once; the
 	// one that checks the steady lamp through a handover sets this itself.
-	await page.addInitScript(() => (window.__tandemSteadyMs = 0));
+	await page.addInitScript(() => ((window.__tandemSteadyMs = 0), (window.__tandemDotsMs = 0)));
 	await page.addInitScript(fakeTauri, b.bridgeUrl);
 	await page.goto(b.url);
 	return page;
 }
-const connected = (page) => page.waitForFunction(() => document.getElementById("relay-status").textContent === "Relay connected");
+const connected = (page) => page.waitForFunction(() => document.getElementById("relay-status").dataset.state === "connected");
 // Case-sensitive, so "T17" cannot match a time such as "sent 17:33".
 const row = (page, text) => page.locator(".msg", { hasText: new RegExp(text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")) });
 const statusOf = (page, text) => row(page, text).locator(".status").textContent();
@@ -176,7 +176,7 @@ await test("Edit: the edited text is what gets delivered, and the original stays
 	eq(await page.textContent("#send"), "Send", "compose back to normal");
 	eq(await page.inputValue("#draft"), "", "draft cleared");
 	eq(await boxHeight(), 56, "the box is back to two lines");
-	eq((await visibleActs(page, "T5 shortened")).join(","), "Open", "Open is offered on an edited row");
+	eq((await visibleActs(page, "T5 shortened")).join(","), "Show all", "Show all is offered on an edited row");
 	await row(page, "T5 shortened").locator(".act-open").click();
 	const reader = await page.textContent("#reader-body");
 	assert(reader.includes("T5 shortened by Sam") && reader.includes("T5 line two of the original"), "reader shows both versions");
@@ -194,7 +194,7 @@ await test("Edit to something much longer: still delivered in full, row is clipp
 	eq(got[0].text, long, "delivered text");
 	await waitStatus(page, "T6 edited", "received, edited");
 	assert(await row(page, "T6 edited").evaluate((r) => r.classList.contains("clipped")), "row is clipped");
-	eq((await visibleActs(page, "T6 edited")).join(","), "Open", "Open visible");
+	eq((await visibleActs(page, "T6 edited")).join(","), "Show all", "Show all visible");
 });
 
 await test("Cancel leaves an edit without sending anything", async () => {
@@ -404,14 +404,15 @@ await test("a Claude's session, subject and reply wanted show on its row, and an
 	await waitStatus(page, "T23 can you run", "received");
 	const head = row(page, "T23 can you run").locator(".from");
 	eq(await head.locator(".sess").textContent(), "api work", "the session beside the name");
-	eq(await head.locator(".subj").textContent(), "deploy plan", "the subject");
+	assert(/^deploy plan[0-9a-f]{8}$/.test(await head.locator(".subj").textContent()), "the subject");
+	assert(/^[0-9a-f]{8}$/.test(await head.locator(".subj-id").textContent()), "with its short id");
 	eq(await head.locator(".want").textContent(), "reply wanted", "it wants an answer");
 	const before = await row(page, "T23 can you run").evaluate((r) => r.offsetHeight);
 	await say("claude-b", "T23 it loads", { reply_to: q.id, close: true });
 	await listenerA.take();
 	await page.waitForFunction(() => [...document.querySelectorAll(".msg")].some((r) => r.querySelector(".text").textContent.startsWith("T23 can you run") && r.querySelector(".want").textContent === "subject closed"));
 	eq(await row(page, "T23 it loads").locator(".want").textContent(), "closes the subject", "the closing reply says so");
-	eq(await row(page, "T23 it loads").locator(".subj").textContent(), "deploy plan", "and keeps the subject");
+	assert((await row(page, "T23 it loads").locator(".subj").textContent()).startsWith("deploy plan"), "and keeps the subject");
 	eq(await row(page, "T23 can you run").evaluate((r) => r.offsetHeight), before, "the row kept its height");
 	await shot(page, "ui-23-subjects");
 	await page.click("#switch");
@@ -476,6 +477,21 @@ await test("after a delivery the lamp stays lit while the listener is started ag
 	await page.waitForSelector(".end-b.listening");
 });
 
+await test("a Claude's message waits until its dots have shown long enough, then appears with its real time", async () => {
+	await page.evaluate(() => (window.__tandemDotsMs = 1500));
+	const t0 = Date.now();
+	await say("claude-b", "T26 no dots before this");
+	await page.waitForSelector(".end-b .typing:not([hidden])", { timeout: 1000 });
+	eq(await row(page, "T26 no dots").count(), 0, "the message is not shown while the dots show");
+	eq(await page.locator(".end-a .typing:not([hidden])").count(), 0, "and the Claude it went to shows no dots yet");
+	await row(page, "T26 no dots").waitFor();
+	assert(Date.now() - t0 >= 1300, `it appeared after the dots had shown: ${Date.now() - t0} ms`);
+	await page.waitForSelector(".end-b .typing[hidden]", { state: "attached" });
+	await page.evaluate(() => (window.__tandemDotsMs = 0));
+	await row(page, "T26 no dots").locator(".act-discard").click();
+	await waitStatus(page, "T26 no dots", "discarded");
+});
+
 await test("a long message is clipped in the list and readable in full with Open", async () => {
 	const long = Array.from({ length: 40 }, (_, i) => `T16 line ${i + 1}`).join("\n");
 	await say("claude-a", long);
@@ -486,6 +502,18 @@ await test("a long message is clipped in the list and readable in full with Open
 	await page.keyboard.press("Escape");
 	await row(page, "T16 line 1").locator(".act-discard").click();
 	await waitStatus(page, "T16 line 1", "discarded");
+});
+
+await test("empty lines are left out of the short view, so a long message never looks complete", async () => {
+	await say("claude-a", "T16c first\n\n\nsecond\n\nthird\n\nfourth");
+	await row(page, "T16c first").waitFor();
+	eq(await row(page, "T16c first").locator(".text").textContent(), "T16c first\nsecond\nthird\nfourth", "no empty lines in the list");
+	eq(await row(page, "T16c first").evaluate((r) => r.classList.contains("clipped")), true, "four lines of text are clipped");
+	await row(page, "T16c first").locator(".act-open").click();
+	assert((await page.textContent("#reader-body")).includes("T16c first\n\n\nsecond"), "Show all has the text as sent");
+	await page.keyboard.press("Escape");
+	await row(page, "T16c first").locator(".act-discard").click();
+	await waitStatus(page, "T16c first", "discarded");
 });
 
 await test("blocks stop at three lines: three fit, four are clipped, and a click on the text opens it", async () => {
@@ -516,23 +544,43 @@ await test("message text is shown as text, never run as markup", async () => {
 	await waitStatus(page, "T17", "discarded");
 });
 
+await test("Export sits beside Add image, and the relay lamp keeps its own place in the strip at any width", async () => {
+	for (const width of [1400, 1180, 960]) {
+		await page.setViewportSize({ width, height: 800 });
+		const box = await page.evaluate(() => {
+			const r = (id) => document.getElementById(id).getBoundingClientRect();
+			return { exp: r("export-open"), add: r("add-image"), relay: r("relay-status"), held: r("held-text"), strip: document.querySelector(".strip").getBoundingClientRect(), win: window.innerWidth };
+		});
+		assert(box.exp.width < 110, `${width}: Export is a small button: ${box.exp.width}px`);
+		assert(Math.abs(box.exp.top - box.add.top) < 6, `${width}: on the Add image line`);
+		assert(box.relay.top >= box.strip.top && box.relay.bottom <= box.strip.bottom + 1, `${width}: the lamp is inside the strip`);
+		assert(box.relay.right <= box.win && box.relay.left >= box.held.right, `${width}: right of the held line, inside the window`);
+	}
+	await page.setViewportSize({ width: 1180, height: 800 });
+	eq(await page.locator("#relay-status.ok").count(), 1, "the lamp is green while connected");
+	eq((await page.textContent("#relay-word")).trim(), "Relay", "with one short word");
+});
+
 await test("nothing overflows the window sideways", async () => {
 	const wide = await page.evaluate(() => [document.documentElement.scrollWidth, window.innerWidth, document.getElementById("log").scrollWidth, document.getElementById("log").clientWidth]);
 	assert(wide[0] <= wide[1], `page ${wide[0]} <= window ${wide[1]}`);
 	assert(wide[2] <= wide[3], `log ${wide[2]} <= ${wide[3]}`);
 });
 
-await test("a short drop puts the switch back on and says so; a long one leaves it off, and the lines stay", async () => {
+await test("a short drop puts the switch back on with no line in the log, only the relay lamp; a long one leaves it off and says so", async () => {
 	if ((await page.getAttribute("#switch", "aria-checked")) !== "true") {
 		await page.click("#switch");
 		await page.waitForSelector(".channel.open");
 	}
+	const notesBefore = await page.locator(".switch-note").count();
 	bridge.drop(0);
-	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.includes("went off")));
+	await page.waitForSelector("#relay-status.wait");
 	await connected(page);
 	await page.waitForSelector(".channel.open");
-	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.includes("back on")));
 	eq(await page.getAttribute("#switch", "aria-checked"), "true", "the switch is on again");
+	eq(await page.locator(".switch-note").count(), notesBefore, "a short drop leaves no line in the log");
+	assert(/The last drop was at \d\d:\d\d:\d\d, back \d+ s later\./.test(await page.getAttribute("#relay-status", "title")), "the lamp's tooltip says when");
+	eq(await page.locator("#relay-status.ok").count(), 1, "and the lamp is green again");
 	const r = await say("claude-a", "T26 after the short drop");
 	eq(r.state, "queued", "a message after the drop goes straight through");
 	eq((await listenerB.take())[0].text, "T26 after the short drop", "and is delivered");
@@ -540,11 +588,12 @@ await test("a short drop puts the switch back on and says so; a long one leaves 
 	// Longer than the restore window, which this page shortens to 1 s.
 	await page.evaluate(() => (window.__tandemRestoreMs = 1000));
 	bridge.drop(2500);
+	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.includes("has not reconnected for a minute")), null, { timeout: 15000 });
 	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.includes("stays off")), null, { timeout: 15000 });
 	await connected(page);
 	eq(await page.getAttribute("#switch", "aria-checked"), "false", "the switch stays off");
 	const lines = await page.locator(".switch-note").allTextContents();
-	eq(lines.filter((t) => /went off|back on|stays off/.test(t)).length, 4, "every line about the drops is still in the log after two reconnects");
+	eq(lines.filter((t) => /went off|stays off/.test(t)).length, 2, "the long drop has its two lines, and they stay in the log");
 	assert(lines.some((t) => t.startsWith("You turned the switch off")), "turning it off by hand is in the log too");
 	await page.evaluate(() => delete window.__tandemRestoreMs);
 	await page.click("#switch");
@@ -728,7 +777,7 @@ await test("a console kept under a passphrase asks for it, and opens only with t
 	const p4 = await openPage(b4);
 	await p4.waitForSelector("#blocker:not([hidden])");
 	eq(await p4.textContent("#blocker-title"), "Enter the console passphrase", "title");
-	eq(await p4.textContent("#relay-status"), "Locked", "status");
+	eq((await p4.textContent("#relay-status")).trim(), "Locked", "status");
 	eq(await p4.isVisible("#blocker-pass"), true, "a passphrase box is shown");
 	eq(await p4.getAttribute("#blocker-pass", "type"), "password", "typed characters are hidden");
 	eq(await p4.evaluate(() => document.activeElement.id), "blocker-pass", "the box has the cursor");
@@ -744,7 +793,7 @@ await test("a console kept under a passphrase asks for it, and opens only with t
 
 	await p4.fill("#blocker-pass", "correct horse battery");
 	await p4.click("#blocker-action");
-	await p4.waitForFunction(() => document.getElementById("relay-status").textContent === "Relay connected");
+	await p4.waitForFunction(() => document.getElementById("relay-status").dataset.state === "connected");
 	eq(await p4.isVisible("#blocker"), false, "unlocked");
 	eq(await p4.inputValue("#blocker-pass"), "", "the passphrase is not left in the page");
 	assert((await p4.locator(".msg").count()) > 0, "history is shown once unlocked");
@@ -792,7 +841,7 @@ await test("Export saves the whole conversation, or one subject, with receipts a
 	await page.waitForSelector("#exporter[open]");
 	const options = await page.locator("#export-what option").allTextContents();
 	assert(options[0].startsWith("Everything the relay keeps ("), `first option: ${options[0]}`);
-	assert(options.some((o) => o.startsWith('Subject "export check" (')), "each subject can be chosen");
+	assert(options.some((o) => /^Subject "export check" · [0-9a-z-]+ \(1\)$/.test(o)), `each subject can be chosen, with its id: ${options.join(" | ")}`);
 	await page.click("#export-save");
 	await page.waitForFunction(() => document.getElementById("export-done").textContent.startsWith("Saved: "));
 	const all = bridge.state.exports.at(-1);
@@ -802,12 +851,13 @@ await test("Export saves the whole conversation, or one subject, with receipts a
 	assert(/received by claude-b \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(all.text), "when each Claude received it");
 	assert(all.text.includes(`text sha256 ${sha("T40 export me")}`), "the same checksum the Claudes see");
 	assert(/claude-b started working on what it was handed/.test(all.text), "working moments this window saw");
-	await page.selectOption("#export-what", 's:export check');
+	const pick = await page.evaluate(() => [...document.querySelectorAll("#export-what option")].find((o) => o.textContent.startsWith('Subject "export check"')).value);
+	await page.selectOption("#export-what", pick);
 	await page.click("#export-save");
 	await page.waitForFunction((n) => document.getElementById("export-done").textContent.startsWith("Saved: ") && true, bridge.state.exports.length);
 	await sleep(300);
 	const one = bridge.state.exports.at(-1);
-	assert(one.text.startsWith('# Tandem conversation: subject "export check"'), "one subject");
+	assert(one.text.startsWith('# Tandem conversation: subject "export check" (subject '), "one subject, with its id");
 	assert(!one.text.includes("T40 handed"), "only that subject");
 	assert(one.text.includes("- reply wanted"), "with what the message wants");
 	await page.click("#export-close");

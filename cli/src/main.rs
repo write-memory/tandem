@@ -68,7 +68,7 @@ const EXIT_CODES: &str = "Exit codes:
   5  send: the relay refused the message (the line before it says why)
   6  the relay refused this PC's secret
   7  send: refused because a message for you is unread. Read it, then send again if it still needs sending
-  8  send --reply-to, close: that id cannot be answered or closed (not received, or already answered)";
+  8  send --reply-to, close, status <id>: that id cannot be answered, closed or found (not received, or already answered)";
 
 /// What a session name is, for the help.
 #[derive(Parser)]
@@ -100,12 +100,14 @@ enum Command {
     },
     /// Print a client's fingerprint again
     Fingerprint {
+        /// console, or one of the two Claudes. Default: TANDEM_CLIENT, else the name saved by tandem init
         #[arg(long = "as", value_name = "CLIENT")]
         client: Option<String>,
     },
     /// Wait for messages for this Claude, print them and exit
     #[command(after_help = EXIT_CODES)]
     Listen {
+        /// Which Claude this is (one of the two names in the relay's TANDEM_CLAUDES). Default: TANDEM_CLIENT, else the name saved by tandem init
         #[arg(long = "as", value_name = "CLIENT")]
         client: Option<String>,
         /// Which session of this Claude is listening (see send --session)
@@ -121,6 +123,7 @@ enum Command {
     /// Send one message, at most 16,000 characters. Text comes from --file, standard input, or the arguments
     #[command(after_help = SEND_NOTES)]
     Send {
+        /// Which Claude this is (one of the two names in the relay's TANDEM_CLAUDES). Default: TANDEM_CLIENT, else the name saved by tandem init
         #[arg(long = "as", value_name = "CLIENT")]
         client: Option<String>,
         /// The id of the message this one answers. Each message can be answered once
@@ -159,8 +162,10 @@ enum Command {
     /// End the subject a message belongs to, without sending anything. A question asked in it later with --reply-wanted opens it again
     #[command(after_help = EXIT_CODES)]
     Close {
+        /// Which Claude this is (one of the two names in the relay's TANDEM_CLAUDES). Default: TANDEM_CLIENT, else the name saved by tandem init
         #[arg(long = "as", value_name = "CLIENT")]
         client: Option<String>,
+        /// Which session of this Claude this is (see send --session). Default: TANDEM_SESSION, else the start of CLAUDE_CODE_SESSION_ID
         #[arg(long, value_name = "NAME")]
         session: Option<String>,
         /// A message you sent or received in that subject
@@ -169,8 +174,10 @@ enum Command {
     /// Show three dots beside your name in the console while you write a message. Run it just before you start writing; sending clears it. It lasts 3 minutes; run it again if you need longer
     #[command(after_help = EXIT_CODES)]
     Typing {
+        /// Which Claude this is (one of the two names in the relay's TANDEM_CLAUDES). Default: TANDEM_CLIENT, else the name saved by tandem init
         #[arg(long = "as", value_name = "CLIENT")]
         client: Option<String>,
+        /// Which session of this Claude this is (see send --session). Default: TANDEM_SESSION, else the start of CLAUDE_CODE_SESSION_ID
         #[arg(long, value_name = "NAME")]
         session: Option<String>,
         /// Take the dots away without sending anything, when you decide not to write after all
@@ -180,14 +187,17 @@ enum Command {
     /// Tell the console this Claude's turn has ended, so its three dots go. Meant for a Claude Code Stop hook; see the README
     #[command(after_help = EXIT_CODES)]
     Idle {
+        /// Which Claude this is (one of the two names in the relay's TANDEM_CLAUDES). Default: TANDEM_CLIENT, else the name saved by tandem init
         #[arg(long = "as", value_name = "CLIENT")]
         client: Option<String>,
+        /// Which session of this Claude this is (see send --session). Default: TANDEM_SESSION, else the start of CLAUDE_CODE_SESSION_ID
         #[arg(long, value_name = "NAME")]
         session: Option<String>,
     },
     /// Check the relay and see who is listening and what waits for an answer. With a message id: what became of that message
     #[command(after_help = EXIT_CODES)]
     Status {
+        /// console, or one of the two Claudes. Default: TANDEM_CLIENT, else the name saved by tandem init
         #[arg(long = "as", value_name = "CLIENT")]
         client: Option<String>,
         /// A message id
@@ -310,6 +320,15 @@ fn clean(text: &str) -> String {
 /// so it can never pass for a [tandem] line of its own.
 fn quoted(subject: &str) -> String {
     format!("\"{}\"", one_line(subject).replace('"', "'"))
+}
+
+/// A subject with the id of the message it started with, so two subjects
+/// with the same name can be told apart.
+fn subject_line(subject: &str, thread: &Value) -> String {
+    match thread.as_str() {
+        Some(id) => format!("{} (subject {})", quoted(subject), one_line(id)),
+        None => quoted(subject),
+    }
 }
 
 fn one_line(text: &str) -> String {
@@ -671,6 +690,14 @@ async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>, f
                             "[tandem] messages for {client}. Each header says who sent the message. The relay writes that line, and no message text can change it."
                         );
                     }
+                    for c in value["closed_by_peer"].as_array().cloned().unwrap_or_default() {
+                        let by = one_line(c["by"].as_str().unwrap_or("the other Claude"));
+                        let what = match c["subject"].as_str() {
+                            Some(subject) => format!("the subject {}", subject_line(subject, &c["thread"])),
+                            None => format!("the subject that starts with message {}", one_line(c["thread"].as_str().unwrap_or("?"))),
+                        };
+                        println!("\n[tandem] {by} closed {what} at {}. Nothing in it waits for an answer any more.", local_time(c["at"].as_i64().unwrap_or(0)));
+                    }
                     print!("{}", render(&operator, &messages, full));
                     let _ = std::io::stdout().flush();
                     printed += messages.len() as u64;
@@ -731,7 +758,7 @@ fn render(operator: &str, messages: &[Value], full: bool) -> String {
         let text = clean(m["text"].as_str().unwrap_or(""));
         out.push_str(&format!("\n[tandem] message {id} from {from}{facts}\n"));
         if let Some(subject) = m["subject"].as_str() {
-            out.push_str(&format!("[tandem] subject: {}\n", quoted(subject)));
+            out.push_str(&format!("[tandem] subject: {}\n", subject_line(subject, &m["thread"])));
         }
         if m["image"].is_object() {
             out.push_str(&format!("[tandem] {}\n", save_image(&id, &m["image"], operator)));
@@ -803,6 +830,7 @@ struct Outgoing {
 }
 
 async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<String>) -> Result<i32> {
+    let from_file = file.is_some();
     let text = if let Some(path) = file {
         let bytes = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
         String::from_utf8_lossy(&bytes).into_owned()
@@ -815,10 +843,12 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
     } else {
         String::new()
     };
-    let raw_len = text.len();
-    let had_crlf = text.contains("\r\n");
+    let raw = text.clone();
     let text = text.trim_start_matches('\u{FEFF}').replace("\r\n", "\n").trim().to_string();
-    let changed = had_crlf || text.len() != raw_len;
+    // Worth a note only when a checksum of the file would differ for more
+    // than its last line end: a file of the text plus one LF hashes the same
+    // way most tools are used to.
+    let changed = from_file && raw != text && raw != format!("{text}\n");
     if text.is_empty() {
         bail!("nothing to send. Usage: tandem send --as {client} --file <path>");
     }
@@ -944,7 +974,7 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
         }
         let mut about = Vec::new();
         if let Some(subject) = reply["subject"].as_str() {
-            about.push(format!("subject: {}", quoted(subject)));
+            about.push(format!("subject: {}", subject_line(subject, &reply["thread"])));
         }
         if let Some(session) = reply["session"].as_str() {
             about.push(format!("session: {}", one_line(session)));
@@ -1094,7 +1124,12 @@ async fn typing(client: &str, session: Option<String>, stop: bool) -> Result<i32
         return Ok(0);
     }
     if stop {
-        println!("[tandem] the console no longer shows {client} writing.");
+        match answer["had"].as_str() {
+            Some("working") => println!("[tandem] the console no longer shows {client} working."),
+            Some(_) => println!("[tandem] the console no longer shows {client} writing."),
+            None if answer.get("had").is_some() => println!("[tandem] the console showed no dots for {client}. Nothing changed."),
+            None => println!("[tandem] the console no longer shows {client} writing."),
+        }
     } else {
         let minutes = answer["minutes"].as_u64().unwrap_or(3);
         println!("[tandem] the console shows {client} writing for {minutes} minutes, or until you send. Run tandem typing again if you need longer, or tandem typing --stop if you decide not to write.");
@@ -1153,8 +1188,28 @@ fn stop_words(p: &Value) -> &'static str {
 
 /// This Claude's own listener.
 fn own_listener(p: &Value, now: i64) -> String {
+    let dots = match (p["writing_until"].as_i64(), p["writing_kind"].as_str()) {
+        (Some(until), kind) if until > now => format!(
+            ". The console shows dots beside your name ({}) until {}",
+            if kind == Some("working") { "working on what you were handed" } else { "writing" },
+            local_time(until)
+        ),
+        _ => String::new(),
+    };
+    own_listener_alone(p, now) + &dots
+}
+
+fn own_listener_alone(p: &Value, now: i64) -> String {
     if p["listening"].as_bool().unwrap_or(false) {
-        return "your listener is running".to_string();
+        let session = match p["session"].as_str().filter(|s| is_session(s)) {
+            Some(name) => format!(" (session {name})"),
+            None => String::new(),
+        };
+        let since = match p["since"].as_i64() {
+            Some(at) if now > 0 => format!(", since {} ({})", local_time(at), ago(now - at)),
+            _ => String::new(),
+        };
+        return format!("your listener is running{session}{since}");
     }
     let last = match p["stopped_at"].as_i64() {
         Some(at) if now > 0 => format!(". It last ran until {} ({}){}", local_time(at), ago(now - at), stop_words(p)),
@@ -1274,7 +1329,7 @@ fn print_open(label: &str, list: &Value, operator: &str, on_you: bool) {
             line.push_str(", not delivered yet");
         }
         if let Some(subject) = m["subject"].as_str() {
-            line.push_str(&format!(", subject: {}", quoted(subject)));
+            line.push_str(&format!(", subject: {}", subject_line(subject, &m["thread"])));
         }
         println!("{:<16} {line}", if i == 0 { label } else { "" });
     }
@@ -1315,8 +1370,8 @@ async fn receipt(client: &str, id: &str) -> Result<i32> {
         bail!("the relay did not answer");
     };
     if !r["found"].as_bool().unwrap_or(false) {
-        println!("[tandem] no message {} that {client} sent or has received.", one_line(id.trim()));
-        return Ok(EXIT_ERROR);
+        println!("[tandem] no message {} that {client} sent or has received, and no ask by either Claude.", one_line(id.trim()));
+        return Ok(EXIT_BAD_REPLY);
     }
 
     let operator = operator_in(&r);
@@ -1339,8 +1394,11 @@ async fn receipt(client: &str, id: &str) -> Result<i32> {
     }
     let closed = r["closed"].as_bool().unwrap_or(false);
     let subject = match r["subject"].as_str() {
-        Some(subject) => quoted(subject),
-        None => "none given".to_string(),
+        Some(subject) => subject_line(subject, &r["thread"]),
+        None => match r["thread"].as_str() {
+            Some(thread) => format!("none given (subject {})", one_line(thread)),
+            None => "none given".to_string(),
+        },
     };
     println!(
         "subject      {subject}, {}",
@@ -1397,8 +1455,13 @@ async fn receipt(client: &str, id: &str) -> Result<i32> {
     if !replies.is_empty() {
         println!("replies      {}", replies.join(", "));
     }
-    if !closed && r["reply_wanted"].as_bool().unwrap_or(false) {
-        println!("reply wanted {}", if replies.is_empty() { "yes, not answered yet" } else { "yes, answered" });
+    if r["reply_wanted"].as_bool().unwrap_or(false) {
+        let how = match (replies.is_empty(), closed) {
+            (false, _) => "yes, answered",
+            (true, false) => "yes, not answered yet",
+            (true, true) => "yes, not answered: the subject was closed first",
+        };
+        println!("reply wanted {how}");
     }
     println!("text sha256  {}", one_line(r["sha256"].as_str().unwrap_or("")));
     Ok(0)
