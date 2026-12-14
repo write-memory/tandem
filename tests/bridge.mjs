@@ -169,6 +169,10 @@ export async function startBridge({ port, relay, secret, pref = null, passphrase
 				state.pref = Math.max(1, Math.min(60, args.perMinute));
 				return reply(null);
 			}
+			if (cmd === "save_export") {
+				state.exports = [...(state.exports || []), { name: args.name, text: args.text }];
+				return reply(`C:\\Users\\test\\Downloads\\${args.name}`);
+			}
 			if (cmd === "relay_send") {
 				if (!ALLOWED.has(args.message?.type)) return fail(`"${args.message?.type}" is not something the console sends`);
 				if (!link || link.readyState !== 1) return fail("not connected to the relay");

@@ -177,6 +177,14 @@ enum Command {
         #[arg(long)]
         stop: bool,
     },
+    /// Tell the console this Claude's turn has ended, so its three dots go. Meant for a Claude Code Stop hook; see the README
+    #[command(after_help = EXIT_CODES)]
+    Idle {
+        #[arg(long = "as", value_name = "CLIENT")]
+        client: Option<String>,
+        #[arg(long, value_name = "NAME")]
+        session: Option<String>,
+    },
     /// Check the relay and see who is listening and what waits for an answer. With a message id: what became of that message
     #[command(after_help = EXIT_CODES)]
     Status {
@@ -231,6 +239,7 @@ async fn run(command: Command) -> Result<i32> {
         }
         Command::Close { client, session, id } => close(&claude(client)?, session_name(session)?, &id).await,
         Command::Typing { client, session, stop } => typing(&claude(client)?, session_name(session)?, stop).await,
+        Command::Idle { client, session } => typing(&claude(client)?, session_name(session)?, true).await,
         Command::Status { client, id: None } => status(&any_client(client)?).await,
         Command::Status { client, id: Some(id) } => receipt(&claude(client)?, &id).await,
     }

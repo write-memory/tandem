@@ -65,6 +65,7 @@
 				<button class="ghost" id="discard-all" type="button" hidden>Discard all</button>
 			</div>
 			<div class="toast" id="toast" role="status" aria-live="polite"></div>
+			<button class="ghost export-open" id="export-open" type="button" title="Save or copy the conversation as a Markdown file">Export</button>
 			<div class="relay" id="relay-status">Connecting to the relay</div>
 		</div>
 
@@ -117,6 +118,22 @@
 			<button class="ghost" id="reader-close" type="button">Close</button>
 		</header>
 		<div class="reader-body" id="reader-body"></div>
+	</dialog>
+
+	<dialog class="reader exporter" id="exporter" aria-labelledby="export-title">
+		<header>
+			<h2 id="export-title">Export the conversation</h2>
+			<button class="ghost" id="export-close" type="button">Close</button>
+		</header>
+		<div class="reader-body">
+			<label class="export-row">What <select id="export-what"></select></label>
+			<p class="img-note" id="export-about"></p>
+			<div class="export-actions">
+				<button id="export-save" type="button">Save to Downloads</button>
+				<button class="ghost" id="export-copy" type="button">Copy</button>
+				<span id="export-done" class="img-note"></span>
+			</div>
+		</div>
 	</dialog>
 
 	<script src="app.js"></script>

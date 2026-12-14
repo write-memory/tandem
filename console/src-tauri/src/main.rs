@@ -126,6 +126,28 @@ async fn unlock(link: State<'_, Link>, passphrase: String) -> Result<(), String>
     }
 }
 
+/// Save an exported conversation in the user's Downloads folder (or Tandem's
+/// own folder if there is none) and return where it went. The page picks the
+/// text; only the file name's last part comes from it, so nothing can be
+/// written outside that folder.
+#[tauri::command]
+fn save_export(name: String, text: String) -> Result<String, String> {
+    let safe: String = name.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')).take(80).collect();
+    let safe = if safe.ends_with(".md") && !safe.starts_with('.') { safe } else { "tandem-conversation.md".to_string() };
+    let downloads = std::env::var_os("USERPROFILE").map(|home| std::path::PathBuf::from(home).join("Downloads")).filter(|d| d.is_dir());
+    let dir = match downloads {
+        Some(dir) => dir,
+        None => {
+            let dir = config::dir().map_err(|e| format!("{e:#}"))?.join("exports");
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            dir
+        }
+    };
+    let path = dir.join(safe);
+    std::fs::write(&path, text).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
 /// Remember the per-minute cap between runs.
 #[tauri::command]
 fn save_rate(per_minute: u32) -> Result<(), String> {
@@ -256,7 +278,7 @@ async fn pump(app: &AppHandle, link: &Link, socket: &mut Socket, rx: &mut mpsc::
 fn main() {
     tauri::Builder::default()
         .manage(Link::default())
-        .invoke_handler(tauri::generate_handler![start, retry, unlock, relay_send, save_rate])
+        .invoke_handler(tauri::generate_handler![start, retry, unlock, relay_send, save_rate, save_export])
         .on_window_event(|window, event| {
             // One window. Closing it ends the process, and with it the relay
             // connection, so the relay stops forwarding at once.

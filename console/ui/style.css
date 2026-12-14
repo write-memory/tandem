@@ -235,9 +235,7 @@ button:not(:disabled) { cursor: pointer; }
 .sub.listening .presence { color: var(--paper); font-weight: 560; }
 /* Between messages: its listener handed over a message a moment ago and has
  * not started again yet. The lamp keeps its color as a ring. */
-.sub.between .presence { color: var(--ash); }
-.end-a.between .lamp { border-color: var(--first); }
-.end-b.between .lamp { border-color: var(--second); }
+
 .sub .count { font-stretch: 94%; font-variant-numeric: tabular-nums; color: var(--ash); }
 .sub .bar { flex: none; width: 44px; height: 4px; border-radius: 2px; background: var(--line); overflow: hidden; }
 .sub .bar i { display: block; height: 100%; width: 0; border-radius: 2px; transition: width .25s, background-color .25s; }
@@ -620,3 +618,13 @@ textarea:disabled { opacity: .5; }
 @media (prefers-reduced-motion: reduce) {
 	* { transition-duration: 0s !important; }
 }
+
+/* ------------------------------------------------------------- export ---- */
+
+.strip .export-open { flex: none; height: 24px; padding: 0 12px; border-radius: 12px; font-size: 12.5px; margin-right: 12px; }
+.exporter { width: min(560px, 88vw); }
+.export-row { display: flex; align-items: center; gap: 10px; font-size: 13px; }
+.export-row select { flex: 1; min-width: 0; height: 30px; border-radius: 8px; background: var(--frame); color: var(--paper); border: 1px solid var(--edge); padding: 0 8px; font: inherit; }
+.export-actions { display: flex; align-items: center; gap: 10px; margin-top: 14px; }
+.export-actions button { height: 30px; padding: 0 16px; border-radius: 15px; }
+.export-actions #export-done { margin: 0; }
