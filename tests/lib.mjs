@@ -222,15 +222,6 @@ export function relayWithoutStamp() {
 	});
 }
 
-/** A copy of the relay whose dots run out after `ms`, so a test can watch them run out. */
-export function relayWithShortDots(ms) {
-	return relayCopy("tandem-short-dots-", (source) => {
-		const out = source.replace("const WRITING_MS = 3 * 60_000;", `const WRITING_MS = ${ms};`).replace("const WORKING_MS = 5 * 60_000;", `const WORKING_MS = ${ms};`);
-		eq((out.match(new RegExp(`_MS = ${ms};`, "g")) || []).length, 2, "both kinds of dots are shortened");
-		return out;
-	});
-}
-
 /** A copy of the relay in a folder of its own, with its source changed by `edit`. Remove the folder when done. */
 function relayCopy(prefix, edit) {
 	const dir = mkdtempSync(path.join(tmpdir(), prefix));

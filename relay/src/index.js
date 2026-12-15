@@ -45,6 +45,8 @@
 //   TANDEM_OPERATOR   what the Claudes and the console call the operator ("Operator")
 //   TANDEM_ACK_HOLD_S the longest a message waits for acknowledgements, in
 //                     seconds (60); 0 lets everything through at once
+//   TANDEM_DOTS_S     the longest a Claude's dots stay up with nothing more
+//                     from it, in seconds (30; 1 to 600)
 //   TANDEM_KEY_<NAME> SHA-256 fingerprint(s) of that client's secret, one per
 //                     client: TANDEM_KEY_CONSOLE, TANDEM_KEY_CLAUDE_A, ...
 
@@ -87,14 +89,16 @@ const LISTENER_LEASE_MS = 100_000; // listeners ping every 25 s
 // long after a delivery, a Claude with no listener counts as between messages
 // rather than away.
 const BETWEEN_MS = 120_000;
-// How long the console shows a Claude writing after it says so with
-// tandem typing. It ends sooner when the Claude sends something or says it
-// stopped, and it is renewed when the Claude says so again.
-const WRITING_MS = 3 * 60_000;
-// How long the console shows a Claude working after its listener handed it a
-// message, unless it sends something or its turn ends first (tandem idle, run
-// by a Claude Code Stop hook).
-const WORKING_MS = 5 * 60_000;
+// The console's three dots, like a chat app's typing dots, are short-lived.
+// They go up when a Claude is handed a message, acknowledges one (tandem ack)
+// or says it is writing (tandem typing), and go when it sends something or its
+// turn ends (tandem idle). With nothing more from it, they go by themselves
+// after TANDEM_DOTS_S seconds, counted from the last of those, so a Claude
+// that went quiet never shows as typing for minutes. Each of them starts the
+// count again.
+const DOTS_DEFAULT_S = 30;
+const DOTS_MIN_S = 1;
+const DOTS_MAX_S = 600;
 // Stamped on every connection this code accepts. Cloudflare keeps sleeping
 // connections open across a code update, so a room can wake up holding
 // connections that an earlier version accepted. Those are closed once, their
@@ -134,6 +138,14 @@ function readAckHold(env) {
 	const raw = String(env.TANDEM_ACK_HOLD_S ?? "").trim();
 	const n = raw === "" ? NaN : Number(raw);
 	const seconds = Number.isFinite(n) ? Math.min(ACK_HOLD_MAX_S, Math.max(0, n)) : ACK_HOLD_DEFAULT_S;
+	return Math.round(seconds * 1000);
+}
+
+/** TANDEM_DOTS_S in milliseconds: seconds from DOTS_MIN_S to DOTS_MAX_S, else the default. */
+function readDots(env) {
+	const raw = String(env.TANDEM_DOTS_S ?? "").trim();
+	const n = raw === "" ? NaN : Number(raw);
+	const seconds = Number.isFinite(n) ? Math.min(DOTS_MAX_S, Math.max(DOTS_MIN_S, n)) : DOTS_DEFAULT_S;
 	return Math.round(seconds * 1000);
 }
 
@@ -214,6 +226,7 @@ export class TandemRoom extends DurableObject {
 		this.claudes = names.claudes || DEFAULT_CLAUDES;
 		this.operatorName = names.operator || DEFAULT_OPERATOR_NAME;
 		this.ackHoldMs = readAckHold(env);
+		this.dotsMs = readDots(env);
 		// original: the text before the operator edited it, else NULL.
 		// state: held, delivered or discarded; or waiting, for a Claude's message
 		// that waits for acknowledgements (see the top). A waiting message is
@@ -412,7 +425,7 @@ export class TandemRoom extends DurableObject {
 				presence: this.presence(),
 				history: this.history(),
 				waiting,
-				limits: { text_max: TEXT_MAX, backlog_max: BACKLOG_MAX, rate_ceiling: RATE_CEILING, history_max: HISTORY_MAX, image_max: IMAGE_MAX, ack_hold_s: this.ackHoldMs / 1000 },
+				limits: { text_max: TEXT_MAX, backlog_max: BACKLOG_MAX, rate_ceiling: RATE_CEILING, history_max: HISTORY_MAX, image_max: IMAGE_MAX, ack_hold_s: this.ackHoldMs / 1000, dots_s: this.dotsMs / 1000 },
 			});
 			// The operator's own messages, and ones released by hand, do not wait for the switch.
 			for (const claude of this.claudes) this.flush(claude);
@@ -663,8 +676,8 @@ export class TandemRoom extends DurableObject {
 	 * tandem idle, so its status can show whether its turn-end hook runs.
 	 * dots_cleared_by is 'sent' (it sent a message), 'idle' (tandem idle: its
 	 * turn ended), 'typing' (tandem typing --stop), 'stop' (one of those two
-	 * from a tandem too old to say which) or 'expired' (WRITING_MS or
-	 * WORKING_MS ran out). Dots that ran out are only stored once something
+	 * from a tandem too old to say which) or 'expired' (TANDEM_DOTS_S passed
+	 * with nothing more from it). Dots that ran out are only stored once something
 	 * else happens, so until then they are read from the writing table.
 	 */
 	clearedOf(claude, now = Date.now()) {
@@ -1112,10 +1125,10 @@ export class TandemRoom extends DurableObject {
 			att.handed = true;
 			ws.serializeAttachment(att);
 			// Its Claude now works on what it was given: show that until it
-			// answers, ends its turn, or WORKING_MS pass.
+			// answers or ends its turn, for TANDEM_DOTS_S at most.
 			const now = Date.now();
 			const current = this.writingOf(att.client, now);
-			if (current.writing_kind !== "writing") this.busy(att.client, "working", now + WORKING_MS, now);
+			if (current.writing_kind !== "writing") this.busy(att.client, "working", now + this.dotsMs, now);
 			return;
 		}
 		return this.send(ws, { type: "error", error: "unknown_type" });
@@ -1572,7 +1585,7 @@ export class TandemRoom extends DurableObject {
 	/**
 	 * tandem typing: the Claude is writing a message. The console shows three
 	 * dots beside its name until it sends something, says it stopped, or
-	 * WRITING_MS pass. Nothing is inferred: only the Claude's own word starts them.
+	 * TANDEM_DOTS_S pass. Running it again starts that count again.
 	 */
 	claudeWriting(ws, att, msg) {
 		const now = Date.now();
@@ -1590,10 +1603,12 @@ export class TandemRoom extends DurableObject {
 			}
 			this.tellBusy();
 		} else {
-			this.busy(att.client, "writing", now + WRITING_MS, now);
+			this.busy(att.client, "writing", now + this.dotsMs, now);
 		}
 		const w = this.writingOf(att.client, now);
-		this.send(ws, { type: "writing", now, until: w.writing_until, minutes: WRITING_MS / 60_000, had: before.writing_kind });
+		// minutes is for a tandem older than 1.6.2, which reads only whole minutes.
+		const seconds = this.dotsMs / 1000;
+		this.send(ws, { type: "writing", now, until: w.writing_until, seconds, minutes: Math.max(1, Math.round(seconds / 60)), had: before.writing_kind });
 	}
 
 	/** Who is busy, for the console's three dots. Its own type, so it never reads as a switch change. */
@@ -1601,11 +1616,14 @@ export class TandemRoom extends DurableObject {
 		this.tellConsole({ type: "busy", now: Date.now(), presence: this.presence() });
 	}
 
-	/** A Claude acknowledged a message and works on: its dots stay, for WORKING_MS from now. */
+	/**
+	 * A Claude acknowledged a message and works on: its dots stay, for
+	 * TANDEM_DOTS_S from now, as writing if it had said it was writing.
+	 */
 	keepWorking(claude) {
 		const now = Date.now();
-		if (this.writingOf(claude, now).writing_kind === "writing") return;
-		this.busy(claude, "working", now + WORKING_MS, now);
+		const kind = this.writingOf(claude, now).writing_kind === "writing" ? "writing" : "working";
+		this.busy(claude, kind, now + this.dotsMs, now);
 	}
 
 	/** A Claude sent something, so whatever it was writing is done and the dots go. */
