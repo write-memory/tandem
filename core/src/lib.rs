@@ -2,6 +2,7 @@
 //! how each PC keeps its secret, and how to connect to the relay.
 
 pub mod config;
+pub mod host;
 pub mod net;
 pub mod secret;
 
