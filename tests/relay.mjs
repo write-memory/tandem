@@ -10,7 +10,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writ
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { Client, NAMES, OPERATOR_NAME, PORT, RELAY_DIR, assert, closeAll, eq, gen, group, keyVarFor, relayWithShortDots, relayWithoutStamp, report, say, secrets, sha, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
+import { Client, NAMES, OPERATOR_NAME, PORT, RELAY_DIR, assert, closeAll, eq, gen, group, keyVarFor, relayWithoutStamp, report, say, secrets, sha, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
 
 const SLOW = process.argv.includes("--slow");
 const ONLY = (process.argv.find((a) => a.startsWith("--only=")) || "").slice(7);
@@ -1064,13 +1064,15 @@ await group("J. a Claude says it is writing", (() => {
 		return answer;
 	};
 	return [
-		["the console sees writing from the Claude's own word only, and it ends on send, on stop, or in 3 minutes", async () => {
+		["the console sees writing from the Claude's own word only, and it ends on send, on stop, or in a minute", async () => {
 			const con = await Client.connect("console", "");
 			const hello = await con.next("hello");
 			eq(hello.presence["claude-a"].writing_until, null, "nobody is writing at first");
+			eq(hello.limits.dots_s, 60, "the console is told how long dots last");
 			const on = await writing("claude-a");
-			eq(on.minutes, 3, "it lasts 3 minutes");
-			assert(Math.abs(on.until - on.now - 180_000) < 50, "until is 3 minutes from now");
+			eq(on.seconds, 60, "it lasts a minute");
+			eq(on.minutes, 1, "and says so in whole minutes to an older tandem");
+			assert(Math.abs(on.until - on.now - 60_000) < 50, "until is a minute from now");
 			let st = await con.next("busy");
 			eq(st.presence["claude-a"].writing_until, on.until, "the console is told");
 			const since = st.presence["claude-a"].writing_since;
@@ -1112,7 +1114,7 @@ await group("J. a Claude says it is writing", (() => {
 					if (st.presence["claude-b"].writing_kind === "working") return st.presence["claude-b"];
 				}
 			})();
-			assert(Math.abs(working.writing_until - working.writing_since - 300_000) < 50, "for 5 minutes at most");
+			assert(Math.abs(working.writing_until - working.writing_since - 60_000) < 50, "for a minute at most");
 			const off = await writing("claude-b", true);
 			eq(off.until, null, "tandem idle ends it");
 			con.send({ type: "say", to: "claude-b", text: "J2 and this" });
@@ -1367,13 +1369,12 @@ await group("K. close notices", (() => {
 })(), { only: ONLY });
 
 {
-	// Dots that run out after 1.5 s instead of minutes.
-	const short = relayWithShortDots(1500);
+	// Dots that run out after 1.5 s instead of a minute (TANDEM_DOTS_S).
 	await group("K. dots that run out", (() => {
 		return [
 			["dots that run out count as cleared when they ran out, for writing and for working", async () => {
 				const con = await Client.connect("console", "");
-				await con.next("hello");
+				eq((await con.next("hello")).limits.dots_s, 1.5, "TANDEM_DOTS_S sets how long dots last");
 				con.send({ type: "gate", open: true });
 				await con.next("state");
 				const c = await Client.connect("claude-a", "send");
@@ -1415,9 +1416,49 @@ await group("K. close notices", (() => {
 				await b.close();
 				await con.close();
 			}],
+			["an acknowledgement keeps the dots up for another TANDEM_DOTS_S, then they run out with nothing more", async () => {
+				const con = await Client.connect("console", "");
+				await con.next("hello");
+				con.send({ type: "gate", open: true });
+				await con.next("state");
+				const b = await Client.connect("claude-b", "listen");
+				await b.next("hello");
+				con.send({ type: "say", to: "claude-b", text: "K2 a note from Sam" });
+				const got = (await b.take())[0];
+				const busyB = async (until) => {
+					for (;;) {
+						const p = (await con.next("busy")).presence["claude-b"];
+						if (until(p)) return p;
+					}
+				};
+				const handed = await busyB((p) => p.writing_kind === "working");
+				eq(handed.writing_until - handed.writing_since, 1500, "working once handed the note, for 1.5 s");
+				const look = async () => {
+					const s = await Client.connect("claude-b", "send");
+					const h = await s.next("hello");
+					await s.close();
+					return h.presence["claude-b"];
+				};
+				await sleep(700);
+				const acked = await say("claude-b", "Reading it now.", { reply_to: got.id, ack: true });
+				eq(acked.type, "accepted", "acknowledged: " + JSON.stringify(acked));
+				let p = await busyB((p) => p.writing_until > handed.writing_until);
+				eq(p.writing_kind, "working", "the acknowledgement kept them up");
+				eq(p.writing_since, handed.writing_since, "since the handover");
+				// Past the end of the handover's dots: the acknowledgement's still show.
+				await sleep(Math.max(0, handed.writing_until - Date.now() + 200));
+				p = await look();
+				eq(p.writing_kind, "working", "after the handover's would have run out");
+				await sleep(Math.max(0, p.writing_until - Date.now() + 200));
+				p = await look();
+				eq(p.writing_until, null, "with nothing more, they run out");
+				eq(p.dots_cleared_by, "expired", "they ran out");
+				eq(p.dots_cleared_kind, "working", "while it was working");
+				await b.close();
+				await con.close();
+			}],
 		];
-	})(), { only: ONLY, relay: { dir: short } });
-	rmSync(short, { recursive: true, force: true });
+	})(), { only: ONLY, relay: { vars: { TANDEM_DOTS_S: "1.5" } } });
 }
 
 await group("P. the operator pauses and resumes one Claude", (() => {
