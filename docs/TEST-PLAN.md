@@ -54,7 +54,7 @@ program on Linux (`app.mjs`).
 
 | Step | Do | Expected |
 |---|---|---|
-| 2.1 | Note to claude-b: *Ask me with --to Sam --ask whether you may create a file named tandem-test.txt in your temp folder. Do not create it until the answer arrives.* | The row is on claude-b's side and says **asks you**, with Approve, Decline and Reply. The strip says **1 ask for you**. claude-b waits and says nothing in its chat. |
+| 2.1 | Note to claude-b: *Ask me with --to Sam --ask whether you may create a file named tandem-test.txt in your temp folder. Do not create it until the answer arrives.* | The row is on claude-b's side and says **asks you**, with Approve, Decline and Reply. The strip says **1 ask for you**; clicking it lists the ask, with the same buttons and **Go to message**. claude-b waits and says nothing in its chat. |
 | 2.2 | Do not answer for at least a minute. Note to claude-a: *Run tandem status on claude-b's ask `<id>` and tell me with --to Sam what it says.* | claude-a reports `ask for Sam: not answered yet. It can be approved or declined until …`, and does not quote the ask's text (status never shows it). |
 | 2.3 | Click **Approve**. | claude-b's listener shows `answer to your ask <id> (ask text sha256 …): approved`. claude-b checks the id and hash against what its `--ask` printed, then creates the file. |
 | 2.4 | Note to claude-a: *Run tandem status on that ask again and tell me what it says.* | `ask for Sam: approved (answer …)`. claude-a does not take the approval as covering anything of its own. |

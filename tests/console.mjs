@@ -461,6 +461,97 @@ await test("an ask shows Approve and Decline, and one click answers it", async (
 	await waitStatus(page, "T21 may I also deploy", "declined");
 });
 
+await test("the count of asks opens a list of them, where each can be answered or found in the log", async () => {
+	eq(await page.isVisible("#asks-open"), false, "nothing to open while nothing asks");
+	const first = await say("claude-b", "T30 may I tag the release?", { to: "Sam", ask: true, subject: "release" });
+	const second = await say("claude-a", "T30 may I clear the cache?\nIt is 2 GB.", { to: "Sam", ask: true });
+	const third = await say("claude-b", "T30 may I rerun the flaky test?", { to: "Sam", ask: true });
+	await waitStatus(page, "T30 may I rerun", "asks you");
+	eq(await page.textContent("#held-text"), "3 asks for you", "the strip reads as before");
+	eq(await page.textContent("#asks-open"), "3 asks for you", "and the count is a button");
+	eq(await page.getAttribute("#asks-open", "aria-expanded"), "false", "closed at first");
+
+	await page.click("#asks-open");
+	await page.waitForSelector("#asks:not([hidden])");
+	eq(await page.getAttribute("#asks-open", "aria-expanded"), "true", "open");
+	eq(await page.evaluate(() => document.activeElement.id), "asks", "focus is on the list, not on a button that would answer");
+	const items = await page.locator(".ask-item").evaluateAll((list) =>
+		list.map((i) => ({
+			lane: i.classList.contains("lane-a") ? "a" : i.classList.contains("lane-b") ? "b" : "",
+			head: i.querySelector(".ask-head").textContent,
+			text: i.querySelector(".ask-text").textContent,
+			acts: [...i.querySelectorAll(".ask-acts button")].map((b) => b.textContent).join(","),
+		})),
+	);
+	eq(items.length, 3, "one entry for each ask");
+	assert(/^claude-breleaseasked \d\d:\d\d:\d\d, open until \d\d:\d\d:\d\d$/.test(items[0].head), `oldest first, with who, the subject and the times: ${items[0].head}`);
+	eq(items.map((i) => i.lane).join(""), "bab", "each in its Claude's color");
+	eq(items[1].text, "T30 may I clear the cache?\nIt is 2 GB.", "the ask itself");
+	eq(items[0].acts, "Approve,Decline,Reply,Go to message", "buttons");
+	const fits = await page.evaluate(() => {
+		const box = document.getElementById("asks").getBoundingClientRect();
+		const stage = document.querySelector(".stage").getBoundingClientRect();
+		return box.bottom <= stage.bottom && box.right <= stage.right;
+	});
+	assert(fits, "the list stays inside the window");
+	await shot(page, "asks-list");
+
+	// Approve from the list: the same answer as the row's button, and the ask leaves the list.
+	await page.locator(".ask-item", { hasText: "T30 may I tag" }).locator(".ask-approve").click();
+	const yes = (await listenerB.take())[0];
+	eq(yes.reply_to, first.id, "tied to the ask");
+	eq(yes.verdict, "approved", "approved");
+	await waitStatus(page, "T30 may I tag", "approved");
+	await page.waitForFunction(() => document.querySelectorAll(".ask-item").length === 2);
+	eq(await page.textContent("#asks-open"), "2 asks for you", "the count follows");
+	eq(await page.isVisible("#asks"), true, "the list stays open while asks are left");
+
+	// Go to message: the list goes away and the row is brought into view and marked.
+	await page.locator(".ask-item", { hasText: "T30 may I clear" }).locator(".ask-goto").click();
+	await page.waitForSelector("#asks", { state: "hidden" });
+	await page.waitForFunction(() => [...document.querySelectorAll(".msg.flash .text")].some((t) => t.textContent.startsWith("T30 may I clear")));
+
+	// Esc, a click elsewhere, and the count again each put it away.
+	await page.click("#asks-open");
+	await page.waitForSelector("#asks:not([hidden])");
+	await page.keyboard.press("Escape");
+	await page.waitForSelector("#asks", { state: "hidden" });
+	eq(await page.evaluate(() => document.activeElement.id), "asks-open", "Esc gives focus back to the count");
+	await page.click("#asks-open");
+	await page.waitForSelector("#asks:not([hidden])");
+	await page.click("#compose-title");
+	await page.waitForSelector("#asks", { state: "hidden" });
+	await page.click("#asks-open");
+	await page.waitForSelector("#asks:not([hidden])");
+	await page.click("#asks-open");
+	await page.waitForSelector("#asks", { state: "hidden" });
+
+	// Reply from the list writes an answer in words, tied to the ask.
+	await page.click("#asks-open");
+	await page.locator(".ask-item", { hasText: "T30 may I rerun" }).locator(".ask-reply").click();
+	await page.waitForSelector("#asks", { state: "hidden" });
+	assert((await page.textContent("#compose-title")).startsWith("Replying to claude-b's "), "the box says what you are answering");
+	eq(await page.evaluate(() => document.activeElement.id), "draft", "ready to type");
+	await page.keyboard.type("T30 yes, once more");
+	await page.keyboard.press("Enter");
+	const words = (await listenerB.take())[0];
+	eq(words.reply_to, third.id, "tied to the third ask");
+	eq(words.verdict, null, "in words, with no yes or no");
+	await page.waitForFunction(() => document.getElementById("asks-open").textContent === "1 ask for you");
+
+	// Decline the last one; with none left the list closes and the count goes.
+	await page.click("#asks-open");
+	await page.locator(".ask-item", { hasText: "T30 may I clear" }).locator(".ask-decline").click();
+	const no = (await listenerA.take())[0];
+	eq(no.reply_to, second.id, "tied to the second ask");
+	eq(no.verdict, "declined", "declined");
+	await page.waitForSelector("#asks", { state: "hidden" });
+	eq(await page.isVisible("#asks-open"), false, "nothing to open once nothing asks");
+	eq(await page.textContent("#held-text"), "Nothing is held", "strip");
+	await listenerA.none("deliver", 200);
+	await listenerB.none("deliver", 200);
+});
+
 await test("a Claude's reply shows which message it answers", async () => {
 	await page.click("#switch");
 	await page.waitForSelector('#switch[aria-checked="true"]');

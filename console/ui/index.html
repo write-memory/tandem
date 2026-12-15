@@ -63,7 +63,8 @@
 		<div class="strip">
 			<div class="held">
 				<span class="held-dot" aria-hidden="true"></span>
-				<span class="held-text" id="held-text">Nothing is held</span>
+				<!-- "2 held, 3 asks for you, ...": the asks part opens the list of them. -->
+				<span class="held-text" id="held-text"><span id="held-before">Nothing is held</span><button class="asks-open" id="asks-open" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="asks" title="Show the asks waiting for your answer" hidden></button><span id="held-after"></span></span>
 				<button class="ghost" id="discard-all" type="button" hidden>Discard all</button>
 			</div>
 			<div class="toast" id="toast" role="status" aria-live="polite"></div>
@@ -75,6 +76,15 @@
 		<main class="log" id="log" tabindex="0" aria-label="Messages">
 			<p class="empty" id="empty">No messages yet. When either Claude sends one, it appears here.</p>
 		</main>
+
+		<!-- The asks waiting for you, opened from their count in the strip. -->
+		<div class="asks" id="asks" role="dialog" aria-labelledby="asks-title" tabindex="-1" hidden>
+			<header>
+				<h2 id="asks-title">Asks waiting for your answer</h2>
+				<button class="ghost" id="asks-close" type="button">Close</button>
+			</header>
+			<ol class="asks-list" id="asks-list"></ol>
+		</div>
 
 		<!-- Shown over the log when the console cannot work at all. -->
 		<div class="blocker" id="blocker" hidden>
