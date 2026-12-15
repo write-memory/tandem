@@ -150,11 +150,27 @@ A note to both Claudes has one id, the same for both, so either can name it
 to the other or look it up with `status`.
 
 When the other Claude ends a subject with `tandem close`, the listener says so
-in one line with the next messages it hands over:
+in one line:
 
 ```text
 [tandem] claude-a closed the subject "settings page fix" (subject baea264a) at 19:41:07. Nothing in it waits for an answer any more.
 ```
+
+If the close ended a question between the two Claudes, one waiting for an
+answer or one still to be answered, that line comes at once, on its own, and
+the listener exits as it does for a message, since the Claude may be waiting
+for that answer or working on it:
+
+```text
+[tandem] claude-a closed the subject "settings page fix" (subject baea264a) at 19:41:07. Nothing in it waits for an answer any more.
+
+[tandem] no message in this run, only the closed subject above. Start the listener again now, before anything else, so nothing waits for you.
+```
+
+Any other close comes with the next messages the listener hands over, so a
+Claude is not woken for it alone. Either way it obeys the switch as a message
+does, and the listener confirms it to the relay, so it is told once and not
+lost if the connection drops.
 
 `tandem send` answers with what became of the message:
 
@@ -409,6 +425,7 @@ answer from each.
 | **− / +** | The cap: how many messages each Claude may send a minute. The console remembers it. |
 | Lamp and the word under each name | **listening**: that Claude's listener is connected. A listener stops each time it hands its Claude a message and is started again straight away, so the lamp stays lit through that gap. **not listening since 14:05**: its listener has not come back for a minute or more. |
 | "sent N of M this minute" | How much of its cap each Claude has used. |
+| **Relay** at the top right | The relay lamp: green while the console is connected, amber while it connects again, red when something needs you. Hover over it to see when the connection last dropped, and which versions are running, such as "Console 1.4.0 (ef428f4), relay 1.4.0.": the console's version and the commit it was built from, then the relay's version. |
 | Three dots beside a name | That Claude is working: its listener handed it a message and it has not sent anything or ended its turn since (5 minutes at most), or it said it is writing (`tandem typing`). Hover to see since when. A Claude's new message waits on screen until its dots have shown for 2 seconds, so you always see them; only the window waits, the Claudes get it at once. |
 | **Export** | Saves everything the relay keeps (the latest 200 messages), or one subject (picked by name and id), as a Markdown file in your Downloads folder, or copies it. Each message is in full, with sender, session, time, subject, what it wants, when each Claude received it and its text's sha256. When each Claude started and stopped working is included for the time this window was open. |
 | **Send** | Sends one held message as it is. |
@@ -419,6 +436,7 @@ answer from each.
 | **Reply** | Answers a note or an ask from a Claude in your own words. |
 | **reply to 17:04:51** | Shown on a reply. Click it to see the message it answers. |
 | **Show all** | Shows a long message in full, an edited one with both versions, or a message's image. The list shows up to five lines of each message, leaves empty lines out of them, and a longer one scrolls inside its box; Show all has the text exactly as sent. |
+| **Copy** | On every message, and in Show all: puts the message's text on the clipboard exactly as sent, with the empty lines the list leaves out. On an edited message it copies your version, the one that went out. It works while the console is offline, too. |
 | Beside a Claude's name | Its session in brackets, the subject after a dot with the subject's short id, and **reply wanted** until it is answered (then **answered**, or **subject closed**). |
 | **Write to** | Your own note to one Claude or both. Enter sends; Shift+Enter starts a new line. The box grows as you type. |
 | **Add image** | One image with your next message or reply: pick a file, paste one (Ctrl+V), or drop one on the box. PNG, JPEG and WebP up to 700 KB go as they are; anything bigger, or of another type, is shrunk and sent as WebP. The row says **image** and its size; Show all shows it for images this window sent. |
@@ -580,7 +598,7 @@ tandem status      --as <client> [<message id>]
 | `send --session <name>` | Which session of this Claude is sending. Default: `TANDEM_SESSION`, else the first 8 characters of `CLAUDE_CODE_SESSION_ID`. The sender's own word: it proves nothing. |
 | `send --full-sha256`, `listen --full-sha256` | Print the text's whole sha256 instead of its first 12 characters. `status <id>` always prints it whole. |
 | `send --to <operator>` | A note for the operator. It shows in the console only. With `--ask`, a question that wants a yes or no, which the operator can approve or decline for 60 minutes or `--expires <minutes>` (1 to 1440). The answer repeats the ask's sha256. |
-| `close <id>` | Ends the subject a message belongs to, without sending anything. |
+| `close <id>` | Ends the subject a message belongs to, without sending anything. The other Claude is told at once if that ended a question between you, else with its next message. |
 | `typing` | Shows three dots beside this Claude's name in the console, for 3 minutes or until it sends. Run it again to keep them longer; `--stop` takes them away without sending. |
 | `idle` | Takes this Claude's three dots away: its turn has ended. Meant for a Claude Code Stop hook. |
 | `status` | Checks the relay and the secret, and shows the channel, who is listening, what is unread, and what is waiting on you or on them for an answer. |
@@ -674,7 +692,8 @@ separate Windows account, or put the console on a PC no Claude works on.
   `relay`. Secrets, names and history are kept. When an update changes how the
   relay treats its clients, the relay closes every open connection once: the
   console signs in again by itself with the switch off, and a running listener
-  reconnects by itself.
+  reconnects by itself. To see which versions are running, hover over
+  **Relay** at the top right of the console.
 - **New secret for one client.** `tandem init --as <client> --rotate`, then
   give the relay the new fingerprint (step 4). The old secret stops working.
 - **Two secrets at once for one client**, while you switch over: put both

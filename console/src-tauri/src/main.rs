@@ -51,6 +51,8 @@ struct Link {
 #[derive(Serialize)]
 struct Boot {
     version: &'static str,
+    /// The commit this console was built from, when the build could tell (see build.rs).
+    commit: Option<&'static str>,
     rate_per_minute: Option<u32>,
     link: Value,
 }
@@ -76,6 +78,7 @@ fn start(app: AppHandle, link: State<'_, Link>) -> Boot {
     }
     Boot {
         version: env!("CARGO_PKG_VERSION"),
+        commit: option_env!("TANDEM_COMMIT"),
         rate_per_minute: config::load().ok().and_then(|c| c.rate_per_minute),
         link: link.state.lock().unwrap().clone(),
     }

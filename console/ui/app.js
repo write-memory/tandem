@@ -52,6 +52,7 @@
 		reader: $("reader"),
 		readerTitle: $("reader-title"),
 		readerBody: $("reader-body"),
+		readerCopy: $("reader-copy"),
 		readerClose: $("reader-close"),
 	};
 
@@ -82,6 +83,10 @@
 		sentImages: new Map(), // messages already said to be waiting on a Claude that is not listening
 		// Lines about the switch, kept through reconnects: { at, text }.
 		switchNotes: [],
+		// Which console this is, { version, commit }, once the window has started.
+		build: null,
+		// The relay's version from its hello: "" when it does not say.
+		relayVersion: "",
 	};
 
 	const shortClock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
@@ -210,6 +215,8 @@
 		// The relay sends everything again, so nothing waits any more.
 		clearQueue();
 		state.online = true;
+		state.relayVersion = typeof m.version === "string" ? m.version : "";
+		if (state.linkInfo) renderLink(state.linkInfo);
 		if (m.names) applyNames(m.names);
 		state.gate = m.gate;
 		state.presence = m.presence;
@@ -409,7 +416,8 @@
 	/**
 	 * The relay lamp at the top right: green while connected, amber while it
 	 * connects again, red when something needs you. Short drops leave no line
-	 * in the log; the lamp's tooltip says when the last one was.
+	 * in the log; the lamp's tooltip says when the last one was. Its last line
+	 * says which console this is and, while connected, which relay.
 	 */
 	function renderLink(link) {
 		state.linkInfo = link;
@@ -434,7 +442,16 @@
 			connecting: "Connecting to the relay.",
 			offline: "The relay cannot be reached. The console keeps trying.",
 		}[link.state];
-		ui.relay.title = `${said || words[link.state] || link.state}${drop}${link.detail && link.state !== "connected" ? ` ${link.detail}` : ""}`;
+		const versions = versionLine();
+		ui.relay.title = `${said || words[link.state] || link.state}${drop}${link.detail && link.state !== "connected" ? ` ${link.detail}` : ""}${versions ? `\n${versions}` : ""}`;
+	}
+
+	/** "Console 1.4.0 (ef428f4), relay 1.4.0." The relay part only while connected. */
+	function versionLine() {
+		if (!state.build) return "";
+		const mine = `Console ${state.build.version}${state.build.commit ? ` (${state.build.commit})` : ""}`;
+		if (!state.online) return `${mine}.`;
+		return state.relayVersion ? `${mine}, relay ${state.relayVersion}.` : `${mine}. The relay does not say its version, so it is an older one.`;
 	}
 
 	function onLink(link) {
@@ -991,10 +1008,12 @@
 		const acts = document.createElement("span");
 		acts.className = "acts";
 		// Which buttons a row can ever show is fixed by what kind of row it is.
+		// Every row has Copy.
 		const buttons = mine
 			? [
 					["act-discard", "Discard", "ghost"],
 					["act-open", "Show all", "ghost"],
+					["act-copy", "Copy", "ghost"],
 				]
 			: toMe
 				? [
@@ -1002,12 +1021,14 @@
 						["act-decline", "Decline", "ghost"],
 						["act-reply", "Reply", "ghost"],
 						["act-open", "Show all", "ghost"],
+						["act-copy", "Copy", "ghost"],
 					]
 				: [
 						["act-send", "Send", "solid"],
 						["act-edit", "Edit", "ghost"],
 						["act-discard", "Discard", "ghost"],
 						["act-open", "Show all", "ghost"],
+						["act-copy", "Copy", "ghost"],
 					];
 		for (const [cls, text, kind] of buttons) {
 			const b = document.createElement("button");
@@ -1015,6 +1036,7 @@
 			b.className = `${kind} ${cls}`;
 			b.textContent = text;
 			b.dataset.act = cls.slice(4);
+			if (cls === "act-copy") b.title = COPY_TITLE;
 			acts.append(b);
 		}
 		const status = document.createElement("span");
@@ -1092,8 +1114,10 @@
 		// Height comes from the text as first written, shown or not.
 		row.querySelector(".sizer").textContent = preview(m.original ?? m.text) || " ";
 		row.querySelector(".text").textContent = preview(m.text);
+		// Show all and Copy need nothing from the relay, so they work offline too.
+		// A message that is only an image has no text to copy.
 		const live = state.online;
-		for (const b of row.querySelectorAll(".acts button")) b.disabled = b.dataset.act !== "open" && !live;
+		for (const b of row.querySelectorAll(".acts button")) b.disabled = b.dataset.act === "copy" ? !m.text : b.dataset.act !== "open" && !live;
 		measure(row);
 	}
 
@@ -1190,6 +1214,7 @@
 		const m = state.messages.get(id);
 		if (!m) return;
 		if (button.dataset.act === "open") return openReader(m);
+		if (button.dataset.act === "copy") return copyText(m.text, button);
 		if (button.dataset.act === "send") return send({ type: "release", id });
 		if (button.dataset.act === "discard") {
 			// On a note to both, every copy that has not been delivered yet.
@@ -1479,7 +1504,37 @@
 		renderCompose();
 	});
 
+	// ----------------------------------------------------------- copy ----
+
+	const COPY_TITLE = "Copy the text exactly as sent, empty lines included";
+	const copiedTimers = new WeakMap();
+
+	/**
+	 * Put a message's text on the clipboard exactly as sent: not the shortened
+	 * text the list shows, which leaves empty lines out. The button says
+	 * "Copied" for a moment; it is as wide as "Copied", so nothing moves.
+	 */
+	async function copyText(text, button) {
+		try {
+			await navigator.clipboard.writeText(text);
+		} catch (why) {
+			return toast(`Not copied: ${why}`);
+		}
+		button.textContent = "Copied";
+		button.classList.add("copied");
+		clearTimeout(copiedTimers.get(button));
+		copiedTimers.set(button, setTimeout(() => resetCopy(button), 1500));
+	}
+
+	function resetCopy(button) {
+		clearTimeout(copiedTimers.get(button));
+		button.textContent = "Copy";
+		button.classList.remove("copied");
+	}
+
 	// --------------------------------------------------------- reader ----
+
+	let readerText = ""; // what the reader's Copy copies: the text as sent
 
 	function openReader(m) {
 		const to = m.also_to ? `${m.to} and ${m.also_to}` : person(m.to);
@@ -1517,8 +1572,14 @@
 		} else {
 			block("", m.text);
 		}
+		// Copy here takes the text that went out: on an edited message, your version.
+		readerText = m.text || "";
+		resetCopy(ui.readerCopy);
+		ui.readerCopy.disabled = !readerText;
+		ui.readerCopy.title = m.edited ? "Copy the text as you sent it, with your edit" : COPY_TITLE;
 		ui.reader.showModal();
 	}
+	ui.readerCopy.addEventListener("click", () => copyText(readerText, ui.readerCopy));
 	ui.readerClose.addEventListener("click", () => ui.reader.close());
 	ui.reader.addEventListener("click", (event) => {
 		if (event.target === ui.reader) ui.reader.close();
@@ -1569,7 +1630,9 @@
 		await T.event.listen("link", (event) => onLink(event.payload));
 		const start = await invoke("start");
 		state.pref = start.rate_per_minute || null;
+		state.build = { version: start.version, commit: start.commit || "" };
 		if (start.link && start.link.state && state.link === "connecting") onLink(start.link);
+		else if (state.linkInfo) renderLink(state.linkInfo);
 	}
 
 	boot().catch((why) => {

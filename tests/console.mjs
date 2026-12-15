@@ -6,11 +6,11 @@
 // Every height of every message row is recorded each time the row changes,
 // and the last test checks that no row ever changed height.
 
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { chromium } from "playwright-core";
 import { fakeTauri, startBridge } from "./bridge.mjs";
-import { BASE, Client, PORT, assert, closeAll, eq, gen, report, results, say, secrets, sha, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
+import { BASE, Client, PORT, RELAY_DIR, assert, closeAll, eq, gen, report, results, say, secrets, sha, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
 
 const OUT = process.argv[2] ? path.resolve(process.argv[2]) : null;
 if (OUT) mkdirSync(OUT, { recursive: true });
@@ -139,7 +139,7 @@ await test("switch off: a message appears at once as held, with Send, Edit and D
 	await row(page, "T3 first held message").waitFor();
 	timings["sent by a Claude -> visible in the console page"] = performance.now() - t0;
 	eq(await statusOf(page, "T3 first"), "held", "status");
-	eq((await visibleActs(page, "T3 first")).join(","), "Send,Edit,Discard", "buttons");
+	eq((await visibleActs(page, "T3 first")).join(","), "Send,Edit,Discard,Copy", "buttons");
 	assert(await row(page, "T3 first").evaluate((r) => r.classList.contains("lane-a")), "claude-a's message is on claude-a's side");
 	eq(await page.textContent("#held-text"), "1 held", "strip");
 	await listenerB.none("deliver", 300);
@@ -153,7 +153,7 @@ await test("Send delivers it at once, and the row becomes sent", async () => {
 	timings["Send clicked -> delivered to the listener"] = got._at - t0;
 	eq(got[0].text, "T3 first held message", "delivered text");
 	await waitStatus(page, "T3 first", "received");
-	eq((await visibleActs(page, "T3 first")).length, 0, "no buttons on a sent row");
+	eq((await visibleActs(page, "T3 first")).join(","), "Copy", "only Copy on a sent row");
 	eq(await page.textContent("#held-text"), "Nothing is held", "strip");
 });
 
@@ -177,7 +177,7 @@ await test("Edit: the edited text is what gets delivered, and the original stays
 	eq(await page.textContent("#send"), "Send", "compose back to normal");
 	eq(await page.inputValue("#draft"), "", "draft cleared");
 	eq(await boxHeight(), 56, "the box is back to two lines");
-	eq((await visibleActs(page, "T5 shortened")).join(","), "Show all", "Show all is offered on an edited row");
+	eq((await visibleActs(page, "T5 shortened")).join(","), "Show all,Copy", "Show all is offered on an edited row");
 	await row(page, "T5 shortened").locator(".act-open").click();
 	const reader = await page.textContent("#reader-body");
 	assert(reader.includes("T5 shortened by Sam") && reader.includes("T5 line two of the original"), "reader shows both versions");
@@ -195,7 +195,7 @@ await test("Edit to something much longer: still delivered in full, row is clipp
 	eq(got[0].text, long, "delivered text");
 	await waitStatus(page, "T6 edited", "received, edited");
 	assert(await row(page, "T6 edited").evaluate((r) => r.classList.contains("clipped")), "row is clipped");
-	eq((await visibleActs(page, "T6 edited")).join(","), "Show all", "Show all visible");
+	eq((await visibleActs(page, "T6 edited")).join(","), "Show all,Copy", "Show all visible");
 });
 
 await test("Cancel leaves an edit without sending anything", async () => {
@@ -212,7 +212,7 @@ await test("Cancel leaves an edit without sending anything", async () => {
 await test("Discard: the message goes nowhere", async () => {
 	await row(page, "T7 leave me").locator(".act-discard").click();
 	await waitStatus(page, "T7 leave me", "discarded");
-	eq((await visibleActs(page, "T7 leave me")).length, 0, "no buttons on a discarded row");
+	eq((await visibleActs(page, "T7 leave me")).join(","), "Copy", "only Copy on a discarded row");
 	await listenerB.none("deliver", 400);
 });
 
@@ -236,7 +236,7 @@ await test("switch on, other Claude away: queued, then delivered when it listens
 	await page.waitForSelector(".end-b:not(.listening)");
 	await say("claude-a", "T10 while claude-b is away");
 	await waitStatus(page, "T10 while", "queued");
-	eq((await visibleActs(page, "T10 while")).join(","), "Discard", "only Discard on a queued row");
+	eq((await visibleActs(page, "T10 while")).join(","), "Discard,Copy", "only Discard and Copy on a queued row");
 	assert((await page.textContent("#held-text")).includes("1 queued"), "strip says one is queued");
 	listenerB = await Client.connect("claude-b", "listen");
 	eq((await listenerB.take())[0].text, "T10 while claude-b is away", "delivered on reconnect");
@@ -288,7 +288,7 @@ await test("Sam's own message goes through with the switch off, to one Claude or
 	eq((await listenerA.take())[0].text, "T13 both, one away", "the listening Claude gets its copy");
 	await waitStatus(page, "T13 both, one away", "queued");
 	eq(await row(page, "T13 both, one away").locator(".status").getAttribute("title"), "claude-a: received, claude-b: queued", "one sent, one waiting");
-	eq((await visibleActs(page, "T13 both, one away")).join(","), "Discard", "the waiting copy can be discarded");
+	eq((await visibleActs(page, "T13 both, one away")).join(","), "Discard,Copy", "the waiting copy can be discarded");
 	await row(page, "T13 both, one away").locator(".act-discard").click();
 	await page.waitForFunction(() => [...document.querySelectorAll(".msg")].some((r) => r.querySelector(".text").textContent === "T13 both, one away" && r.querySelector(".status").title === "claude-a: received, claude-b: discarded"));
 	eq(await statusOf(page, "T13 both, one away"), "received", "the row shows what did go out");
@@ -331,7 +331,7 @@ await test("a Claude's note for you shows only here, and Reply sends your answer
 	await waitStatus(page, "T20 the build", "for you");
 	eq(await row(page, "T20 the build").locator(".from").textContent(), "claude-ato Sam", "header says it is for you");
 	assert(await row(page, "T20 the build").evaluate((r) => r.classList.contains("lane-a")), "it sits on its sender's side");
-	eq((await visibleActs(page, "T20 the build")).join(","), "Reply", "only Reply is offered");
+	eq((await visibleActs(page, "T20 the build")).join(","), "Reply,Copy", "only Reply and Copy are offered");
 	await listenerB.none("deliver", 300);
 
 	await row(page, "T20 the build").locator(".act-reply").click();
@@ -355,7 +355,7 @@ await test("an ask shows Approve and Decline, and one click answers it", async (
 	const ask = await say("claude-b", "T21 may I merge the fix?", { to: "Sam", ask: true });
 	await waitStatus(page, "T21 may I merge", "asks you");
 	assert(await row(page, "T21 may I merge").evaluate((r) => r.classList.contains("is-ask")), "it is marked as waiting for you");
-	eq((await visibleActs(page, "T21 may I merge")).join(","), "Approve,Decline,Reply", "buttons");
+	eq((await visibleActs(page, "T21 may I merge")).join(","), "Approve,Decline,Reply,Copy", "buttons");
 	eq(await page.textContent("#held-text"), "1 ask for you", "the bar counts it");
 	await row(page, "T21 may I merge").locator(".act-approve").click();
 	const got = (await listenerB.take())[0];
@@ -364,7 +364,7 @@ await test("an ask shows Approve and Decline, and one click answers it", async (
 	eq(got.verdict, "approved", "verdict");
 	eq(got.text, "Approved.", "text");
 	await waitStatus(page, "T21 may I merge", "approved");
-	eq((await visibleActs(page, "T21 may I merge")).join(","), "Reply", "Approve and Decline are gone once used");
+	eq((await visibleActs(page, "T21 may I merge")).join(","), "Reply,Copy", "Approve and Decline are gone once used");
 	eq(await page.textContent("#held-text"), "Nothing is held", "nothing is waiting any more");
 	await listenerA.none("deliver", 200);
 
@@ -459,9 +459,9 @@ await test("an ask shows until when it can be answered, and loses Approve and De
 	const ask = await say("claude-b", "T24 may I restart the build server?", { to: "Sam", ask: true, expires_min: 0.05 });
 	await waitStatus(page, "T24 may I restart", "asks you");
 	assert((await row(page, "T24 may I restart").locator(".status").getAttribute("title")).startsWith("Waiting for your answer until "), "the expiry is in the tooltip");
-	eq((await visibleActs(page, "T24 may I restart")).join("|"), "Approve|Decline|Reply", "Approve and Decline while it is open");
+	eq((await visibleActs(page, "T24 may I restart")).join("|"), "Approve|Decline|Reply|Copy", "Approve and Decline while it is open");
 	await waitStatus(page, "T24 may I restart", "expired");
-	eq((await visibleActs(page, "T24 may I restart")).join("|"), "Reply", "only Reply once it expired");
+	eq((await visibleActs(page, "T24 may I restart")).join("|"), "Reply|Copy", "only Reply and Copy once it expired");
 	eq(await page.textContent("#held-text"), "Nothing is held", "an expired ask is not counted as waiting");
 	await row(page, "T24 may I restart").locator(".act-reply").click();
 	await page.fill("#draft", "T24 not now, ask me after lunch");
@@ -579,6 +579,48 @@ await test("empty lines are left out of the short view, so a long message never 
 	await waitStatus(page, "T16c first", "discarded");
 });
 
+await test("Copy, on the row and in Show all, copies the text exactly as sent, empty lines and all, even offline", async () => {
+	await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+	const clipboard = () => page.evaluate(() => navigator.clipboard.readText());
+	const sent = "T16d first\n\n\n  indented second\t\n\nthird <b>not bold</b> & ```fence```\n\nfourth\n\nfifth\n\nsixth";
+	await say("claude-a", sent);
+	await row(page, "T16d first").waitFor();
+	assert((await row(page, "T16d first").locator(".text").textContent()) !== sent, "the list shows it shortened");
+	const copy = row(page, "T16d first").locator(".act-copy");
+	eq(await copy.isVisible(), true, "every row has Copy");
+	await page.evaluate(() => navigator.clipboard.writeText("something else"));
+	await copy.click();
+	eq(await clipboard(), sent, "the row's Copy has the text as sent");
+	eq(await copy.textContent(), "Copied", "it says so");
+	await page.waitForFunction(() => [...document.querySelectorAll(".msg")].find((r) => r.textContent.includes("T16d first"))?.querySelector(".act-copy").textContent === "Copy");
+
+	await row(page, "T16d first").locator(".act-open").click();
+	eq(await page.evaluate(() => document.activeElement?.id), "reader-close", "Show all still opens with Close focused");
+	await page.evaluate(() => navigator.clipboard.writeText("something else"));
+	await page.click("#reader-copy");
+	eq(await clipboard(), sent, "Show all's Copy has the text as sent");
+	eq(await page.textContent("#reader-copy"), "Copied", "it says so");
+	await page.keyboard.press("Escape");
+
+	// An edited message: Copy has the text that went out, not the Claude's original.
+	await row(page, "T5 shortened").locator(".act-copy").click();
+	eq(await clipboard(), "T5 shortened by Sam", "an edited row copies the edit");
+	await row(page, "T5 shortened").locator(".act-open").click();
+	eq(await page.textContent("#reader-copy"), "Copy", "the reader's button starts as Copy again");
+	await page.click("#reader-copy");
+	eq(await clipboard(), "T5 shortened by Sam", "Show all on an edited message copies what was sent");
+	await page.keyboard.press("Escape");
+
+	// The console offline: the actions are off, Copy is not.
+	bridge.drop(1500);
+	await page.waitForSelector("#relay-status.wait");
+	eq(await row(page, "T16d first").locator(".act-discard").isDisabled(), true, "Discard needs the relay");
+	eq(await row(page, "T16d first").locator(".act-copy").isDisabled(), false, "Copy does not");
+	await connected(page);
+	await row(page, "T16d first").locator(".act-discard").click();
+	await waitStatus(page, "T16d first", "discarded");
+});
+
 await test("blocks stop at five lines: five fit, and a longer one scrolls inside its box", async () => {
 	const lines = (tag, n) => Array.from({ length: n }, (_, i) => `${tag} line ${i + 1}`).join("\n");
 	await say("claude-a", lines("T16a", 5));
@@ -625,6 +667,27 @@ await test("Export sits beside Add image, and the relay lamp keeps its own place
 	await page.setViewportSize({ width: 1180, height: 800 });
 	eq(await page.locator("#relay-status.ok").count(), 1, "the lamp is green while connected");
 	eq((await page.textContent("#relay-word")).trim(), "Relay", "with one short word");
+});
+
+await test("the relay lamp's tooltip ends with which console and which relay these are", async () => {
+	const relayVersion = JSON.parse(readFileSync(path.join(RELAY_DIR, "package.json"), "utf8")).version;
+	const lastLine = () => page.evaluate(() => document.getElementById("relay-status").title.split("\n").at(-1));
+	const waitLastLine = (want) => page.waitForFunction((w) => document.getElementById("relay-status").title.split("\n").at(-1) === w, want);
+	// The bridge plays a console 1.0.0 built from commit abc1234.
+	eq(await lastLine(), `Console 1.0.0 (abc1234), relay ${relayVersion}.`, "connected: the console's version and build, and the relay's version");
+	assert((await page.getAttribute("#relay-status", "title")).startsWith("Connected to the relay."), "after what the lamp already said");
+	// While the relay is out of reach, only the console's own version is known.
+	// The relay that answers next is one from before relays said their version.
+	bridge.state.relayWithoutVersion = true;
+	bridge.drop(1500);
+	await page.waitForSelector("#relay-status.wait");
+	eq(await lastLine(), "Console 1.0.0 (abc1234).", "not connected: the console alone");
+	await connected(page);
+	await waitLastLine("Console 1.0.0 (abc1234). The relay does not say its version, so it is an older one.");
+	bridge.state.relayWithoutVersion = false;
+	bridge.drop(0);
+	await waitLastLine(`Console 1.0.0 (abc1234), relay ${relayVersion}.`);
+	await connected(page);
 });
 
 await test("nothing overflows the window sideways", async () => {
@@ -912,6 +975,23 @@ await test("Export saves the whole conversation, or one subject, with receipts a
 	assert(options.some((o) => /^Subject "export check" · [0-9a-z-]+ \(1\)$/.test(o)), `each subject can be chosen, with its id: ${options.join(" | ")}`);
 	await page.click("#export-save");
 	await page.waitForFunction(() => document.getElementById("export-done").textContent.startsWith("Saved: "));
+	// The note beside the buttons names the whole path, so it is long. Each
+	// button keeps its label on one line inside it, and the note stays inside
+	// the dialog.
+	const actions = await page.evaluate(() => {
+		const body = document.querySelector("#exporter .reader-body").getBoundingClientRect();
+		const note = document.getElementById("export-done").getBoundingClientRect();
+		const buttons = [...document.querySelectorAll(".export-actions button")].map((b) => {
+			const range = document.createRange();
+			range.selectNodeContents(b);
+			const lines = new Set([...range.getClientRects()].map((r) => Math.round(r.top))).size;
+			return { label: b.textContent, lines, fits: b.scrollWidth <= b.clientWidth && b.scrollHeight <= b.clientHeight };
+		});
+		return { buttons, noteInside: note.right <= body.right };
+	});
+	for (const b of actions.buttons) assert(b.lines === 1 && b.fits, `"${b.label}" on one line inside its button beside a long note: ${JSON.stringify(b)}`);
+	assert(actions.noteInside, "the saved note stays inside the dialog");
+	await shot(page, "export-saved");
 	const all = bridge.state.exports.at(-1);
 	assert(/^tandem-conversation-\d{8}-\d{6}\.md$/.test(all.name), all.name);
 	assert(all.text.startsWith("# Tandem conversation: everything the relay keeps"), "a title");

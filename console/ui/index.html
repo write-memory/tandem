@@ -117,7 +117,10 @@
 	<dialog class="reader" id="reader" aria-labelledby="reader-title">
 		<header>
 			<h2 id="reader-title"></h2>
-			<button class="ghost" id="reader-close" type="button">Close</button>
+			<div class="reader-actions">
+				<button class="ghost" id="reader-copy" type="button">Copy</button>
+				<button class="ghost" id="reader-close" type="button" autofocus>Close</button>
+			</div>
 		</header>
 		<div class="reader-body" id="reader-body"></div>
 	</dialog>
@@ -131,7 +134,7 @@
 			<label class="export-row">What <select id="export-what"></select></label>
 			<p class="img-note" id="export-about"></p>
 			<div class="export-actions">
-				<button id="export-save" type="button">Save to Downloads</button>
+				<button class="solid" id="export-save" type="button">Save to Downloads</button>
 				<button class="ghost" id="export-copy" type="button">Copy</button>
 				<span id="export-done" class="img-note"></span>
 			</div>
