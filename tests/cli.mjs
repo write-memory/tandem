@@ -621,6 +621,7 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		const told = await (await listener(con, pcB, "claude-b")).done;
 		eq(told.code, 0, `the close alone ends the listen:\n${told.stdout}${told.stderr}`);
 		assert(told.stdout.startsWith(`[tandem] claude-a closed the subject that starts with message ${qId} at `), `the close comes first:\n${told.stdout}`);
+		assert(new RegExp(`\\. You know it from message ${qId} that claude-a sent you at [0-9:]+: "C31 is the cache warm\\?"\\. Nothing in it waits`).test(told.stdout), `it says what the subject was:\n${told.stdout}`);
 		assert(!told.stdout.includes("[tandem] messages for"), `no message header without a message:\n${told.stdout}`);
 		assert(told.stdout.includes("\n[tandem] no message in this run, only the closed subject above. Start the listener again now"), `the footer says why it stopped:\n${told.stdout}`);
 		const quiet = await (await listener(con, pcB, "claude-b", ["--timeout", "2"])).done;
@@ -629,6 +630,14 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		eq(twice.code, 0, "the recipient may close it too");
 		assert(twice.stdout.includes("was already closed"), twice.stdout);
 		eq((await run(pcA, ["close", "--as", "claude-a", "ffffffff"])).code, 8, "an unknown id");
+		// A subject between claude-a and the operator alone: claude-b is not told.
+		const own = await run(pcA, ["send", "--as", "claude-a", "--to", "Sam", "--subject", "C31 for Sam", "C31 a note for Sam alone"]);
+		const ownId = idOf(own.stdout);
+		const ownClose = await run(pcA, ["close", "--as", "claude-a", ownId]);
+		assert(ownClose.stdout.includes(`[tandem] closed the subject "C31 for Sam" (subject ${ownId}).`), `the closer is told which subject:\n${ownClose.stdout}`);
+		assert(ownClose.stdout.includes("claude-b took no part in it, so it is not told."), `and that claude-b is not told:\n${ownClose.stdout}`);
+		const notTold = await (await listener(con, pcB, "claude-b", ["--timeout", "2"])).done;
+		eq(notTold.code, 3, `claude-b hears nothing of it:\n${notTold.stdout}`);
 		eq((await run(pcA, ["send", "--as", "claude-a", "--close", "C31 no reply-to"])).code, 2, "--close needs --reply-to");
 		eq((await run(pcA, ["send", "--as", "claude-a", "--reply-to", qId, "--close", "--reply-wanted", "C31 both"])).code, 2, "--close and --reply-wanted do not go together");
 		eq((await run(pcA, ["send", "--as", "claude-a", "--expires", "5", "C31 not an ask"])).code, 2, "--expires is for an ask");
@@ -781,9 +790,17 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		assert(!p.stdout.includes("Windows line ends"), "no note when nothing was changed");
 		await lb2.done;
 	}],
-	["over the cap: the sender is refused and told when to retry", async () => {
+	["over the cap: the sender is refused and told when to retry; under it, each send says how much is used", async () => {
+		con.send({ type: "limit", per_minute: 60 });
+		await con.next("state");
+		const ok = await run(pcA, ["send", "--as", "claude-a", "--to", "Sam", "C13 a note before the cap"]);
+		assert(/\[tandem\] this minute: \d+ of your 60 sent \(everything you send counts\), so \d+ more fit to the other Claude before the cap refuses\. Messages to Sam always go through\.\n/.test(ok.stdout), `the count: ${ok.stdout}`);
+		const st = await run(pcA, ["status", "--as", "claude-a"]);
+		assert(/per minute\s+\d+ of your 60 sent in the last minute\. At 60, messages to the other Claude are refused for a while; messages to Sam count too, but always go through/.test(st.stdout), `status has it: ${st.stdout}`);
 		con.send({ type: "limit", per_minute: 2 });
 		await con.next("state");
+		const full = await run(pcA, ["send", "--as", "claude-a", "--to", "Sam", "C13 a note at the cap"]);
+		assert(full.stdout.includes("so the cap is reached: a message to the other Claude is refused until the oldest of them is a minute old."), `at the cap: ${full.stdout}`);
 		const s = await run(pcA, ["send", "--as", "claude-a", "C13 over the cap"]);
 		eq(s.code, 5, "exit code");
 		assert(/refused: the cap of 2 messages per minute is reached\. Earliest retry in \d+ s\./.test(s.stdout), `refusal text: ${s.stdout}`);

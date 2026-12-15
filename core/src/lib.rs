@@ -41,6 +41,11 @@ pub fn is_session(name: &str) -> bool {
         && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '.' | '_' | '-'))
 }
 
+/// Now, in milliseconds since 1970, as the relay counts time.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+}
+
 /// How long ago something happened, in words: `3 seconds ago`, `4 minutes ago`.
 pub fn ago(ms: i64) -> String {
     let secs = (ms.max(0) + 500) / 1000;

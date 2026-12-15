@@ -38,6 +38,16 @@ function tandem(args, { env = {} } = {}) {
 	return p;
 }
 
+/** Run tandem with something on its standard input, as a Claude Code hook gets its JSON. */
+function tandemWithInput(args, input) {
+	const child = spawn(BIN, args, { env: { PATH: process.env.PATH, HOME: process.env.HOME, TANDEM_CONFIG_DIR: pc }, stdio: ["pipe", "pipe", "pipe"] });
+	const p = { stdout: "", stderr: "" };
+	child.stdout.on("data", (d) => (p.stdout += d));
+	child.stderr.on("data", (d) => (p.stderr += d));
+	child.stdin.end(input);
+	return new Promise((resolve) => child.on("exit", (code) => setTimeout(() => resolve({ code, stdout: p.stdout, stderr: p.stderr }), 100)));
+}
+
 /** Wait until `test()` is true, or fail after `ms` saying what was awaited. */
 async function until(test, what, ms = 15_000) {
 	const end = Date.now() + ms;
@@ -267,13 +277,52 @@ await group("Tandem Listener and tandem wait", [
 			assert(r.stderr.includes("the Tandem Listener on this PC was quit, and this listener stopped with it"), `${who} says why: ` + r.stderr);
 			assert(r.stderr.includes("Do not start the listener again until you are asked to"), `${who} is told not to start again`);
 		}
-		await presence("claude-a", (x) => !x.listening && !x.tray, "gone");
+		const quit = await presence("claude-a", (x) => !x.listening && !x.tray, "gone");
+		eq(quit.stopped_how, "quit", "the relay knows the Tandem Listener was quit, as for an update");
+		assert(existsSync(path.join(pc, "listener-quit.json")), "the Quit is noted on this PC");
 		const sent = await fromB("while the tray was quit");
+		eq(sent.peer_stopped_how, "quit", "the other Claude is told its Tandem Listener was quit");
+		// A chat that missed its exit code 9 cannot start listening again by mistake.
+		for (const cmd of ["wait", "listen"]) {
+			const again = await tandem([cmd, "--as", "claude-a", "--timeout", "20"]).done;
+			eq(again.code, 9, `tandem ${cmd} after the Quit ends at once with code 9`);
+			assert(/was quit at .* and has not been started since/.test(again.stderr), `tandem ${cmd} says since when: ` + again.stderr);
+			assert(again.stderr.includes("Do not start the listener again until you are asked to"), `tandem ${cmd} says not to start again`);
+		}
+		const statusHere = await tandem(["status", "--as", "claude-a"]).done;
+		assert(/on this PC\s+the Tandem Listener was quit at .* and has not been started since/.test(statusHere.stdout), "status on this PC says so: " + statusHere.stdout);
+		const statusOther = await tandem(["status", "--as", "claude-b"]).done;
+		assert(/claude-a, not listening.*when the Tandem Listener on its PC was quit/.test(statusOther.stdout), "the other Claude's status says so: " + statusOther.stdout);
 		await startHost();
+		assert(!existsSync(path.join(pc, "listener-quit.json")), "starting the Tandem Listener again clears it");
+		const back = await presence("claude-a", (x) => x.tray, "held by the Tandem Listener again");
+		eq(back.stopped_how, "back", "the relay knows it is back");
 		const w = tandem(["wait", "--as", "claude-a"]);
 		const r = await w.done;
 		eq(r.code, 0, "the next wait's exit code");
 		assert(r.stdout.includes(sent.id), "gets what came meanwhile");
+	}],
+	["tandem idle clears the dots of the Claude whose wait runs in this chat, whatever --as says", async () => {
+		const w = tandem(["wait", "--as", "claude-a", "--session", "dkchat01"]);
+		await until(() => ctl.of("claude-a")?.chat, "the chat to wait");
+		const shown = await tandem(["typing", "--as", "claude-a"]).done;
+		eq(shown.code, 0, "dots shown for claude-a");
+		// A Stop hook on a shared PC names the other Claude, and gets the chat's session on its input.
+		const hook = await tandemWithInput(["idle", "--as", "claude-b"], JSON.stringify({ session_id: "dkchat01-0000-4000-8000-000000000000", hook_event_name: "Stop" }));
+		eq(hook.code, 0, "exit code");
+		assert(hook.stdout.includes("no longer shows claude-a"), "claude-a's dots go: " + hook.stdout + hook.stderr);
+		assert(hook.stderr.includes("this chat runs tandem wait as claude-a"), "and it says why");
+		// From another chat, the hook leaves claude-a's dots alone, even with --as claude-a.
+		await tandem(["typing", "--as", "claude-a"]).done;
+		const other = await tandemWithInput(["idle", "--as", "claude-a"], JSON.stringify({ session_id: "otherchat-1", hook_event_name: "Stop" }));
+		eq(other.code, 0, "exit code from another chat");
+		assert(other.stdout.includes("runs in another chat (session dkchat01)"), "says it is another chat: " + other.stdout);
+		const status = await tandem(["status", "--as", "claude-a"]).done;
+		assert(/dots\s+yours: shown/.test(status.stdout), "claude-a's dots are still up: " + status.stdout);
+		// With --session, as outside Claude Code.
+		const plain = await tandem(["idle", "--as", "claude-b", "--session", "dkchat01"]).done;
+		assert(plain.stdout.includes("no longer shows claude-a"), "--session works the same: " + plain.stdout);
+		await w.stop();
 	}],
 	["when the Tandem Listener dies without quitting, a waiting chat waits for it to come back, and gets what came meanwhile", async () => {
 		const w = tandem(["wait", "--as", "claude-a"]);
@@ -293,8 +342,10 @@ await group("Tandem Listener and tandem wait", [
 		assert(r.stderr.includes("the Tandem Listener is back"), "says it is back");
 	}],
 	["with no Tandem Listener, tandem wait waits for one and tandem listen goes straight to the relay; a listen that was running is taken over and waits through it", async () => {
+		// Gone without a Quit (after a Quit, both refuse to start: see above).
 		ctl.close();
-		await host.stop();
+		host.child.kill("SIGKILL");
+		await host.done;
 		const w = tandem(["wait", "--as", "claude-b", "--timeout", "4"]);
 		const r = await w.done;
 		eq(r.code, 3, "a wait with nothing ends at its timeout");

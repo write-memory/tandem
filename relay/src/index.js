@@ -391,6 +391,8 @@ export class TandemRoom extends DurableObject {
 				att.tray = true;
 				att.chat = url.searchParams.get("chat") === "1";
 				att.chatSince = now;
+				// Started again after a Quit (the update is over): say so until its chat waits.
+				if (lastStop?.how === "quit") this.sql.exec("UPDATE listeners SET how = 'back' WHERE claude = ? AND how = 'quit'", client);
 			}
 			server.serializeAttachment(att);
 			this.send(server, {
@@ -404,6 +406,7 @@ export class TandemRoom extends DurableObject {
 				unread: this.unreadFor(client).count,
 				open: this.openFor(client),
 				last_stop: lastStop ? { at: lastStop.stopped_at, how: lastStop.how ?? null, session: lastStop.session ?? null } : null,
+				minute: this.minuteOf(client),
 			});
 			if (mode === "listen") {
 				this.tellConsole(this.stateMessage());
@@ -464,7 +467,8 @@ export class TandemRoom extends DurableObject {
 			// already detached
 		}
 		if (att && att.mode === "listen") {
-			if (!att.dead) this.stopped(att, att.handed ? "handed" : code === 1000 || code === 1005 ? "closed" : "dropped");
+			// A Tandem Listener that said it was quitting was noted then.
+			if (!att.dead && !att.quit) this.stopped(att, att.handed ? "handed" : code === 1000 || code === 1005 ? "closed" : "dropped");
 			this.tellConsole(this.stateMessage(ws));
 		}
 	}
@@ -493,7 +497,7 @@ export class TandemRoom extends DurableObject {
 			const att = ws.deserializeAttachment();
 			if (att && !att.dead) {
 				ws.serializeAttachment({ ...att, dead: true });
-				this.stopped(att, code === 4001 ? "replaced" : code === CLOSE_UPDATED ? "updated" : "dropped", lastSeen);
+				if (!att.quit) this.stopped(att, code === 4001 ? "replaced" : code === CLOSE_UPDATED ? "updated" : "dropped", lastSeen);
 			}
 		} catch {
 			// already detached
@@ -589,7 +593,9 @@ export class TandemRoom extends DurableObject {
 				listening: false,
 				since: null,
 				between_until: handed && until && until > now ? until : null,
-				// How its last listener stopped: handed, closed, dropped, replaced or updated.
+				// How its last listener stopped: handed, closed, dropped, replaced or
+				// updated; quit when the Tandem Listener on its PC was quit (stopped_at
+				// says when), back once that Tandem Listener connects again.
 				stopped_how: stop?.how ?? null,
 				// When its last listener stopped, if the relay saw it stop.
 				stopped_at: stop?.stopped_at ?? null,
@@ -911,6 +917,12 @@ export class TandemRoom extends DurableObject {
 		return { on_you: onYou, on_them: onThem };
 	}
 
+	/** How many messages a Claude sent in the last minute, and the cap they count against. */
+	minuteOf(claude) {
+		const sent = this.sql.exec("SELECT COUNT(*) AS n FROM messages WHERE sender = ? AND created_at > ?", claude, Date.now() - RATE_WINDOW_MS).one().n;
+		return { sent, limit: this.gate().limit };
+	}
+
 	peerOf(claude) {
 		return claude === this.claudes[0] ? this.claudes[1] : this.claudes[0];
 	}
@@ -1022,10 +1034,14 @@ export class TandemRoom extends DurableObject {
 		// the rest wait to go with a message, so nobody is woken for nothing.
 		const peer = this.peerOf(recipient);
 		const told = new Set(att.told || []);
-		const closes = this.sql
+		const pending = this.sql
 			.exec("SELECT thread, at, tell FROM closed WHERE by = ? AND tell IN (1, 2) ORDER BY at", peer)
 			.toArray()
 			.filter((c) => !told.has(c.thread));
+		// Closes stored by an older relay were told whether or not this Claude took
+		// part in the subject. One it did not take part in is never told.
+		for (const c of pending) if (!this.tookPart(c.thread, recipient)) this.sql.exec("UPDATE closed SET tell = 0 WHERE thread = ?", c.thread);
+		const closes = pending.filter((c) => this.tookPart(c.thread, recipient));
 		const alone = gate.open && closes.some((c) => c.tell === 2);
 		if (!ready.length && !alone) return;
 		// A frame may hold at most 1 MiB, so a message with an image goes alone,
@@ -1035,7 +1051,7 @@ export class TandemRoom extends DurableObject {
 		att.inflight = [...already, ...batch.map((row) => row.id)];
 		att.told = [...told, ...closes.map((c) => c.thread)];
 		ws.serializeAttachment(att);
-		const closedByPeer = closes.map((c) => ({ thread: this.publicOf(c.thread), subject: this.row(c.thread)?.subject ?? null, by: peer, at: c.at }));
+		const closedByPeer = closes.map((c) => ({ thread: this.publicOf(c.thread), subject: this.row(c.thread)?.subject ?? null, by: peer, at: c.at, first: this.firstSeen(c.thread, recipient) }));
 		this.send(ws, { type: "deliver", operator: this.operatorName, messages: batch.map((row) => this.wireFor(row)), closed_by_peer: closedByPeer });
 	}
 
@@ -1048,6 +1064,7 @@ export class TandemRoom extends DurableObject {
 		if (msg.type === "close") return this.claudeClose(ws, att, msg);
 		if (msg.type === "writing") return this.claudeWriting(ws, att, msg);
 		if (msg.type === "chat" && att.mode === "listen" && att.tray) return this.trayChat(ws, att, msg);
+		if (msg.type === "quitting" && att.mode === "listen" && att.tray) return this.trayQuitting(ws, att);
 		if (msg.type === "done" && att.mode === "listen") {
 			// The listener has handed everything it took to its Claude.
 			att.taken = 0;
@@ -1088,6 +1105,34 @@ export class TandemRoom extends DurableObject {
 		ws.serializeAttachment(att);
 		this.tellConsole(this.stateMessage());
 		if (waiting) this.flush(att.client);
+	}
+
+	/**
+	 * The Tandem Listener on this Claude's PC is being quit, which the operator
+	 * does before updating Tandem there (or to take that PC off the channel).
+	 * Noted as how its listener stopped, whether or not a chat was waiting, so
+	 * the console, the other Claude and status can say since when: until the
+	 * Tandem Listener connects for it again.
+	 */
+	trayQuitting(ws, att) {
+		const now = Date.now();
+		att.quit = true;
+		att.chat = false;
+		att.inflight = [];
+		att.told = [];
+		att.taken = 0;
+		ws.serializeAttachment(att);
+		try {
+			this.sql.exec(
+				"INSERT INTO listeners (claude, stopped_at, session, how) VALUES (?, ?, ?, 'quit') ON CONFLICT(claude) DO UPDATE SET stopped_at = excluded.stopped_at, session = excluded.session, how = excluded.how",
+				att.client,
+				now,
+				att.session ?? null,
+			);
+		} catch {
+			// storage not ready: the stop time is only a courtesy
+		}
+		this.tellConsole(this.stateMessage(ws));
 	}
 
 	/**
@@ -1233,6 +1278,9 @@ export class TandemRoom extends DurableObject {
 			const frees = recent[recent.length - gate.limit].created_at + RATE_WINDOW_MS;
 			return refuse("rate", { limit: gate.limit, retry_after_s: Math.max(1, Math.ceil((frees - now) / 1000)) });
 		}
+		// How much of the cap this Claude has used, this message included, so it
+		// can see how close it is (tandem send prints it).
+		const minute = { sent: recent.length + 1, limit: gate.limit };
 
 		// A question asked in a closed subject opens it again, so it cannot get lost.
 		const reopened = replyWanted && thread !== null && this.isClosed(thread);
@@ -1271,6 +1319,7 @@ export class TandemRoom extends DurableObject {
 				expires_at: expiresAt,
 				now: Date.now(),
 				channel: this.channelWord(),
+				minute,
 				...about(row),
 			});
 		}
@@ -1292,9 +1341,13 @@ export class TandemRoom extends DurableObject {
 			peer_listening: !!presence?.listening,
 			peer_state: this.presenceWord(recipient),
 			peer_stopped_at: presence?.stopped_at ?? null,
+			// How its listener stopped: "quit" when the Tandem Listener on its PC was
+			// quit, as for an update of Tandem there.
+			peer_stopped_how: presence?.stopped_how ?? null,
 			// The operator paused the recipient: it gets the message once resumed.
 			peer_paused: !!presence?.paused,
 			now: Date.now(),
+			minute,
 			...about(row),
 		});
 		this.flush(recipient);
@@ -1354,11 +1407,38 @@ export class TandemRoom extends DurableObject {
 		const peer = this.peerOf(att.client);
 		// Read before the close, since nothing in a closed subject counts as open.
 		const urgent = this.questionBetween(thread, att.client, peer);
+		// The other Claude hears of it only if the subject is one it took part in.
+		// A subject between this Claude and the operator alone means nothing to it.
+		const involved = this.tookPart(thread, peer);
 		const fresh = this.close(thread, att.client);
-		if (fresh) this.sql.exec("UPDATE closed SET tell = ? WHERE thread = ?", urgent ? 2 : 1, thread);
+		if (fresh && involved) this.sql.exec("UPDATE closed SET tell = ? WHERE thread = ?", urgent ? 2 : 1, thread);
 		this.tellConsole({ type: "notice", kind: "closed", client: att.client, id: row.id, already: !fresh, at: Date.now() });
-		this.send(ws, { type: "closed", id: publicId(row), thread: this.publicOf(thread), already: !fresh, peer, tell: urgent ? "now" : "next" });
-		if (fresh && urgent) this.flush(peer);
+		this.send(ws, { type: "closed", id: publicId(row), thread: this.publicOf(thread), already: !fresh, peer, tell: !involved ? "none" : urgent ? "now" : "next", subject: row.subject ?? null });
+		if (fresh && involved && urgent) this.flush(peer);
+	}
+
+	/** Whether a Claude took part in a subject: it sent a message in it, or was handed one. */
+	tookPart(thread, claude) {
+		return (
+			this.sql
+				.exec("SELECT 1 FROM messages WHERE (id = ? OR thread = ?) AND (sender = ? OR (recipient = ? AND state = 'delivered')) LIMIT 1", thread, thread, claude, claude)
+				.toArray().length > 0
+		);
+	}
+
+	/**
+	 * What a close notice says the subject was, for a Claude that took part in
+	 * it: the first message of it that Claude saw (sent, or was handed), with
+	 * the start of its first line. Never a message it was not given.
+	 */
+	firstSeen(thread, claude) {
+		const row = this.sql
+			.exec("SELECT * FROM messages WHERE (id = ? OR thread = ?) AND (sender = ? OR (recipient = ? AND state = 'delivered')) ORDER BY seq LIMIT 1", thread, thread, claude, claude)
+			.toArray()[0];
+		if (!row) return null;
+		const line = String(row.text || "").split("\n").find((l) => l.trim()) || "";
+		const start = line.trim().slice(0, 100);
+		return { id: publicId(row), from: row.sender, to: row.recipient, at: row.created_at, text: start, cut: line.trim().length > start.length };
 	}
 
 	/**

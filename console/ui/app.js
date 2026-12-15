@@ -652,7 +652,9 @@
 			if (words) {
 				// When it last listened, as a time of day, so a Claude that stopped is easy to spot.
 				const since = state.online && !listening && p?.stopped_at ? ` since ${shortClock.format(new Date(p.stopped_at + state.skew))}` : "";
-				const notListening = tray ? `chat not waiting${since}` : `not listening${since}`;
+				// The Tandem Listener on its PC was quit, as for an update of Tandem there.
+				const quit = state.online && !listening && p?.stopped_how === "quit";
+				const notListening = quit ? `Listener quit${since}` : tray ? `chat not waiting${since}` : `not listening${since}`;
 				words.textContent = paused ? (listening ? "paused" : `paused, ${tray ? "chat not waiting" : "not listening"}`) : listening ? "listening" : notListening;
 				const facts = [];
 				if (paused) facts.push(`You paused ${part.dataset.claude}. Nothing reaches it until you resume it`);
@@ -692,6 +694,8 @@
 				dropped: ", without handing anything over (stopped from outside, or the connection was lost)",
 				replaced: ", replaced by another listener",
 				updated: ", stopped by a relay update",
+				quit: ", when the Tandem Listener on its PC was quit (to update Tandem there, or to take that PC off the channel). Its messages wait until that is started again and its chat waits",
+				back: ", when the Tandem Listener on its PC was quit. That has been started again since; its chat has not run tandem wait yet",
 			}[p?.stopped_how] || ""
 		);
 	}

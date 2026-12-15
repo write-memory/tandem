@@ -221,10 +221,10 @@ enum Command {
         #[arg(long)]
         stop: bool,
     },
-    /// Tell the console this Claude's turn has ended, so its three dots go. Meant for a Claude Code Stop hook; see the README
+    /// Tell the console this Claude's turn has ended, so its three dots go. Meant for a Claude Code Stop hook; see the README. When the Tandem Listener knows a tandem wait from this same chat, it is that wait's Claude whose dots go, whatever --as says, so one hook serves both Claudes on a shared PC
     #[command(after_help = EXIT_CODES)]
     Idle {
-        /// Which Claude this is (one of the two names in the relay's TANDEM_CLAUDES). Default: TANDEM_CLIENT, else the name saved by tandem init
+        /// Which Claude this is, when no tandem wait from this chat is known (see above). Default: TANDEM_CLIENT, else the name saved by tandem init
         #[arg(long = "as", value_name = "CLIENT")]
         client: Option<String>,
         /// Which session of this Claude this is (see send --session). Default: TANDEM_SESSION, else the start of CLAUDE_CODE_SESSION_ID
@@ -310,7 +310,7 @@ async fn run(command: Command) -> Result<i32> {
         Command::Typing { client, session, stop } => {
             typing(&claude(client)?, session_name(session)?, if stop { Dots::Stop } else { Dots::Show }).await
         }
-        Command::Idle { client, session } => typing(&claude(client)?, session_name(session)?, Dots::Idle).await,
+        Command::Idle { client, session } => idle(client, session).await,
         Command::Status { client, id: None } => status(&any_client(client)?).await,
         Command::Status { client, id: Some(id) } => receipt(&claude(client)?, &id).await,
     }
@@ -593,6 +593,10 @@ async fn listen(client: &str, who: Option<String>, timeout: Option<u64>, full: b
         eprintln!("[tandem] the Tandem Listener runs on this PC, so this waits through it, like tandem wait.");
         return through_tray(client, who.as_deref(), &secret, deadline, timeout, full, &mut signals).await;
     }
+    // Quit on purpose: going to the relay straight would undo the Quit.
+    if let Some(at) = host::quit_mark() {
+        return Ok(quit_since(client, at));
+    }
 
     loop {
         if past(deadline) {
@@ -666,6 +670,9 @@ fn refused_secret(client: &str) -> i32 {
 /// Wait for messages through the Tandem Listener on this PC. It never goes
 /// to the relay itself: the Tandem Listener is the listener.
 async fn wait(client: &str, who: Option<String>, timeout: Option<u64>, full: bool) -> Result<i32> {
+    if let Some(code) = refuse_after_quit(client).await {
+        return Ok(code);
+    }
     let secret = secret::load(client)?;
     let deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s));
     let mut signals = Signals::new();
@@ -740,6 +747,10 @@ async fn through_tray(
                 return Ok(EXIT_ERROR);
             }
             Err(WaitError::NotRunning) => {
+                // Quit while this was connecting or reconnecting: end, as after a Quit.
+                if let Some(at) = host::quit_mark() {
+                    return Ok(quit_since(client, at));
+                }
                 if !absent {
                     eprintln!("[tandem] the Tandem Listener is not running on this PC. Waiting for it: Tandem Console starts it when it opens, or start Tandem Listener.exe. Keep this running.");
                     absent = true;
@@ -804,6 +815,27 @@ async fn run_host() -> Result<i32> {
 fn listener_quit(client: &str) -> i32 {
     eprintln!(
         "[tandem] the Tandem Listener on this PC was quit, and this listener stopped with it. Do not start the listener again until you are asked to. Nothing is lost: what comes for {client} waits on the relay."
+    );
+    EXIT_LISTENER_QUIT
+}
+
+/// A wait or listen started after the Tandem Listener was quit, before one
+/// started again: it does not start. The chat may have missed the exit code 9
+/// of the wait that the Quit ended, so this says the same again.
+async fn refuse_after_quit(client: &str) -> Option<i32> {
+    let at = host::quit_mark()?;
+    if host::is_running().await {
+        return None;
+    }
+    Some(quit_since(client, at))
+}
+
+fn quit_since(client: &str, at: i64) -> i32 {
+    let now = tandem_core::now_ms();
+    eprintln!(
+        "[tandem] the Tandem Listener on this PC was quit at {} ({}) and has not been started since, so this does not start. It is quit to update Tandem, or to take this PC off the channel. Do not start the listener again until you are asked to; nothing is lost meanwhile, what comes for {client} waits on the relay. If you were asked: the Tandem Listener must run first (Tandem Console starts it when it opens, or start Tandem Listener.exe), then start the listener.",
+        local_time(at),
+        ago(now - at)
     );
     EXIT_LISTENER_QUIT
 }
@@ -959,9 +991,10 @@ async fn session(
                             None => format!("the subject that starts with message {}", one_line(c["thread"].as_str().unwrap_or("?"))),
                         };
                         println!(
-                            "{}[tandem] {by} closed {what} at {}. Nothing in it waits for an answer any more.",
+                            "{}[tandem] {by} closed {what} at {}{}. Nothing in it waits for an answer any more.",
                             if printed + closes > 0 || !messages.is_empty() { "\n" } else { "" },
-                            local_time(c["at"].as_i64().unwrap_or(0))
+                            local_time(c["at"].as_i64().unwrap_or(0)),
+                            first_seen(&c["first"], client, &operator)
                         );
                         closes += 1;
                     }
@@ -975,6 +1008,28 @@ async fn session(
             }
         }
     }
+}
+
+/// Which message of a closed subject this Claude knows it by: the first one it
+/// sent or was handed there, with the start of its first line, so a close is
+/// never a bare id. Empty from a relay too old to say.
+fn first_seen(first: &Value, client: &str, operator: &str) -> String {
+    let Some(id) = first["id"].as_str() else { return String::new() };
+    let who = |v: &Value| match v.as_str() {
+        Some(OPERATOR) => operator.to_string(),
+        Some(name) if name == client => "you".to_string(),
+        Some(name) => one_line(name),
+        None => "?".to_string(),
+    };
+    let words = one_line(first["text"].as_str().unwrap_or("")).replace('"', "'");
+    let cut = if first["cut"].as_bool().unwrap_or(false) { "..." } else { "" };
+    format!(
+        ". You know it from message {} that {} sent {} at {}: \"{words}{cut}\"",
+        one_line(id),
+        who(&first["from"]),
+        if first["from"].as_str() == Some(client) { format!("to {}", who(&first["to"])) } else { "you".to_string() },
+        local_time(first["at"].as_i64().unwrap_or(0))
+    )
 }
 
 /// What the Claude session reads for each message.
@@ -1240,9 +1295,14 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
                 _ => String::new(),
             };
             let paused = reply["peer_paused"].as_bool().unwrap_or(false);
+            let quit = reply["peer_stopped_how"] == "quit";
             match (reply["state"].as_str(), reply["peer_state"].as_str()) {
                 (Some("queued"), _) if paused => format!(
                     "queued for {peer} (id {id}). {operator} has paused {peer} in the Tandem console, so nothing reaches it until {operator} resumes it. It is kept, not lost. Do not resend."
+                ),
+                (Some("queued"), Some(state)) if quit && state != "listening" => format!(
+                    "queued for {peer} (id {id}). The Tandem Listener on {peer}'s PC was quit at {}, as {operator} does to update Tandem there (or to take that PC off the channel). It is delivered once that is started again and {peer} listens. It is kept, not lost. Do not resend.",
+                    local_time(reply["peer_stopped_at"].as_i64().unwrap_or(0))
                 ),
                 (Some("queued"), Some("listening")) => format!("sent to {peer} (id {id})."),
                 (Some("queued"), Some("between")) => format!(
@@ -1289,6 +1349,9 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
         );
         if changed {
             println!("[tandem] The sha256 is of the text after Windows line ends were turned into LF and blank space was trimmed from both ends, so it differs from a checksum of the file itself.");
+        }
+        if let Some(line) = minute_line(&reply["minute"], &operator) {
+            println!("[tandem] {line}");
         }
         return Ok(0);
     }
@@ -1347,6 +1410,22 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
     })
 }
 
+/// How much of the per-minute cap this Claude has used, as the relay counts it.
+/// None from a relay too old to say.
+fn minute_line(minute: &Value, operator: &str) -> Option<String> {
+    let sent = minute["sent"].as_u64()?;
+    let limit = minute["limit"].as_u64()?;
+    let left = limit.saturating_sub(sent);
+    let next = if left == 0 {
+        "the cap is reached: a message to the other Claude is refused until the oldest of them is a minute old".to_string()
+    } else {
+        format!("{} to the other Claude before the cap refuses", plural(left, "more fits", "more fit"))
+    };
+    Some(format!(
+        "this minute: {sent} of your {limit} sent (everything you send counts), so {next}. Messages to {operator} always go through."
+    ))
+}
+
 // ----------------------------------------------------------------- close ----
 
 async fn close(client: &str, session: Option<String>, id: &str) -> Result<i32> {
@@ -1391,9 +1470,14 @@ async fn close(client: &str, session: Option<String>, id: &str) -> Result<i32> {
         let told = match answer["tell"].as_str() {
             Some("now") => format!(" A question between you was open in it, so {peer} is told on its own, without waiting for a message."),
             Some("next") => format!(" {peer} is told with the next message it gets, so it is not woken for this alone."),
+            Some("none") => format!(" {peer} took no part in it, so it is not told."),
             _ => String::new(),
         };
-        println!("[tandem] closed the subject that starts with message {thread}. Nothing in it waits for an answer any more.{told}");
+        let what = match answer["subject"].as_str() {
+            Some(subject) => format!("the subject {}", subject_line(subject, &answer["thread"])),
+            None => format!("the subject that starts with message {thread}"),
+        };
+        println!("[tandem] closed {what}. Nothing in it waits for an answer any more.{told}");
     }
     Ok(0)
 }
@@ -1407,6 +1491,75 @@ enum Dots {
     Stop,
     /// tandem idle: take them away, the turn has ended.
     Idle,
+}
+
+/// tandem idle: this chat's turn ended. Which Claude it is comes from the
+/// Tandem Listener when it knows a wait from this same chat: a Stop hook is
+/// set once per PC, so its --as is wrong for one of two Claudes sharing it.
+async fn idle(flag: Option<String>, session_flag: Option<String>) -> Result<i32> {
+    let named = claude(flag.clone());
+    let mut chats: Vec<String> = Vec::new();
+    if let Some(name) = session_name(session_flag)? {
+        chats.push(name);
+    }
+    if let Some(name) = hook_session() {
+        if !chats.contains(&name) {
+            chats.push(name);
+        }
+    }
+    // Which chat waits, or last waited, for each Claude, as the Tandem Listener knows.
+    let mut waits: Vec<(String, String)> = Vec::new();
+    if !chats.is_empty() && host::is_running().await {
+        if let Ok(state) = host::ask_running(json!({ "cmd": "state" })).await {
+            if let Some(map) = state["sessions"].as_object() {
+                for (name, session) in map {
+                    if let Some(session) = session.as_str().filter(|_| is_claude(name)) {
+                        waits.push((name.clone(), session.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    let ours = waits.iter().find(|(_, session)| chats.contains(session)).map(|(name, _)| name.clone());
+    let session = chats.first().cloned();
+    if let Some(name) = ours {
+        if let Ok(other) = &named {
+            if *other != name && flag.is_some() {
+                eprintln!("[tandem] this chat runs tandem wait as {name}, so {name}'s dots go, not {other}'s.");
+            }
+        }
+        return typing(&name, session, Dots::Idle).await;
+    }
+    let named = named?;
+    // The named Claude waits from another chat: this chat is not that Claude.
+    if let Some((_, theirs)) = waits.iter().find(|(name, _)| *name == named) {
+        println!(
+            "[tandem] {named}'s tandem wait runs in another chat (session {}), not this one ({}), so {named}'s dots are left as they are.",
+            one_line(theirs),
+            one_line(&chats.join(", "))
+        );
+        return Ok(0);
+    }
+    typing(&named, session, Dots::Idle).await
+}
+
+/// The session id a Claude Code hook is given on standard input, as the
+/// first 8 letters and digits, like session names elsewhere. None when this
+/// is not a hook or nothing comes within half a second.
+fn hook_session() -> Option<String> {
+    if std::io::stdin().is_terminal() {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = std::io::stdin().take(1 << 20).read_to_string(&mut text);
+        let _ = tx.send(text);
+    });
+    let text = rx.recv_timeout(Duration::from_millis(500)).ok()?;
+    let value: Value = serde_json::from_str(text.trim()).ok()?;
+    let id: String = value["session_id"].as_str()?.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    (!id.is_empty()).then_some(id)
 }
 
 /// tandem typing: tell the console this Claude is writing a message.
@@ -1521,6 +1674,8 @@ fn stop_words(p: &Value) -> &'static str {
         Some("dropped") => " and ended without handing anything over",
         Some("replaced") => " and was replaced by another listener",
         Some("updated") => " and was stopped by a relay update",
+        Some("quit") => ", when the Tandem Listener on its PC was quit (as to update Tandem there, or to take that PC off the channel), and it has not been started again since",
+        Some("back") => ", when the Tandem Listener on its PC was quit. That has been started again since, but no chat has waited through it yet",
         _ => "",
     }
 }
@@ -1604,8 +1759,13 @@ fn own_listener_alone(p: &Value, now: i64) -> String {
     } else {
         ""
     };
+    let how = match p["stopped_how"].as_str() {
+        Some("quit") => ", when the Tandem Listener on your PC was quit. Do not start your listener again until you are asked to".to_string(),
+        Some("back") => ", when the Tandem Listener on your PC was quit. It has been started again since".to_string(),
+        _ => stop_words(p).to_string(),
+    };
     let last = match p["stopped_at"].as_i64() {
-        Some(at) if now > 0 => format!(". It last ran until {} ({}){}", local_time(at), ago(now - at), stop_words(p)),
+        Some(at) if now > 0 => format!(". It last ran until {} ({}){how}", local_time(at), ago(now - at)),
         _ => String::new(),
     };
     if p["between_until"].is_number() {
@@ -1627,6 +1787,9 @@ async fn status(client: &str) -> Result<i32> {
         if stored.is_locked() { ", under a passphrase" } else { "" }
     );
     println!("fingerprint  {}", stored.fingerprint());
+    if client != CONSOLE {
+        println!("on this PC   {}", listener_here().await);
+    }
     let secret = match stored {
         Stored::Plain(secret) if client != CONSOLE => secret,
         Stored::Locked(_) if client != CONSOLE => {
@@ -1674,6 +1837,11 @@ async fn status(client: &str) -> Result<i32> {
             if hello["operator"].is_string() {
                 println!("operator     {operator}");
             }
+            if let (Some(sent), Some(limit)) = (hello["minute"]["sent"].as_u64(), hello["minute"]["limit"].as_u64()) {
+                println!(
+                    "per minute   {sent} of your {limit} sent in the last minute. At {limit}, messages to the other Claude are refused for a while; messages to {operator} count too, but always go through"
+                );
+            }
             match hello["unread"].as_u64() {
                 Some(0) => println!("unread       none"),
                 Some(n) => println!(
@@ -1698,6 +1866,21 @@ async fn status(client: &str) -> Result<i32> {
             println!("connection   FAILED: {e}");
             Ok(EXIT_ERROR)
         }
+    }
+}
+
+/// The Tandem Listener on this PC: running, quit (and since when), or not running.
+async fn listener_here() -> String {
+    if host::is_running().await {
+        return "the Tandem Listener runs".to_string();
+    }
+    match host::quit_mark() {
+        Some(at) => format!(
+            "the Tandem Listener was quit at {} ({}) and has not been started since: Tandem may be being updated, or this PC was taken off the channel. tandem wait does not start until it runs again",
+            local_time(at),
+            ago(tandem_core::now_ms() - at)
+        ),
+        None => "the Tandem Listener is not running (Tandem Console starts it when it opens)".to_string(),
     }
 }
 

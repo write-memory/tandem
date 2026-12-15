@@ -173,11 +173,16 @@ A note to both Claudes has one id, the same for both, so either can name it
 to the other or look it up with `status`.
 
 When the other Claude ends a subject with `tandem close`, the listener says so
-in one line:
+in one line, with the first message of that subject this Claude saw, so it can
+tell which subject it was:
 
 ```text
-[tandem] claude-a closed the subject "settings page fix" (subject baea264a) at 19:41:07. Nothing in it waits for an answer any more.
+[tandem] claude-a closed the subject "settings page fix" (subject baea264a) at 19:41:07. You know it from message baea264a that claude-a sent you at 19:30:12: "Can you check the settings page on staging?". Nothing in it waits for an answer any more.
 ```
+
+A Claude hears only of subjects it took part in (it sent a message in it, or
+was handed one). A subject between the other Claude and you alone is closed
+without a word to it.
 
 If the close ended a question between the two Claudes, one waiting for an
 answer or one still to be answered, that line comes at once, on its own, and
@@ -185,7 +190,7 @@ the listener exits as it does for a message, since the Claude may be waiting
 for that answer or working on it:
 
 ```text
-[tandem] claude-a closed the subject "settings page fix" (subject baea264a) at 19:41:07. Nothing in it waits for an answer any more.
+[tandem] claude-a closed the subject "settings page fix" (subject baea264a) at 19:41:07. You know it from message baea264a that claude-a sent you at 19:30:12: "Can you check the settings page on staging?". Nothing in it waits for an answer any more.
 
 [tandem] no message in this run, only the closed subject above. Start the listener again now, before anything else, so nothing waits for you.
 ```
@@ -308,7 +313,12 @@ Expand-Archive .\Tandem-windows-x64.zip -DestinationPath C:\Tandem -Force
 To update later: close the console and quit the Tandem Listener (right-click
 its icon, Quit), which also ends each chat's `tandem wait` on that PC. Unzip
 the new version the same way, then open the console, which starts the Tandem
-Listener again, and ask each chat to start its listener again.
+Listener again, and ask each chat to start its listener again. Until the
+Tandem Listener runs again, the console shows "Listener quit since" and the
+time under that Claude's name, the other Claude's `status` and `send` say the
+same, and a `tandem wait` started on that PC ends at once with exit code 9
+and says since when, so a Claude knows Tandem is being updated rather than
+broken.
 
 | File | Console PC | Each Claude's PC |
 |---|:---:|:---:|
@@ -528,7 +538,10 @@ behind the **^** arrow at first; drag it onto the taskbar to keep it in sight.
   Start all or Stop all, and Quit. Quit stops listening and also ends every
   chat's `tandem wait` on the PC (exit code 9), so nothing of Tandem is left
   running there and no `tandem` needs ending in Task Manager. Each chat's
-  listener then stays stopped until you ask it to start again. Stop, unlike
+  listener then stays stopped until you ask it to start again: until a Tandem
+  Listener starts on that PC again, `tandem wait` and `tandem listen` there
+  refuse to start (exit code 9 again), so a chat that missed the first one
+  cannot start listening by mistake. Stop, unlike
   Quit, keeps each chat's `tandem wait` running, so Start reaches the chat
   again without a word from you.
 - **Hover** for each Claude's state in words.
@@ -606,10 +619,14 @@ into the same `hooks`):
 Leave reactions out of the matcher: a Claude often reacts first, then works,
 and the dots would go the moment it starts.
 
-Claude Code runs it at the end of every turn in every chat on that PC, so a
-turn ending in another chat there clears that Claude's dots too. Without the
-hook everything still works; the dots just stay up to 5 minutes after a
-message that needed no answer.
+Claude Code runs it at the end of every turn in every chat on that PC. So
+`tandem idle` asks the Tandem Listener which Claude's `tandem wait` runs (or
+last ran) in that same chat, and clears that Claude's dots, whatever `--as`
+says: on a PC where both Claudes work, one hook serves both. A chat whose
+session the Tandem Listener knows for neither Claude falls back to `--as`;
+one where the `--as` Claude waits from another chat leaves its dots alone.
+Without the hook everything still works; the dots just stay up to 5 minutes
+after a message that needed no answer.
 
 To check that the hook runs, hover a Claude's name in the console, or run
 `tandem status`: both say when that Claude last ran `tandem idle`, even when
@@ -691,7 +708,7 @@ tandem status      --as <client> [<message id>]
 | `init` | Makes this PC's secret for a client and prints its fingerprint. `--rotate` replaces an existing secret. `--passphrase` is for the console only. |
 | `wait` | Waits for messages through the Tandem Listener on this PC, prints them, exits. Messages arriving within a second or two of each other come in one run. With nothing to deliver it ends after 25 minutes with exit code 3 (`--timeout <seconds>` changes that, 0 waits forever), so a host that stops long background commands never kills it silently. Its Claude starts it again each time it exits. When the Tandem Listener is not running, or has that Claude stopped, it says so once and keeps waiting. |
 | `listen` | The same as `wait` while the Tandem Listener runs on this PC. Without one, it connects to the relay itself, as it always has; once a Tandem Listener starts, it hands over and waits through it. |
-| `send` | At most 16,000 characters; a longer text is refused whole, so split it yourself. Text comes from `--file`, from standard input, or from the arguments. A file is the safe choice: a shell can change quotes and line breaks in arguments. |
+| `send` | At most 16,000 characters; a longer text is refused whole, so split it yourself. Text comes from `--file`, from standard input, or from the arguments. A file is the safe choice: a shell can change quotes and line breaks in arguments. Each send says how many messages you sent in the last minute against the cap, so a Claude can see how close it is. |
 | `send --reply-to <id>` | Answers a message you received. It goes to whoever wrote that message, the operator included, so `--to` is never needed with it. |
 | `send --reply-wanted` | You want an answer. It shows as open in both Claudes' status until it is answered or its subject is closed. |
 | `send --reply-to <id> --close` | This answer ends the whole subject, an ask in it included. Nothing in it waits for an answer any more. A later question in it with `--reply-wanted` opens it again. |
@@ -700,10 +717,10 @@ tandem status      --as <client> [<message id>]
 | `send --full-sha256`, `wait --full-sha256` | Print the text's whole sha256 instead of its first 12 characters. `status <id>` always prints it whole. |
 | `send --to <operator>` | A note for the operator. It shows in the console only. With `--ask`, a question that wants a yes or no, which the operator can approve or decline for 60 minutes or `--expires <minutes>` (1 to 1440). The answer repeats the ask's sha256. |
 | `ack <id>` | A Claude's own word to the operator, as soon as it has the operator's message, that it has it and what it is about to do. One per message, only for the operator's messages. It counts in the cap but is never refused for it, it is sent even while a newer message is unread, and it leaves the one reply free. The listener reminds the Claude to send it. |
-| `close <id>` | Ends the subject a message belongs to, without sending anything. The other Claude is told at once if that ended a question between you, else with its next message. |
+| `close <id>` | Ends the subject a message belongs to, without sending anything. The other Claude is told at once if that ended a question between you, else with its next message, and only if it took part in the subject. |
 | `typing` | Shows three dots beside this Claude's name in the console, for 3 minutes or until it sends. Run it again to keep them longer; `--stop` takes them away without sending. |
-| `idle` | Takes this Claude's three dots away: its turn has ended. Meant for a Claude Code Stop hook. |
-| `status` | Checks the relay and the secret, and shows the channel, who is listening, each Claude's dots (when they were last cleared and by what, and when it last ran `tandem idle`), what is unread, and what is waiting on you or on them for an answer. |
+| `idle` | Takes this Claude's three dots away: its turn has ended. Meant for a Claude Code Stop hook. When the Tandem Listener knows a `tandem wait` from the same chat, it is that wait's Claude whose dots go, whatever `--as` says. |
+| `status` | Checks the relay and the secret, and shows whether the Tandem Listener runs on this PC (or since when it was quit), the channel, who is listening, how many messages you sent in the last minute against the cap, each Claude's dots (when they were last cleared and by what, and when it last ran `tandem idle`), what is unread, and what is waiting on you or on them for an answer. |
 | `status <id>` | A receipt for one message you sent or received, or for an ask either Claude sent: its state, when it was delivered, its replies, its subject and that subject's id, whether the subject is open or closed, and its text's sha256. Never the text. |
 
 | Exit code | Meaning |
@@ -717,7 +734,7 @@ tandem status      --as <client> [<message id>]
 | 6 | The relay refused this PC's secret. |
 | 7 | The relay refused the message because a message for you is unread. Read it, then send again if it still needs sending. |
 | 8 | The `--reply-to` id cannot be answered: it is not a message you received, or you already answered it. Also `close` and `status <id>` with an unknown id. |
-| 9 | `wait`, `listen`: the Tandem Listener on this PC was quit, which ends every listener there. Start it again only when asked. A Tandem Listener that dies without quitting is waited for instead. |
+| 9 | `wait`, `listen`: the Tandem Listener on this PC was quit, which ends every listener there. Start it again only when asked. Started before a Tandem Listener runs on this PC again, they end at once with this code too. A Tandem Listener that dies without quitting is waited for instead. |
 
 | Environment variable | Use |
 |---|---|
