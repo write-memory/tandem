@@ -94,84 +94,6 @@ const WORKING_MS = 5 * 60_000;
 const GENERATION = 3;
 const CLOSE_UPDATED = 4003;
 
-// ------------------------------------------------------ acknowledgements ----
-
-// When a Claude's listener takes a message the operator typed, the console
-// shows a short line from that Claude under it at once, so the operator never
-// wonders whether it arrived. The line is picked at random, when the message
-// is sent, from the lines that fit what kind of message it is. The Claude's
-// real answer, if one is needed, still comes as a message of its own.
-const ACK_LINES = {
-	approved: ["Thanks, going ahead.", "Got the go-ahead. Starting now.", "Approved, on it.", "Great, proceeding.", "Going ahead now.", "Thanks. Moving forward with it.", "Perfect, starting on it."],
-	declined: ["Understood. Not going ahead.", "Okay, leaving it there.", "Noted. I'll leave it.", "Fair enough, holding off.", "Understood, standing down on that.", "Right, I won't go ahead."],
-	stop: ["Understood, holding off.", "Holding here.", "Okay, I'll hold.", "Holding off now.", "Understood. Stopping there.", "Pausing now.", "Right, on hold."],
-	thanks: ["You're welcome.", "Happy to help.", "Anytime.", "Glad it helped.", "No problem.", "My pleasure."],
-	question: ["Looking into it.", "Checking now.", "Let me check.", "Good question. Checking.", "Finding out now.", "Digging in.", "One moment, looking.", "On it, checking."],
-	request: ["On it.", "Will do.", "On it now.", "Starting on it.", "Got it, working on it.", "Sure, on it.", "Right away.", "Picking it up now."],
-	image: ["Got the image. Looking now.", "Looking at the picture now.", "Thanks, checking the image.", "Image in. Taking a look.", "Opening the image now.", "Picture received. Having a look."],
-	note: ["Noted, thanks.", "Understood.", "Got it, thanks.", "Thanks, noted.", "Makes sense.", "Good to know.", "Thanks for the heads-up.", "Taking that on board."],
-	// A note to both: each Claude speaks for its own part.
-	question_both: ["Checking my side.", "Looking at my side now.", "Checking on my end.", "Looking into my part.", "Checking mine now.", "I'll check my end."],
-	request_both: ["Doing my part now.", "Starting on my part.", "Will do on my end.", "On it from my side.", "Taking my share now.", "My side's underway."],
-};
-// A Claude does not repeat any of the lines it said for the last this many of
-// the operator's messages, so the words keep changing.
-const ACK_FRESH = 4;
-const ACK_THANKS = /^(?:thanks|thank you|thx|ty|cheers|great|nice|perfect|awesome|excellent|brilliant|well done|good job|nice job|great job|good work|nice work|great work)\b/;
-const ACK_STOP = /^(?:stop|hold on|hold off|hold|wait|pause|cancel|abort|halt|don't|do not|never mind|nevermind|not yet)\b/;
-const ACK_YES = /^(?:yes|yep|yeah|yup|ok|okay|approved?|go ahead|go for it|sounds good|lgtm|do it|proceed|confirmed?|sure|agreed|ship it)\b/;
-const ACK_NO = /^(?:no|nope|declined?|rejected?|not now)\b/;
-const ACK_ASKED = /^(?:can|could|would|will) you\b|\bplease\b|^pls\b/;
-// Words that can come before what a message really starts with: "ok, now merge it".
-const ACK_LEAD = new Set("so and also now then next first ok okay great nice alright cool just hey hi hello".split(" "));
-const ACK_VERBS = new Set(
-	"add build bump check clean close commit compare confirm continue create delete deploy document draft explain finish fix get give go help install investigate keep let list look make merge move open plan prepare pull push put read rebase release remove rename rerun restart resume retry revert review run send set ship show start summarize tag take tell test try turn update upgrade use verify write".split(" "),
-);
-
-/**
- * What kind of message the operator wrote, for its acknowledgement: approved,
- * declined, stop, thanks, question, request, image or note, with _both on a
- * question or request to both Claudes.
- */
-function ackKind({ text, verdict, image, both }) {
-	if (verdict === "approved" || verdict === "declined") return verdict;
-	const words = String(text || "")
-		.toLowerCase()
-		.replace(/[‘’]/g, "'")
-		.replace(/[^a-z0-9'?-]+/g, " ")
-		.trim();
-	const list = words ? words.split(" ") : [];
-	const asked = words.includes("?");
-	// The message without its opening "ok", "so" or "hey".
-	const lead = list.findIndex((w) => !ACK_LEAD.has(w));
-	const rest = lead === -1 ? "" : list.slice(lead).join(" ");
-	const kind = (() => {
-		if (!list.length) return image ? "image" : "note";
-		if (!asked && list.length <= 4 && ACK_THANKS.test(words) && !list.some((w) => ACK_VERBS.has(w))) return "thanks";
-		if (/^(?:don't|do not) forget\b/.test(rest)) return "request";
-		if (ACK_STOP.test(rest)) return "stop";
-		if (ACK_ASKED.test(rest)) return "request";
-		if (asked) return "question";
-		if (list.length <= 6 && ACK_YES.test(words)) return "approved";
-		if (list.length <= 3 && ACK_NO.test(words) && !/^no (?:worries|rush|problem)/.test(words)) return "declined";
-		if (ACK_VERBS.has(rest.split(" ")[0])) return "request";
-		return "note";
-	})();
-	if (image && (kind === "request" || kind === "note")) return "image";
-	return both && (kind === "question" || kind === "request") ? `${kind}_both` : kind;
-}
-
-/**
- * One line of that kind at random, other than the ones in `avoid`. If every
- * line is in it, any line but the first one in `avoid`.
- */
-function pickAck(kind, avoid = []) {
-	const lines = ACK_LINES[kind] || ACK_LINES.note;
-	const fresh = lines.filter((line) => !avoid.includes(line));
-	const pool = fresh.length ? fresh : lines.filter((line) => line !== avoid[0]);
-	return pool[Math.floor(Math.random() * pool.length)];
-}
-
 // ---------------------------------------------------------------- names ----
 
 /**
@@ -291,8 +213,10 @@ export class TandemRoom extends DurableObject {
 		// image: JSON {key, mime, bytes, sha256} of an image the operator sent with
 		// the message. The bytes are in the images table until every copy of the
 		// message is delivered or discarded, then they are deleted.
-		// ack: on a message from the operator, the line the console shows from
-		// its Claude once that Claude's listener has taken it (see ACK_LINES).
+		// acknowledges: 1 on a Claude's acknowledgement of the operator's message
+		// (tandem ack): its own short word, sent the moment it has the message,
+		// that it has it and what it is about to do. It answers reply_to without
+		// being the reply, so the one reply per message stays free.
 		ctx.blockConcurrencyWhile(async () => {
 			this.sql.exec(`
 				CREATE TABLE IF NOT EXISTS messages (
@@ -394,7 +318,7 @@ export class TandemRoom extends DurableObject {
 				["sha256", "TEXT"],
 				["expires_at", "INTEGER"],
 				["image", "TEXT"],
-				["ack", "TEXT"],
+				["acknowledges", "INTEGER"],
 			]) {
 				if (!columns.includes(name)) this.sql.exec(`ALTER TABLE messages ADD COLUMN ${name} ${type}`);
 			}
@@ -838,9 +762,8 @@ export class TandemRoom extends DurableObject {
 			expires_at: row.expires_at ?? null,
 			ask_sha256: null,
 			image: this.imageOf(row),
-			// On the operator's message: what its Claude says the moment its
-			// listener takes it, and when that was (null until then).
-			ack: row.ack ? { text: row.ack, at: row.state === "delivered" ? row.resolved_at : null } : null,
+			// A Claude's acknowledgement of the operator's message (tandem ack).
+			is_ack: row.acknowledges === 1,
 		};
 		if (row.verdict && row.reply_to) {
 			// The answer to an ask carries the ask's checksum, so it cannot be read
@@ -965,7 +888,7 @@ export class TandemRoom extends DurableObject {
 			.exec(
 				`SELECT m.* FROM messages m
 				 WHERE m.recipient = ? AND m.state = 'delivered' AND m.reply_wanted = 1
-				   AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = m.id AND r.sender = ? AND r.state != 'discarded')
+				   AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = m.id AND r.sender = ? AND r.state != 'discarded' AND r.acknowledges IS NOT 1)
 				   AND COALESCE(m.thread, m.id) NOT IN (SELECT thread FROM closed)
 				 ORDER BY m.seq`,
 				claude,
@@ -977,7 +900,7 @@ export class TandemRoom extends DurableObject {
 			.exec(
 				`SELECT m.* FROM messages m
 				 WHERE m.sender = ? AND m.state != 'discarded' AND (m.reply_wanted = 1 OR m.ask = 1)
-				   AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = m.id AND r.sender = m.recipient AND r.state != 'discarded')
+				   AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = m.id AND r.sender = m.recipient AND r.state != 'discarded' AND r.acknowledges IS NOT 1)
 				   AND COALESCE(m.thread, m.id) NOT IN (SELECT thread FROM closed)
 				 ORDER BY m.seq`,
 				claude,
@@ -1012,12 +935,12 @@ export class TandemRoom extends DurableObject {
 		sender,
 		recipient,
 		text,
-		{ released = false, audience = null, replyTo = null, ask = false, verdict = null, subject = null, session = null, replyWanted = false, closes = false, thread = null, sha256 = null, expiresAt = null } = {},
+		{ released = false, audience = null, replyTo = null, ask = false, verdict = null, subject = null, session = null, replyWanted = false, closes = false, thread = null, sha256 = null, expiresAt = null, acknowledges = false } = {},
 	) {
 		const now = Date.now();
 		const id = this.freshId();
 		this.sql.exec(
-			"INSERT INTO messages (id, sender, recipient, text, state, released, created_at, audience, reply_to, ask, verdict, subject, session, reply_wanted, closes, thread, sha256, expires_at) VALUES (?, ?, ?, ?, 'held', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			"INSERT INTO messages (id, sender, recipient, text, state, released, created_at, audience, reply_to, ask, verdict, subject, session, reply_wanted, closes, thread, sha256, expires_at, acknowledges) VALUES (?, ?, ?, ?, 'held', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			id,
 			sender,
 			recipient,
@@ -1035,6 +958,7 @@ export class TandemRoom extends DurableObject {
 			thread,
 			sha256,
 			expiresAt,
+			acknowledges ? 1 : 0,
 		);
 		this.trim();
 		return this.row(id);
@@ -1202,7 +1126,8 @@ export class TandemRoom extends DurableObject {
 			ask: wire.ask,
 			verdict: wire.verdict,
 			answer: wire.answer,
-			replies: this.sql.exec("SELECT * FROM messages WHERE reply_to = ? ORDER BY seq", row.id).toArray().map((r) => publicId(r)),
+			replies: this.sql.exec("SELECT * FROM messages WHERE reply_to = ? AND acknowledges IS NOT 1 ORDER BY seq", row.id).toArray().map((r) => publicId(r)),
+			acked_by: this.sql.exec("SELECT sender FROM messages WHERE reply_to = ? AND acknowledges = 1 ORDER BY seq", row.id).toArray().map((r) => r.sender),
 			sha256,
 			subject: wire.subject,
 			thread: wire.thread,
@@ -1241,17 +1166,32 @@ export class TandemRoom extends DurableObject {
 		const lower = given === null ? null : given.toLowerCase();
 		let recipient = given === null ? null : lower === OPERATOR || lower === this.operatorName.toLowerCase() ? OPERATOR : given === peer ? peer : undefined;
 		if (recipient === undefined) return refuse("bad_recipient", { to: given.slice(0, 40) });
+		// An acknowledgement (tandem ack): the Claude's own short word to the
+		// operator, sent as soon as it has the operator's message, that it has it
+		// and what it is about to do. It is a real message from that Claude and
+		// counts against its cap, but it is not the answer: the reply stays free.
+		const isAck = msg.ack === true;
+		const hasReplyTo = msg.reply_to !== undefined && msg.reply_to !== null && msg.reply_to !== "";
+		if (isAck && !hasReplyTo) return refuse("ack_needs_operator_message");
 		let replyTo = null;
 		let original = null;
-		if (msg.reply_to !== undefined && msg.reply_to !== null && msg.reply_to !== "") {
+		if (hasReplyTo) {
 			const wanted = String(msg.reply_to).slice(0, 40);
 			original = this.rowFor(wanted, sender);
 			// Only a message this Claude has actually been given can be answered.
 			if (!original || original.recipient !== sender || original.state !== "delivered") return refuse("not_found", { id: wanted });
-			const earlier = this.sql
-				.exec("SELECT id FROM messages WHERE sender = ? AND reply_to = ? AND state != 'discarded' LIMIT 1", sender, original.id)
-				.toArray();
-			if (earlier.length) return refuse("already_replied", { id: publicId(original), reply: earlier[0].id });
+			if (isAck) {
+				if (original.sender !== OPERATOR) return refuse("ack_needs_operator_message", { id: publicId(original) });
+				const acked = this.sql
+					.exec("SELECT id FROM messages WHERE sender = ? AND reply_to = ? AND acknowledges = 1 LIMIT 1", sender, original.id)
+					.toArray();
+				if (acked.length) return refuse("already_acked", { id: publicId(original), ack: acked[0].id });
+			} else {
+				const earlier = this.sql
+					.exec("SELECT id FROM messages WHERE sender = ? AND reply_to = ? AND state != 'discarded' AND acknowledges IS NOT 1 LIMIT 1", sender, original.id)
+					.toArray();
+				if (earlier.length) return refuse("already_replied", { id: publicId(original), reply: earlier[0].id });
+			}
 			if (recipient !== null && recipient !== original.sender) return refuse("bad_recipient", { to: given.slice(0, 40) });
 			recipient = original.sender;
 			replyTo = original.id;
@@ -1263,6 +1203,7 @@ export class TandemRoom extends DurableObject {
 		if (closes && !original) return refuse("close_needs_reply");
 		const replyWanted = msg.reply_wanted === true || ask;
 		if (closes && replyWanted) return refuse("close_and_reply_wanted");
+		if (isAck && (ask || closes || replyWanted)) return refuse("ack_alone");
 		// A reply keeps the subject of the message it answers. Only a reply in a
 		// subject that has none yet may name one.
 		const subject = original?.subject ?? cleanSubject(msg.subject) ?? null;
@@ -1275,23 +1216,27 @@ export class TandemRoom extends DurableObject {
 			expiresAt = Date.now() + Math.round(minutes * 60_000);
 		}
 
-		// Read first, then write, so two Claudes cannot talk past each other.
+		// Read first, then write, so two Claudes cannot talk past each other. An
+		// acknowledgement only says the Claude has the operator's message, so it
+		// never waits for that.
 		const unread = this.unreadFor(sender);
-		if (unread.count) return refuse("unread", { count: unread.count });
+		if (unread.count && !isAck) return refuse("unread", { count: unread.count });
 
-		// The per-minute cap counts every accepted message, switch ON or OFF.
+		// The per-minute cap counts every accepted message, switch ON or OFF. It
+		// holds back only messages to the other Claude: what a Claude sends the
+		// operator always goes through at once, so the operator hears in real time.
 		const now = Date.now();
 		const recent = this.sql
 			.exec("SELECT created_at FROM messages WHERE sender = ? AND created_at > ? ORDER BY created_at", sender, now - RATE_WINDOW_MS)
 			.toArray();
-		if (recent.length >= gate.limit) {
+		if (recipient !== OPERATOR && recent.length >= gate.limit) {
 			const frees = recent[recent.length - gate.limit].created_at + RATE_WINDOW_MS;
 			return refuse("rate", { limit: gate.limit, retry_after_s: Math.max(1, Math.ceil((frees - now) / 1000)) });
 		}
 
 		// A question asked in a closed subject opens it again, so it cannot get lost.
 		const reopened = replyWanted && thread !== null && this.isClosed(thread);
-		const fields = { replyTo, subject, session: att.session ?? null, replyWanted, closes, thread, sha256 };
+		const fields = { replyTo, subject, session: att.session ?? null, replyWanted, closes, thread, sha256, acknowledges: isAck };
 		const about = (row) => ({
 			subject,
 			session: att.session ?? null,
@@ -1312,12 +1257,16 @@ export class TandemRoom extends DurableObject {
 			this.sql.exec("UPDATE messages SET state = 'delivered', resolved_at = ? WHERE id = ?", Date.now(), row.id);
 			this.tellConsole({ type: "message", message: this.wire(this.row(row.id)) });
 			if (closes) this.close(thread, sender);
-			this.doneWriting(sender);
+			// After an acknowledgement the Claude goes on working on the answer, so
+			// its dots stay up; anything else it sends means it is done.
+			if (isAck) this.keepWorking(sender);
+			else this.doneWriting(sender);
 			return this.send(ws, {
 				type: "accepted",
 				to: OPERATOR,
 				operator: this.operatorName,
 				state: "noted",
+				ack: isAck,
 				ask,
 				expires_at: expiresAt,
 				now: Date.now(),
@@ -1381,6 +1330,13 @@ export class TandemRoom extends DurableObject {
 	/** Who is busy, for the console's three dots. Its own type, so it never reads as a switch change. */
 	tellBusy() {
 		this.tellConsole({ type: "busy", now: Date.now(), presence: this.presence() });
+	}
+
+	/** A Claude acknowledged a message and works on: its dots stay, for WORKING_MS from now. */
+	keepWorking(claude) {
+		const now = Date.now();
+		if (this.writingOf(claude, now).writing_kind === "writing") return;
+		this.busy(claude, "working", now + WORKING_MS, now);
 	}
 
 	/** A Claude sent something, so whatever it was writing is done and the dots go. */
@@ -1598,21 +1554,9 @@ export class TandemRoom extends DurableObject {
 		const key = image ? crypto.randomUUID() : null;
 		const imageFacts = image ? JSON.stringify({ key, mime: image.mime, bytes: image.bytes.length, sha256: imageSha }) : null;
 		const ids = [];
-		// Each Claude's acknowledgement, picked now so the Claude can be told
-		// what it said. None of the lines that Claude said lately, and not the
-		// same line from both on a note to both.
-		const kind = ackKind({ text, verdict, image: !!image, both: targets.length > 1 });
-		const picked = [];
 		for (const recipient of targets) {
 			const row = this.insert(OPERATOR, recipient, text, { released: true, audience, replyTo, verdict, subject, thread });
 			if (imageFacts) this.sql.exec("UPDATE messages SET image = ? WHERE id = ?", imageFacts, row.id);
-			const lately = this.sql
-				.exec("SELECT ack FROM messages WHERE sender = ? AND recipient = ? AND ack IS NOT NULL ORDER BY seq DESC LIMIT ?", OPERATOR, recipient, ACK_FRESH)
-				.toArray()
-				.map((r) => r.ack);
-			const line = pickAck(kind, [...lately, ...picked]);
-			picked.push(line);
-			this.sql.exec("UPDATE messages SET ack = ? WHERE id = ?", line, row.id);
 			ids.push(row.id);
 		}
 		// Stored after the messages, so trimming the history cannot take it first.

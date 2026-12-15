@@ -358,7 +358,31 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		assert(/\[tandem\] message [0-9a-f]{8} from Sam \(typed in the Tandem console\)\n/.test(r.stdout), "marked as Sam's");
 		assert(r.stdout.includes("| C12 a note from the console"), "text printed");
 		assert(!r.stdout.includes("also sent to"), "a note to one Claude is not marked as going to both");
-		assert(/\n\[tandem\] Sam already sees "[A-Z][^"\n]{1,79}" from you under this message, shown as your listener took it\. No need to say you have it\.\n\| C12/.test(r.stdout), `told what the console showed from it:\n${r.stdout}`);
+		const id = (r.stdout.match(/\[tandem\] message ([0-9a-f]{8}) from Sam/) || [])[1];
+		assert(
+			r.stdout.includes(`\n[tandem] Sam is waiting to hear that you have this. Right after starting your listener again, before anything else: tandem ack --as claude-b ${id} "<a few words of your own: that you have it, and what you are about to do>". Then do it, and answer with tandem send --as claude-b --reply-to ${id}.\n| C12`),
+			`told to acknowledge it first:\n${r.stdout}`,
+		);
+		// The Claude acknowledges in its own words: a real message to Sam, which leaves its reply free.
+		con.drop("message");
+		const shown = con.next("message");
+		const ack = await run(pcB, ["ack", "--as", "claude-b", id, "Reading", "the", "console", "note", "now."]);
+		eq(ack.code, 0, `tandem ack: ${ack.stdout}${ack.stderr}`);
+		assert(
+			new RegExp(`^\\[tandem\\] acknowledged Sam's message ${id} \\(id [0-9a-f]{8}\\)\\. It shows in the Tandem console now\\. Your one reply to it is still free: answer with tandem send --as claude-b --reply-to ${id} when you have something\\.\n`).test(ack.stdout),
+			`says what it did:\n${ack.stdout}`,
+		);
+		const m = (await shown).message;
+		eq(m.from, "claude-b", "the console shows it from claude-b");
+		eq(m.is_ack, true, "as an acknowledgement");
+		eq(m.text, "Reading the console note now.", "in its own words");
+		const twice = await run(pcB, ["ack", "--as", "claude-b", id, "again"]);
+		eq(twice.code, 8, "once per message");
+		assert(twice.stdout.includes(`refused: you already acknowledged ${id}`), twice.stdout);
+		eq((await run(pcB, ["ack", "--as", "claude-b", id])).code, 1, "it needs words");
+		const reply = await run(pcB, ["send", "--as", "claude-b", "--reply-to", id, "C12 done."]);
+		eq(reply.code, 0, `the reply is still free: ${reply.stdout}`);
+		con.drop("message");
 	}],
 	["a note to both Claudes says so to each of them", async () => {
 		const la = await listener(con, pcA, "claude-a");
