@@ -1655,7 +1655,11 @@
 			}
 			const note = document.createElement("p");
 			note.className = "img-note";
-			const where = m.image.stored ? "The relay keeps it until it is delivered." : "It has been delivered or discarded, and the relay has deleted it.";
+			// A note to both is one copy per Claude. The relay keeps the image until
+			// the last copy is delivered, and only that copy's update says it is gone.
+			const copies = m.group ? [...state.messages.values()].filter((c) => c.group === m.group) : [m];
+			const kept = copies.some((c) => c.image?.stored && c.state === "held");
+			const where = kept ? "The relay keeps it until it is delivered." : "It has been delivered or discarded, and the relay has deleted it.";
 			note.textContent = `Image, ${kb(m.image.bytes)}, sha256 ${m.image.sha256}. ${where}${url ? "" : " This window did not send it, so it cannot show it."}`;
 			ui.readerBody.append(note);
 		}
