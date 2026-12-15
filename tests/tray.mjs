@@ -375,7 +375,44 @@ await group("Tandem Listener and tandem wait", [
 		const r = await w.done;
 		eq(r.code, 6, "exit code");
 		assert(r.stderr.includes("the relay refused this PC's secret for claude-c"), "says why");
+		assert(r.stderr.includes("tandem forget --as claude-c"), "says how to take it off this PC");
 		eq(ctl.of("claude-a").state, "listening", "the others keep listening");
+	}],
+	["tandem forget takes a refused Claude off this PC: its secret goes, the Tandem Listener drops it, and Start all does not bring it back", async () => {
+		const states = ctl.states;
+		const r = await tandem(["forget", "--as", "claude-c"]).done;
+		eq(r.code, 0, "exit code");
+		assert(r.stdout.includes("removed claude-c's secret from this PC"), "says the secret went: " + r.stdout);
+		assert(r.stdout.includes("the Tandem Listener here no longer listens for claude-c"), "says the Listener dropped it");
+		assert(r.stdout.includes("tandem init --as claude-c"), "says how to bring it back");
+		assert(!existsSync(path.join(pc, "secret-claude-c")), "the secret file is gone");
+		await until(() => ctl.states > states && !ctl.of("claude-c"), "claude-c to leave the Tandem Listener's state");
+		ctl.cmd("start");
+		ctl.cmd("start", "claude-c");
+		await sleep(500);
+		eq(ctl.of("claude-c"), undefined, "Start all and Start claude-c do not bring it back");
+		eq(ctl.of("claude-a").state, "listening", "claude-a keeps listening");
+		eq(ctl.of("claude-b").state, "listening", "claude-b keeps listening");
+		const again = await tandem(["forget", "--as", "claude-c"]).done;
+		eq(again.code, 0, "a second forget is no error");
+		assert(again.stdout.includes("this PC held no secret for claude-c"), "and says there was none: " + again.stdout);
+		const config = JSON.parse(readFileSync(path.join(pc, "config.json"), "utf8"));
+		eq(config.client, "claude-a", "this PC's default Claude is left alone");
+	}],
+	["a chat still waiting for a Claude taken off this PC ends with code 6 and is told not to start again", async () => {
+		const w = tandem(["wait", "--as", "claude-b"]);
+		await until(() => ctl.of("claude-b")?.chat, "claude-b's chat to wait");
+		const r = await tandem(["forget", "--as", "claude-b"]).done;
+		eq(r.code, 0, "forget");
+		const done = await w.done;
+		eq(done.code, 6, "the wait's exit code");
+		assert(done.stderr.includes("claude-b was taken off this PC"), "says why: " + done.stderr);
+		assert(done.stderr.includes("Do not start it again on this PC"), "and not to start again");
+		eq(ctl.of("claude-b"), undefined, "the Tandem Listener dropped claude-b");
+		eq(ctl.of("claude-a").state, "listening", "claude-a keeps listening");
+		const next = await tandem(["wait", "--as", "claude-b", "--timeout", "5"]).done;
+		eq(next.code, 1, "a new wait for it does not start");
+		assert(next.stderr.includes("no secret for claude-b"), "and says there is no secret: " + next.stderr);
 	}],
 ]);
 

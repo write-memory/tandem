@@ -235,6 +235,33 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		const st = await run(pcA, ["status", "--as", "claude-a"], { env: bad });
 		eq(st.code, 6, "status exit code");
 		assert(/REFUSED/.test(st.stdout), "status says refused");
+		assert(l.stderr.includes("tandem forget --as claude-a"), "says how to take a moved Claude off this PC");
+	}],
+	["tandem forget takes a Claude off a PC: its secret goes, and the only other Claude becomes the default", async () => {
+		// A PC of its own: one that held claude-x before it moved, and claude-y.
+		const moved = path.join(root, "moved-pc");
+		eq((await run(moved, ["init", "--as", "claude-x", "--relay", BASE])).code, 0, "init claude-x");
+		eq((await run(moved, ["init", "--as", "claude-y"])).code, 0, "init claude-y");
+		const config = () => JSON.parse(readFileSync(path.join(moved, "config.json"), "utf8"));
+		eq(config().client, "claude-x", "claude-x is the default, as the first one made here");
+		eq((await run(moved, ["forget"])).code, 2, "the Claude must be named");
+		eq((await run(moved, ["forget", "--as", "Claude_X"])).code, 1, "a name that cannot be a client is refused");
+		const f = await run(moved, ["forget", "--as", "claude-x"]);
+		eq(f.code, 0, "exit code");
+		assert(f.stdout.includes("removed claude-x's secret from this PC"), "says the secret went: " + f.stdout);
+		assert(f.stdout.includes("claude-y is now this PC's default Claude"), "says who the default is now");
+		assert(!f.stdout.includes("Tandem Listener"), "no Tandem Listener runs here, so it says nothing about one");
+		eq(config().client, "claude-y", "the default in config.json");
+		eq(config().relay, BASE, "the relay address is kept");
+		if (!WINE) assert(!existsSync(path.join(moved, "secret-claude-x")), "the secret file is gone");
+		eq((await run(moved, ["fingerprint", "--as", "claude-x"])).code, 1, "no fingerprint for it any more");
+		const y = await run(moved, ["forget", "--as", "claude-y"]);
+		assert(y.stdout.includes("claude-y is no longer this PC's default Claude"), "the last one leaves no default: " + y.stdout);
+		eq(config().client, undefined, "no default in config.json");
+		const env = await run(moved, ["forget", "--as", "claude-z"], { env: { TANDEM_SECRET_CLAUDE_Z: gen() } });
+		eq(env.code, 0, "a Claude given only in the environment");
+		assert(env.stdout.includes("this PC held no secret for claude-z"), "none in the store");
+		assert(env.stdout.includes("TANDEM_SECRET_CLAUDE_Z still gives a secret"), "and says to remove the variable");
 	}],
 	["switch OFF: the sender is told its message is held, and the listener keeps waiting", async () => {
 		await openConsole();

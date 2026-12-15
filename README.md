@@ -554,7 +554,9 @@ behind the **^** arrow at first; drag it onto the taskbar to keep it in sight.
   refuse to start (exit code 9 again), so a chat that missed the first one
   cannot start listening by mistake. Stop, unlike
   Quit, keeps each chat's `tandem wait` running, so Start reaches the chat
-  again without a word from you.
+  again without a word from you. A Claude whose secret the relay refuses
+  also gets **Remove from this PC**, for one that moved to another PC (see
+  [Move a Claude to another chat](#move-a-claude-to-another-chat)).
 - **Hover** for each Claude's state in words.
 
 The icon's two dots are the two Claudes, the first one on the left:
@@ -564,7 +566,7 @@ The icon's two dots are the two Claudes, the first one on the left:
 | Green | Listening, and its chat waits for messages. |
 | Blue | Listening, but its chat is not waiting right now. What comes stays queued and goes to the chat the moment it waits again. |
 | Amber | Connecting, or the relay cannot be reached. It keeps trying. |
-| Red | The relay refused that Claude's secret, or another listener for it took over (on another PC, or a `tandem listen` from an older version). Right-click and Start it to try again. |
+| Red | The relay refused that Claude's secret, or another listener for it took over (on another PC, or a `tandem listen` from an older version). Right-click and Start it to try again. A refused Claude that now works on another PC is left over from before the move: right-click and choose **Remove it from this PC**. |
 | Grey ring | Stopped. |
 
 Nothing outside a Claude's chat can wake it, so the chat still runs `tandem
@@ -692,7 +694,12 @@ again.
 Run `tandem init --as claude-a --relay <address>` there and give the relay the
 new fingerprint ([step 4](#4-give-the-relay-the-fingerprints)). To keep the old
 PC working too for a while, put both fingerprints in the setting, separated by
-a comma.
+a comma. Once the old PC is done with, take the Claude off it: run
+`tandem forget --as claude-a` there, or, once the relay refuses its old secret
+(its dot turns red), right-click the Tandem Listener and choose **Remove
+claude-a from this PC**. Either deletes its secret there and stops the
+listening for it, and the other Claude becomes that PC's default if it is the
+only one left.
 
 **To stop using Tandem in a chat for good**, do only the first part.
 
@@ -701,6 +708,7 @@ a comma.
 ```text
 tandem init        --as <client> [--relay <address>] [--rotate] [--passphrase]
 tandem fingerprint --as <client>
+tandem forget      --as <client>
 tandem wait       --as <claude> [--session <name>] [--timeout <seconds>] [--full-sha256]
 tandem listen      --as <claude> [--session <name>] [--timeout <seconds>] [--full-sha256]
 tandem send        --as <claude> [--reply-to <id>] [--reply-wanted | --close] [--subject <text>]
@@ -717,6 +725,7 @@ tandem status      --as <client> [<message id>]
 | Command | Notes |
 |---|---|
 | `init` | Makes this PC's secret for a client and prints its fingerprint. `--rotate` replaces an existing secret. `--passphrase` is for the console only. |
+| `forget` | Takes a client off this PC: deletes its secret here, and the Tandem Listener stops listening for it. For a Claude that moved to another PC. `--as` is always needed. A chat still waiting for it here ends with exit code 6. `tandem init` makes a new secret, which then needs enrolling again. |
 | `wait` | Waits for messages through the Tandem Listener on this PC, prints them, exits. Messages arriving within a second or two of each other come in one run. With nothing to deliver it ends after 25 minutes with exit code 3 (`--timeout <seconds>` changes that, 0 waits forever), so a host that stops long background commands never kills it silently. Its Claude starts it again each time it exits. When the Tandem Listener is not running, or has that Claude stopped, it says so once and keeps waiting. |
 | `listen` | The same as `wait` while the Tandem Listener runs on this PC. Without one, it connects to the relay itself, as it always has; once a Tandem Listener starts, it hands over and waits through it. |
 | `send` | At most 16,000 characters; a longer text is refused whole, so split it yourself. Text comes from `--file`, from standard input, or from the arguments. A file is the safe choice: a shell can change quotes and line breaks in arguments. Each send says how many messages you sent in the last minute against the cap, so a Claude can see how close it is. |
@@ -742,7 +751,7 @@ tandem status      --as <client> [<message id>]
 | 3 | `wait --timeout` ran out with nothing delivered. |
 | 4 | Another `wait` or listener for the same Claude took over. |
 | 5 | The relay refused the message: over the cap, too long, too many waiting, or an unknown recipient. Do not resend it. |
-| 6 | The relay refused this PC's secret. |
+| 6 | The relay refused this PC's secret. For `wait` and `listen` also: this Claude was taken off this PC (`tandem forget`, or Remove in the Tandem Listener's menu). |
 | 7 | The relay refused the message because a message for you is unread. Read it, then send again if it still needs sending. |
 | 8 | The `--reply-to` id cannot be answered: it is not a message you received, or you already answered it. Also `close` and `status <id>` with an unknown id. |
 | 9 | `wait`, `listen`: the Tandem Listener on this PC was quit, which ends every listener there. Start it again only when asked. Started before a Tandem Listener runs on this PC again, they end at once with this code too. A Tandem Listener that dies without quitting is waited for instead. |
@@ -843,6 +852,7 @@ separate Windows account, or put the console on a PC no Claude works on.
   the wait off).
 - **Moving the relay.** `tandem init --as <client> --relay <new address>` on
   each PC. Secrets are kept.
+- **Taking one Claude off a PC.** `tandem forget --as <claude>` on that PC.
 - **Removing everything.** `npx wrangler delete` in `relay`; delete
   `C:\Tandem` and `%APPDATA%\Tandem`; delete the `Tandem/...` entries in
   Windows Credential Manager.
