@@ -642,11 +642,11 @@
 	function setPaused(claude, paused) {
 		if (!state.online || !state.canPause || !claude) return;
 		if (!!state.presence[claude]?.paused === paused) return;
+		// Like the switch, your own click adds no line to the log: the lamp and
+		// the word under the name show it.
 		send({ type: "pause", claude, paused });
 		if (paused) state.wantPaused.add(claude);
 		else state.wantPaused.delete(claude);
-		const at = clock.format(new Date());
-		switchNote(paused ? `You paused ${claude} at ${at}. Nothing reaches it until you resume it.` : `You resumed ${claude} at ${at}.`);
 	}
 
 	/**

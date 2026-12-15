@@ -260,7 +260,7 @@ await test("Pause keeps everything from one Claude while its listener runs, and 
 	eq(await page.textContent(".sub-b .presence"), "paused", "its word says paused");
 	eq(await page.textContent(".sub-b .pause"), "Resume", "the button now resumes it");
 	eq(await page.locator(".sub-a.paused").count(), 0, "the other Claude is not paused");
-	assert((await page.locator(".switch-note").allTextContents()).some((t) => /^You paused claude-b at \d\d:\d\d:\d\d\. Nothing reaches it until you resume it\.$/.test(t)), "the log says when");
+	assert(!(await page.locator(".switch-note").allTextContents()).some((t) => t.includes("paused")), "like the switch, your own click adds no line to the log");
 	await trayWhere((t) => JSON.stringify(t.claudes.map((c) => [c.name, c.paused])) === JSON.stringify([["claude-a", false], ["claude-b", true]]), "the tray icon is told claude-b is paused");
 	const r = await say("claude-a", "T12p for a paused claude-b");
 	eq(r.peer_paused, true, "the sender is told it is paused");
@@ -273,7 +273,6 @@ await test("Pause keeps everything from one Claude while its listener runs, and 
 	await waitStatus(page, "T12p for a paused", "received");
 	await page.waitForSelector(".sub-b:not(.paused)");
 	eq(await page.textContent(".sub-b .presence"), "listening", "listening again");
-	assert((await page.locator(".switch-note").allTextContents()).some((t) => /^You resumed claude-b at \d\d:\d\d:\d\d\.$/.test(t)), "the log says when it was resumed");
 });
 
 await test("the tray menu works the window's own controls, and the tray is told the switch and both lamps", async () => {
@@ -283,7 +282,7 @@ await test("the tray menu works the window's own controls, and the tray is told 
 	await page.waitForSelector(".sub-a.paused");
 	bridge.tray({ action: "pause", claude: "claude-a", paused: true });
 	await sleep(300);
-	eq((await page.locator(".switch-note").allTextContents()).filter((t) => t.startsWith("You paused claude-a")).length, 1, "pausing what is already paused does nothing");
+	eq(await page.locator(".sub.paused").count(), 1, "pausing what is already paused changes nothing");
 	bridge.tray({ action: "pause_all", paused: true });
 	await page.waitForSelector(".sub-b.paused");
 	eq(await page.locator(".sub.paused").count(), 2, "Pause both");
@@ -293,7 +292,7 @@ await test("the tray menu works the window's own controls, and the tray is told 
 	bridge.tray({ action: "switch" });
 	await page.waitForSelector(".channel:not(.open)");
 	await trayWhere((t) => !t.open, "the tray shows the switch off");
-	assert((await page.locator(".switch-note").allTextContents()).some((t) => t.startsWith("You turned the switch off")), "the switch going off from the tray is yours, and the log says so");
+	assert(!(await page.locator(".switch-note").allTextContents()).some((t) => t.startsWith("The relay turned the switch off")), "the switch going off from the tray counts as yours, not the relay's");
 	bridge.tray({ action: "switch", open: false });
 	await sleep(300);
 	eq(await page.getAttribute("#switch", "aria-checked"), "false", "\"Turn the switch off\" leaves an off switch off");
