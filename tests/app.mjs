@@ -94,6 +94,8 @@ async function launch(env = {}) {
 			HOME: process.env.HOME,
 			DISPLAY: display,
 			TANDEM_CONFIG_DIR: pcA,
+			// The console starts the Tandem Listener when it opens; only the test made for that lets it.
+			TANDEM_NO_LISTENER: "1",
 			TAURI_WEBVIEW_AUTOMATION: "true",
 			WEBKIT_DISABLE_COMPOSITING_MODE: "1",
 			WEBKIT_DISABLE_DMABUF_RENDERER: "1",
@@ -173,6 +175,7 @@ async function test(title, fn) {
 
 console.log("\nConsole program (Linux build) with two tandem listeners");
 let listenerB = null;
+let trayPid = null;
 
 try {
 	await test("the program starts, finds its secret, and connects with the switch off", async () => {
@@ -466,7 +469,38 @@ try {
 		assert(title.includes(`sha256 ${line[3]}`), `the program shows the same sha256: ${title}`);
 		await quit();
 	});
+
+	await test("opening the console starts the Tandem Listener, which keeps listening after the console closes", async () => {
+		const info = path.join(pcA, "listener.json");
+		assert(!existsSync(info), "no Tandem Listener before");
+		await launch({ TANDEM_RELAY: BASE, TANDEM_NO_LISTENER: "" });
+		for (let i = 0; i < 100 && !existsSync(info); i++) await sleep(100);
+		assert(existsSync(info), "the Tandem Listener started and says where it answers");
+		trayPid = JSON.parse(readFileSync(info, "utf8")).pid;
+		// Its lamp may still be lit from a message it was just handed; the tooltip says who holds it.
+		await until("claude-a held by the Tandem Listener", "return (document.querySelector('.sub-a .presence').title || '').includes('Tandem Listener');");
+		await shot("app-10-tray-listener");
+		await quit();
+		await sleep(1000);
+		let alive = true;
+		try {
+			process.kill(trayPid, 0);
+		} catch {
+			alive = false;
+		}
+		assert(alive, "the Tandem Listener keeps running after the console closed");
+		// A chat's wait goes through it.
+		const w = tandem(pcA, ["wait", "--as", "claude-a", "--timeout", "3"]);
+		const r = await w.done;
+		eq(r.code, 3, "nothing arrived");
+		assert(r.stderr.includes("through the Tandem Listener"), `it waited through the Tandem Listener:\n${r.stderr}`);
+	});
 } finally {
+	if (trayPid) {
+		try {
+			process.kill(trayPid, "SIGTERM");
+		} catch {}
+	}
 	await quit().catch(() => {});
 	for (const c of children) {
 		try {

@@ -76,8 +76,6 @@ export async function startBridge({ port, relay, secret, pref = null, passphrase
 	// Test hook: cut every page's relay connection, as a network drop would, and keep
 	// it from coming back for holdMs.
 	const droppers = new Set();
-	// Test hook: a choice in the tray menu, which the exe passes to the page as a "tray" event.
-	const trayers = new Set();
 	wss.on("connection", (page) => {
 		let link = null; // relay socket
 		let holdUntil = 0;
@@ -86,8 +84,6 @@ export async function startBridge({ port, relay, secret, pref = null, passphrase
 			if (link) link.close();
 		};
 		droppers.add(dropper);
-		const trayer = (payload) => emit("tray", payload);
-		trayers.add(trayer);
 		let pinger = null;
 		let stopped = false;
 		let unlocked = false;
@@ -177,12 +173,6 @@ export async function startBridge({ port, relay, secret, pref = null, passphrase
 				state.pref = Math.max(1, Math.min(60, args.perMinute));
 				return reply(null);
 			}
-			if (cmd === "tray_state") {
-				// What the tray icon would show: the switch, each Claude's lamp, the menu.
-				state.tray = args.view;
-				state.trayCalls = (state.trayCalls || 0) + 1;
-				return reply(null);
-			}
 			if (cmd === "save_export") {
 				state.exports = [...(state.exports || []), { name: args.name, text: args.text }];
 				return reply(`C:\\Users\\test\\Downloads\\${args.name}`);
@@ -199,7 +189,6 @@ export async function startBridge({ port, relay, secret, pref = null, passphrase
 		// Closing the page is closing the window: the relay connection goes with it.
 		page.on("close", () => {
 			droppers.delete(dropper);
-			trayers.delete(trayer);
 			stopped = true;
 			clearTimeout(retryTimer);
 			clearInterval(pinger);
@@ -214,9 +203,6 @@ export async function startBridge({ port, relay, secret, pref = null, passphrase
 		state,
 		drop: (holdMs = 0) => {
 			for (const d of droppers) d(holdMs);
-		},
-		tray: (payload) => {
-			for (const t of trayers) t(payload);
 		},
 		close: () =>
 			new Promise((resolve) => {
