@@ -841,6 +841,7 @@ await group("K. each Claude acknowledges the operator's message as it takes it",
 				["no", "declined"],
 				["why is the build red?", "question"],
 				["merge 604 and rerun the suite", "request"],
+				["sync", "request"],
 				["485 went into main during the hold", "note"],
 			];
 			for (const [text, kind] of kinds) {

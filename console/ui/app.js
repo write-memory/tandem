@@ -88,6 +88,8 @@
 		build: null,
 		// The relay's version from its hello: "" when it does not say.
 		relayVersion: "",
+		// The relay version the log last warned about being older than this console.
+		relayWarned: null,
 		// Whether the relay can pause one Claude (older relays cannot).
 		canPause: false,
 		// The Claudes paused from this window, so a reconnect keeps them paused.
@@ -247,6 +249,7 @@
 		leaveCompose();
 		for (const message of m.history) addMessage(message, false);
 		for (const n of state.switchNotes) placeNote(n);
+		warnRelayBehind();
 		renderChannel();
 		renderHeld();
 		renderMeters();
@@ -446,20 +449,49 @@
 			unauthorized: "Secret refused",
 			replaced: "Stopped",
 		};
-		const tone = link.state === "connected" ? "ok" : link.state === "connecting" || link.state === "offline" ? "wait" : "bad";
+		// Connected, but to a relay from before this console: what is new in this
+		// release that needs the relay does not work, so the lamp says so.
+		const behind = link.state === "connected" && relayBehind();
+		const tone = behind ? "old" : link.state === "connected" ? "ok" : link.state === "connecting" || link.state === "offline" ? "wait" : "bad";
 		ui.relay.dataset.state = link.state;
 		ui.relay.className = `relay ${tone}`;
-		ui.relayWord.textContent = words[link.state] || link.state;
+		ui.relayWord.textContent = behind ? "Relay out of date" : words[link.state] || link.state;
 		const drop = state.lastDrop
 			? ` The last drop was at ${clock.format(new Date(state.lastDrop.at))}${state.lastDrop.back ? `, back ${seconds(state.lastDrop.back - state.lastDrop.at)} later` : ""}.`
 			: "";
 		const said = {
-			connected: "Connected to the relay.",
+			connected: behind ? `Connected, but the relay is older than this console. ${UPDATE_RELAY}` : "Connected to the relay.",
 			connecting: "Connecting to the relay.",
 			offline: "The relay cannot be reached. The console keeps trying.",
 		}[link.state];
 		const versions = versionLine();
 		ui.relay.title = `${said || words[link.state] || link.state}${drop}${link.detail && link.state !== "connected" ? ` ${link.detail}` : ""}${versions ? `\n${versions}` : ""}`;
+	}
+
+	const UPDATE_RELAY =
+		"Until it is updated, the Claudes' acknowledgements under your messages and Pause do not work. Close the console, run git pull and then npx wrangler deploy in the relay folder, and open the console again.";
+
+	/** "1.5.0" as [1, 5, 0], to compare releases. */
+	const release = (v) => String(v || "").split(".").map((n) => parseInt(n, 10) || 0);
+
+	/** Connected to a relay from an older release than this console, or one too old to say. */
+	function relayBehind() {
+		if (!state.online || !state.build?.version) return false;
+		if (!state.relayVersion) return true;
+		const relay = release(state.relayVersion);
+		const mine = release(state.build.version);
+		for (let i = 0; i < 3; i++) if ((relay[i] ?? 0) !== (mine[i] ?? 0)) return (relay[i] ?? 0) < (mine[i] ?? 0);
+		return false;
+	}
+
+	/** One amber line in the log for each out-of-date relay this window meets. */
+	function warnRelayBehind() {
+		if (!relayBehind()) return;
+		const which = state.relayVersion || "unknown";
+		if (state.relayWarned === which) return;
+		state.relayWarned = which;
+		const relay = state.relayVersion ? `relay ${state.relayVersion}` : "the relay is too old to say its version";
+		switchNote(`The relay is older than this console (${relay}, console ${state.build.version}). ${UPDATE_RELAY}`);
 	}
 
 	/** "Console 1.4.0 (ef428f4), relay 1.4.0." The relay part only while connected. */
@@ -1829,6 +1861,7 @@
 		state.build = { version: start.version, commit: start.commit || "" };
 		if (start.link && start.link.state && state.link === "connecting") onLink(start.link);
 		else if (state.linkInfo) renderLink(state.linkInfo);
+		warnRelayBehind();
 	}
 
 	boot().catch((why) => {

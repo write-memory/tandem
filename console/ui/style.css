@@ -303,6 +303,9 @@ button:not(:disabled) { cursor: pointer; }
 .relay.ok .relay-dot { background: #3ddc84; box-shadow: 0 0 8px rgba(61, 220, 132, .7); }
 .relay.wait .relay-dot { background: var(--hold); box-shadow: 0 0 8px rgba(255, 178, 36, .7); }
 .relay.wait { color: var(--hold); }
+/* Connected to a relay older than the console: what needs the new relay does not work. */
+.relay.old .relay-dot { background: var(--hold); box-shadow: 0 0 8px rgba(255, 178, 36, .7); }
+.relay.old { color: var(--hold); font-weight: 600; }
 .relay.bad .relay-dot { background: #ff5a5a; box-shadow: 0 0 8px rgba(255, 90, 90, .7); }
 .relay.bad { color: #ff7a7a; font-weight: 600; }
 

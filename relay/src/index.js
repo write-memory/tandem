@@ -117,7 +117,7 @@ const ACK_ASKED = /^(?:can|could|would|will) you\b|\bplease\b|^pls\b/;
 // Words that can come before what a message really starts with: "ok, now merge it".
 const ACK_LEAD = new Set("so and also now then next first ok okay great nice alright cool just hey hi hello".split(" "));
 const ACK_VERBS = new Set(
-	"add build bump check clean close commit compare confirm continue create delete deploy document draft explain finish fix get give go help install investigate keep let list look make merge move open plan prepare pull push put read rebase release remove rename rerun restart resume retry revert review run send set ship show start summarize tag take tell test try turn update upgrade use verify write".split(" "),
+	"add build bump check clean close commit compare confirm continue create delete deploy document draft explain finish fix get give go handle help install investigate keep let list look make merge move open ping plan prepare pull push put read rebase rebuild recheck redeploy refresh release remove rename report rerun restart resume retest retry revert review run send set ship show start status summarize sync tag take tell test try turn update upgrade use verify wrap write".split(" "),
 );
 
 /**

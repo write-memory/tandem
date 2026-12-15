@@ -789,10 +789,29 @@ await test("the relay lamp's tooltip ends with which console and which relay the
 	eq(await lastLine(), "Console 1.0.0 (abc1234).", "not connected: the console alone");
 	await connected(page);
 	await waitLastLine("Console 1.0.0 (abc1234). The relay does not say its version, so it is an older one.");
+	// A relay older than the console turns the lamp amber and says once, in the
+	// log, what does not work and how to update it.
+	await page.waitForSelector("#relay-status.old");
+	eq(await page.textContent("#relay-word"), "Relay out of date", "the lamp's word");
+	assert((await page.getAttribute("#relay-status", "title")).startsWith("Connected, but the relay is older than this console. Until it is updated, the Claudes' acknowledgements"), "its tooltip says what does not work");
+	const warning = page.locator(".switch-note", { hasText: "The relay is older than this console" });
+	await warning.waitFor();
+	eq(
+		await warning.textContent(),
+		"The relay is older than this console (the relay is too old to say its version, console 1.0.0). Until it is updated, the Claudes' acknowledgements under your messages and Pause do not work. Close the console, run git pull and then npx wrangler deploy in the relay folder, and open the console again.",
+		"one amber line in the log says how to update it",
+	);
+	bridge.drop(0);
+	await page.waitForSelector("#relay-status.wait");
+	await connected(page);
+	await page.waitForSelector("#relay-status.old");
+	eq(await warning.count(), 1, "said once, not again on every reconnect");
 	bridge.state.relayWithoutVersion = false;
 	bridge.drop(0);
 	await waitLastLine(`Console 1.0.0 (abc1234), relay ${relayVersion}.`);
 	await connected(page);
+	await page.waitForSelector("#relay-status.ok");
+	eq(await page.textContent("#relay-word"), "Relay", "a relay as new as the console: green again");
 });
 
 await test("nothing overflows the window sideways", async () => {
