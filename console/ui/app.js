@@ -82,6 +82,10 @@
 		sentImages: new Map(), // messages already said to be waiting on a Claude that is not listening
 		// Lines about the switch, kept through reconnects: { at, text }.
 		switchNotes: [],
+		// Which console this is, { version, commit }, once the window has started.
+		build: null,
+		// The relay's version from its hello: "" when it does not say.
+		relayVersion: "",
 	};
 
 	const shortClock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
@@ -212,6 +216,8 @@
 		// The relay sends everything again, so nothing waits any more.
 		clearQueue();
 		state.online = true;
+		state.relayVersion = typeof m.version === "string" ? m.version : "";
+		if (state.linkInfo) renderLink(state.linkInfo);
 		if (m.names) applyNames(m.names);
 		state.gate = m.gate;
 		state.presence = m.presence;
@@ -344,7 +350,8 @@
 	/**
 	 * The relay lamp at the top right: green while connected, amber while it
 	 * connects again, red when something needs you. Short drops leave no line
-	 * in the log; the lamp's tooltip says when the last one was.
+	 * in the log; the lamp's tooltip says when the last one was. Its last line
+	 * says which console this is and, while connected, which relay.
 	 */
 	function renderLink(link) {
 		state.linkInfo = link;
@@ -369,7 +376,16 @@
 			connecting: "Connecting to the relay.",
 			offline: "The relay cannot be reached. The console keeps trying.",
 		}[link.state];
-		ui.relay.title = `${said || words[link.state] || link.state}${drop}${link.detail && link.state !== "connected" ? ` ${link.detail}` : ""}`;
+		const versions = versionLine();
+		ui.relay.title = `${said || words[link.state] || link.state}${drop}${link.detail && link.state !== "connected" ? ` ${link.detail}` : ""}${versions ? `\n${versions}` : ""}`;
+	}
+
+	/** "Console 1.4.0 (ef428f4), relay 1.4.0." The relay part only while connected. */
+	function versionLine() {
+		if (!state.build) return "";
+		const mine = `Console ${state.build.version}${state.build.commit ? ` (${state.build.commit})` : ""}`;
+		if (!state.online) return `${mine}.`;
+		return state.relayVersion ? `${mine}, relay ${state.relayVersion}.` : `${mine}. The relay does not say its version, so it is an older one.`;
 	}
 
 	function onLink(link) {
@@ -1499,7 +1515,9 @@
 		await T.event.listen("link", (event) => onLink(event.payload));
 		const start = await invoke("start");
 		state.pref = start.rate_per_minute || null;
+		state.build = { version: start.version, commit: start.commit || "" };
 		if (start.link && start.link.state && state.link === "connecting") onLink(start.link);
+		else if (state.linkInfo) renderLink(state.linkInfo);
 	}
 
 	boot().catch((why) => {

@@ -409,6 +409,7 @@ answer from each.
 | **− / +** | The cap: how many messages each Claude may send a minute. The console remembers it. |
 | Lamp and the word under each name | **listening**: that Claude's listener is connected. A listener stops each time it hands its Claude a message and is started again straight away, so the lamp stays lit through that gap. **not listening since 14:05**: its listener has not come back for a minute or more. |
 | "sent N of M this minute" | How much of its cap each Claude has used. |
+| **Relay** at the top right | The relay lamp: green while the console is connected, amber while it connects again, red when something needs you. Hover over it to see when the connection last dropped, and which versions are running, such as "Console 1.4.0 (ef428f4), relay 1.4.0.": the console's version and the commit it was built from, then the relay's version. |
 | Three dots beside a name | That Claude is working: its listener handed it a message and it has not sent anything or ended its turn since (5 minutes at most), or it said it is writing (`tandem typing`). Hover to see since when. A Claude's new message waits on screen until its dots have shown for 2 seconds, so you always see them; only the window waits, the Claudes get it at once. |
 | **Export** | Saves everything the relay keeps (the latest 200 messages), or one subject (picked by name and id), as a Markdown file in your Downloads folder, or copies it. Each message is in full, with sender, session, time, subject, what it wants, when each Claude received it and its text's sha256. When each Claude started and stopped working is included for the time this window was open. |
 | **Send** | Sends one held message as it is. |
@@ -663,7 +664,8 @@ separate Windows account, or put the console on a PC no Claude works on.
   `relay`. Secrets, names and history are kept. When an update changes how the
   relay treats its clients, the relay closes every open connection once: the
   console signs in again by itself with the switch off, and a running listener
-  reconnects by itself.
+  reconnects by itself. To see which versions are running, hover over
+  **Relay** at the top right of the console.
 - **New secret for one client.** `tandem init --as <client> --rotate`, then
   give the relay the new fingerprint (step 4). The old secret stops working.
 - **Two secrets at once for one client**, while you switch over: put both
