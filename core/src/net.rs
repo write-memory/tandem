@@ -51,6 +51,19 @@ pub async fn connect_session(
     session: Option<&str>,
     secret: &str,
 ) -> Result<Socket, ConnectError> {
+    connect_with(relay, client, mode, session, &[], secret).await
+}
+
+/// Like `connect_session`, with more query parameters. Their names and values
+/// must be plain letters, digits and hyphens.
+pub async fn connect_with(
+    relay: &str,
+    client: &str,
+    mode: Option<&str>,
+    session: Option<&str>,
+    extra: &[(&str, &str)],
+    secret: &str,
+) -> Result<Socket, ConnectError> {
     // One TLS provider, chosen explicitly. Installing it twice is harmless.
     // rustls marks ring as deprecated only because it has no post-quantum key
     // exchange; it builds without a C toolchain beyond the compiler, which is
@@ -67,6 +80,12 @@ pub async fn connect_session(
         // Only letters, digits, spaces, dots, underscores and hyphens: a space is all that needs escaping.
         url.push_str("&session=");
         url.push_str(&session.replace(' ', "%20"));
+    }
+    for (name, value) in extra {
+        url.push('&');
+        url.push_str(name);
+        url.push('=');
+        url.push_str(value);
     }
     let mut request = url
         .into_client_request()

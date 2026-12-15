@@ -1312,6 +1312,106 @@ await group("P. the operator pauses and resumes one Claude", (() => {
 	];
 })(), { only: ONLY });
 
+await group("Q. the Tandem Listener holds a Claude's connection, and its chat counts as the listener", (() => {
+	let con, tray;
+	const stateWhere = async (pred, what) => {
+		for (let i = 0; i < 12; i++) {
+			const state = await con.next("state");
+			if (pred(state)) return state;
+		}
+		throw new Error(`no state where ${what}`);
+	};
+	const sendAs = async (claude, text) => {
+		const c = await Client.connect(claude, "send");
+		await c.next("hello");
+		c.send({ type: "send", text });
+		const r = await c.next("accepted");
+		await c.close();
+		return r;
+	};
+	return [
+		["held by the Tandem Listener with no chat waiting: not listening, handed nothing, and what waits can still be discarded", async () => {
+			con = await Client.connect("console", "");
+			await con.next("hello");
+			con.send({ type: "gate", open: true });
+			await stateWhere((s) => s.gate.open, "the switch is on");
+			tray = await Client.connect("claude-a", "listen&via=tray&chat=0");
+			await tray.next("hello");
+			const state = await stateWhere((s) => s.presence["claude-a"].tray, "claude-a held by the Tandem Listener");
+			eq(state.presence["claude-a"].listening, false, "not listening while no chat waits");
+			const gone = await sendAs("claude-b", "Q0 discarded while no chat waits");
+			eq(gone.peer_listening, false, "the sender is told it is not listening");
+			await tray.none("deliver", 400);
+			con.drop("update");
+			con.send({ type: "discard", id: gone.id });
+			eq((await con.next("update")).message.state, "discarded", "the operator can still discard it");
+			await sendAs("claude-b", "Q1 before the chat waits");
+			await tray.none("deliver", 300);
+			const s = await Client.connect("claude-a", "send");
+			eq((await s.next("hello")).unread, 1, "unread for claude-a");
+			await s.close();
+		}],
+		["a chat that waits makes it listening, with its session; it is handed what waited, and what it acknowledges is read", async () => {
+			tray.send({ type: "chat", waiting: true, session: "relay-thread" });
+			const state = await stateWhere((s) => s.presence["claude-a"].listening, "claude-a listening");
+			eq(state.presence["claude-a"].session, "relay-thread", "the chat's session");
+			eq(state.presence["claude-a"].tray, true, "through the Tandem Listener");
+			const d = await tray.next("deliver");
+			eq(d.messages.map((m) => m.text).join(), "Q1 before the chat waits", "what waited, not what was discarded");
+			tray.send({ type: "ack", ids: d.messages.map((m) => m.id) });
+			eq((await tray.next("acked")).ids.length, 1, "acknowledged");
+			const s = await Client.connect("claude-a", "send");
+			eq((await s.next("hello")).unread, 1, "taken, and read once the chat hands it over");
+			await s.close();
+			tray.send({ type: "done" });
+			await sleep(200);
+			const again = await Client.connect("claude-a", "send");
+			eq((await again.next("hello")).unread, 0, "read");
+			await again.close();
+		}],
+		["a chat that leaves without acknowledging: what it was handed is queued again, and goes to the next chat", async () => {
+			await sendAs("claude-b", "Q1b handed but never acknowledged");
+			eq((await tray.next("deliver")).messages[0].text, "Q1b handed but never acknowledged", "handed over");
+			tray.send({ type: "chat", waiting: false, how: "dropped" });
+			const state = await stateWhere((s) => !s.presence["claude-a"].listening, "claude-a not listening");
+			eq(state.presence["claude-a"].stopped_how, "dropped", "noted as dropped");
+			tray.send({ type: "chat", waiting: true });
+			eq((await tray.next("deliver")).messages[0].text, "Q1b handed but never acknowledged", "handed to the next chat");
+			const d2 = tray.queue.filter((m) => m.type === "deliver");
+			eq(d2.length, 0, "once");
+		}],
+		["when the chat stops waiting after handing over, it counts as between messages, and the stop is noted once", async () => {
+			const sent = await sendAs("claude-b", "Q2 while the chat waits");
+			const d = await tray.next("deliver");
+			eq(d.messages.at(-1).text, "Q2 while the chat waits", "delivered");
+			tray.send({ type: "ack", ids: d.messages.map((m) => m.id) });
+			await tray.next("acked");
+			tray.send({ type: "done" });
+			tray.send({ type: "chat", waiting: false, how: "handed" });
+			const state = await stateWhere((s) => !s.presence["claude-a"].listening, "claude-a stopped listening");
+			const p = state.presence["claude-a"];
+			eq(p.tray, true, "the Tandem Listener still holds it");
+			eq(p.stopped_how, "handed", "noted as handed");
+			assert(p.between_until > Date.now() - 5000, "between messages");
+			eq(p.writing_kind, "working", "working on what it was handed");
+			void sent;
+			// The Tandem Listener closing does not note a second stop over the first.
+			await tray.close();
+			const after = await stateWhere((s) => !s.presence["claude-a"].tray, "the Tandem Listener gone");
+			eq(after.presence["claude-a"].stopped_how, "handed", "the chat's stop stands");
+		}],
+		["only a Tandem Listener can say a chat waits, and an ordinary listener is unchanged", async () => {
+			const plain = await Client.connect("claude-b", "listen");
+			await plain.next("hello");
+			plain.send({ type: "chat", waiting: false });
+			eq((await plain.next("error")).error, "unknown_type", "a plain listener cannot");
+			const state = await stateWhere((s) => s.presence["claude-b"].listening, "claude-b listening");
+			eq(state.presence["claude-b"].tray, false, "not through the Tandem Listener");
+			await plain.close();
+		}],
+	];
+})(), { only: ONLY });
+
 if (SLOW) {
 	await group("D. heartbeat and idle", (() => {
 		let con, listenerB;

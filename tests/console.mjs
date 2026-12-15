@@ -60,14 +60,6 @@ const waitStatus = (page, text, status) =>
 	page.waitForFunction(([t, s]) => [...document.querySelectorAll(".msg")].some((r) => r.querySelector(".text").textContent.includes(t) && r.querySelector(".status").textContent === s), [text, status]);
 const visibleActs = (page, text) =>
 	row(page, text).evaluate((r) => [...r.querySelectorAll(".acts button")].filter((b) => getComputedStyle(b).display !== "none").map((b) => b.textContent));
-/** Wait until what the page last told the tray icon matches. */
-async function trayWhere(pred, what) {
-	for (let i = 0; i < 50; i++) {
-		if (bridge.state.tray && pred(bridge.state.tray)) return;
-		await sleep(100);
-	}
-	throw new Error(`tray: ${what}; it was told ${JSON.stringify(bridge.state.tray)}`);
-}
 const shot = async (page, name) => OUT && (await sleep(300), await page.screenshot({ path: path.join(OUT, `${name}.png`) }));
 
 let page = await openPage();
@@ -261,7 +253,6 @@ await test("Pause keeps everything from one Claude while its listener runs, and 
 	eq(await page.textContent(".sub-b .pause"), "Resume", "the button now resumes it");
 	eq(await page.locator(".sub-a.paused").count(), 0, "the other Claude is not paused");
 	assert(!(await page.locator(".switch-note").allTextContents()).some((t) => t.includes("paused")), "like the switch, your own click adds no line to the log");
-	await trayWhere((t) => JSON.stringify(t.claudes.map((c) => [c.name, c.paused])) === JSON.stringify([["claude-a", false], ["claude-b", true]]), "the tray icon is told claude-b is paused");
 	const r = await say("claude-a", "T12p for a paused claude-b");
 	eq(r.peer_paused, true, "the sender is told it is paused");
 	await waitStatus(page, "T12p for a paused", "queued");
@@ -275,32 +266,20 @@ await test("Pause keeps everything from one Claude while its listener runs, and 
 	eq(await page.textContent(".sub-b .presence"), "listening", "listening again");
 });
 
-await test("the tray menu works the window's own controls, and the tray is told the switch and both lamps", async () => {
-	await trayWhere((t) => t.online && t.open && t.can_pause, "online, the switch on, and pausing offered");
-	await trayWhere((t) => JSON.stringify(t.claudes.map((c) => [c.name, c.listening, c.paused])) === JSON.stringify([["claude-a", true, false], ["claude-b", true, false]]), "both lamps lit");
-	bridge.tray({ action: "pause", claude: "claude-a", paused: true });
-	await page.waitForSelector(".sub-a.paused");
-	bridge.tray({ action: "pause", claude: "claude-a", paused: true });
-	await sleep(300);
-	eq(await page.locator(".sub.paused").count(), 1, "pausing what is already paused changes nothing");
-	bridge.tray({ action: "pause_all", paused: true });
-	await page.waitForSelector(".sub-b.paused");
-	eq(await page.locator(".sub.paused").count(), 2, "Pause both");
-	await trayWhere((t) => t.claudes.every((c) => c.paused), "the tray shows both paused");
-	bridge.tray({ action: "pause_all", paused: false });
-	await page.waitForFunction(() => document.querySelectorAll(".sub.paused").length === 0);
-	bridge.tray({ action: "switch" });
-	await page.waitForSelector(".channel:not(.open)");
-	await trayWhere((t) => !t.open, "the tray shows the switch off");
-	assert(!(await page.locator(".switch-note").allTextContents()).some((t) => t.startsWith("The relay turned the switch off")), "the switch going off from the tray counts as yours, not the relay's");
-	bridge.tray({ action: "switch", open: false });
-	await sleep(300);
-	eq(await page.getAttribute("#switch", "aria-checked"), "false", "\"Turn the switch off\" leaves an off switch off");
-	bridge.tray({ action: "switch", open: true });
-	await page.waitForSelector(".channel.open");
-	bridge.tray({ action: "bogus" });
-	await sleep(200);
-	eq(await page.locator(".sub.paused").count(), 0, "an unknown choice does nothing");
+await test("a Claude the Tandem Listener holds shows its chat not waiting, and listening once its chat waits", async () => {
+	await listenerB.close();
+	const tray = await Client.connect("claude-b", "listen&via=tray&chat=0");
+	await page.waitForFunction(() => document.querySelector(".sub-b .presence").textContent.startsWith("chat not waiting"));
+	eq(await page.locator(".end-b.listening").count(), 0, "its lamp is off");
+	assert((await page.getAttribute(".sub-b .presence", "title")).includes("its messages wait until its chat runs tandem wait"), "the tooltip says what that means");
+	tray.send({ type: "chat", waiting: true, session: "relay-thread" });
+	await page.waitForSelector(".end-b.listening");
+	eq(await page.textContent(".sub-b .presence"), "listening", "listening");
+	const title = await page.getAttribute(".sub-b .presence", "title");
+	assert(title.includes("through the Tandem Listener") && title.includes("session relay-thread"), "the tooltip says how, and which session: " + title);
+	await tray.close();
+	listenerB = await Client.connect("claude-b", "listen");
+	await page.waitForSelector(".end-b.listening");
 });
 
 await test("switch off again: the next message is held", async () => {

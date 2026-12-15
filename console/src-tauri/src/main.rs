@@ -12,10 +12,9 @@
 //! When the console's secret is kept under a passphrase, the window asks for
 //! it once each time it opens. The unlocked secret lives only in this process.
 //!
-//! The console also has an icon in the Windows notification area (see
-//! tray.rs). Minimizing the window hides it there; closing it still ends the
-//! process. Only one console runs on a PC: starting it again shows the window
-//! that is already open.
+//! Opening the console also starts the Tandem Listener, the icon by the clock
+//! that listens for the Claudes on this PC (listener/), when it is not running
+//! yet. It keeps running after the console closes.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -28,8 +27,6 @@ use tandem_core::net::{self, ConnectError, Incoming, Socket};
 use tandem_core::secret::Stored;
 use tandem_core::{config, secret, CONSOLE};
 use tauri::{AppHandle, Emitter, Manager, State};
-
-mod tray;
 use tokio::sync::{mpsc, Notify};
 use tokio::time::Instant;
 
@@ -285,28 +282,44 @@ async fn pump(app: &AppHandle, link: &Link, socket: &mut Socket, rx: &mut mpsc::
     }
 }
 
+/// Start the Tandem Listener from next to this exe. When one already runs,
+/// the new one has it listen for every Claude and leaves, so opening the
+/// console always ends with this PC's Claudes listening. It keeps running after
+/// the console closes. TANDEM_NO_LISTENER=1 leaves it alone (for the tests).
+fn start_listener() {
+    if std::env::var("TANDEM_NO_LISTENER").is_ok_and(|v| v == "1") {
+        return;
+    }
+    let Ok(me) = std::env::current_exe() else { return };
+    let names: &[&str] = if cfg!(windows) { &["Tandem Listener.exe", "tandem-listener.exe"] } else { &["tandem-listener"] };
+    let Some(path) = names.iter().map(|n| me.with_file_name(n)).find(|p| p.exists()) else {
+        eprintln!("Tandem: no Tandem Listener next to the console, so it was not started");
+        return;
+    };
+    let mut command = std::process::Command::new(path);
+    command.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // On its own, not tied to the console's process group.
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+    }
+    if let Ok(mut child) = command.spawn() {
+        // Collect it when it ends, so it leaves nothing behind.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
 fn main() {
+    start_listener();
     tauri::Builder::default()
-        // A second start shows this window instead of opening a second console,
-        // which would take over from this one, hidden in the tray, and leave it behind.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::show_window(app)))
         .manage(Link::default())
-        .setup(|app| {
-            // Without a tray (a system that offers none) the window works as before.
-            if let Err(why) = tray::build(app) {
-                eprintln!("Tandem: no tray icon ({why})");
-            }
-            Ok(())
-        })
-        .invoke_handler(tauri::generate_handler![start, retry, unlock, relay_send, save_rate, save_export, tray::tray_state])
+        .invoke_handler(tauri::generate_handler![start, retry, unlock, relay_send, save_rate, save_export])
         .on_window_event(|window, event| {
-            // Minimizing hides the window in the tray. The channel stays as it
-            // was, as it does for any minimized window; the tray icon shows it.
-            if let tauri::WindowEvent::Resized(_) = event {
-                if window.is_minimized().unwrap_or(false) {
-                    let _ = window.hide();
-                }
-            }
             // One window. Closing it ends the process, and with it the relay
             // connection, so the relay stops forwarding at once.
             //

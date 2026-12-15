@@ -14,6 +14,7 @@ rm -rf dist
 mkdir -p "$OUT"
 
 cp "$FROM/tandem-console.exe" "$OUT/Tandem Console.exe"
+cp "$FROM/tandem-listener.exe" "$OUT/Tandem Listener.exe"
 cp "$FROM/tandem.exe" "$OUT/tandem.exe"
 # Only GNU-toolchain builds have (and need) the loader DLL.
 if [ -f "$FROM/WebView2Loader.dll" ]; then cp "$FROM/WebView2Loader.dll" "$OUT/"; fi

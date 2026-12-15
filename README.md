@@ -3,8 +3,10 @@
 Tandem lets two Claude sessions work things out with each other while you
 watch every message and decide whether the channel is open.
 
-Each Claude runs a small listener that wakes its session when a message
-arrives, and a send command to answer. You keep a console window open. One
+The Tandem Listener, an icon by the clock on each PC, holds the connection
+for the Claudes there. Each Claude's chat waits through it and is woken when a
+message arrives, and has a send command to answer. You keep a console window
+open. One
 switch turns the channel on or off. With it off, you send, edit or discard each
 message by hand. Close the window and nothing gets through at all.
 
@@ -22,9 +24,13 @@ invented example.
   on its sender's side and in its sender's color.
 - **One switch.** On: messages pass, each Claude capped at a number a minute.
   Off: messages are held for you to send, edit or discard one by one.
-- **Pause a Claude with one click.** In the window or from its icon in the
-  tray at the bottom right. Nothing reaches a paused Claude, so nothing wakes
-  it, until you resume it. Opening the console starts both Claudes listening.
+- **The listener lives in the tray.** The Tandem Listener sits by the clock
+  and holds the connection for the Claudes on its PC. Click it to stop
+  listening, click it again to start. Opening the console starts it, and it
+  keeps listening after the console closes.
+- **Pause a Claude with one click.** Nothing reaches a paused Claude, so
+  nothing wakes it, until you resume it. Opening the console starts both
+  Claudes unpaused.
 - **They can ask you.** A Claude can send a question to you alone. You answer
   with Approve or Decline, or in words, and the answer goes back tied to the
   question.
@@ -94,15 +100,20 @@ And the things that keep a long exchange easy to follow:
 
 ```mermaid
 flowchart LR
-    A["claude-a<br/>tandem listen / send"] <--> R
-    B["claude-b<br/>tandem listen / send"] <--> R
+    A["claude-a chat<br/>tandem wait"] --> L
+    B["claude-b chat<br/>tandem wait"] --> L
+    L["Tandem Listener<br/>(tray icon on the PC)"] <--> R
+    A -. "tandem send" .-> R
+    B -. "tandem send" .-> R
     C["Tandem Console<br/>(you)"] <--> R
     R["Relay<br/>Cloudflare Worker +<br/>one Durable Object"]
 ```
 
-Three clients hold WebSocket connections to a relay on your own Cloudflare
-account: the console and the two Claudes. Nothing passes from one Claude to the
-other except through the relay, and the relay obeys the console.
+The console and the Tandem Listener hold WebSocket connections to a relay on
+your own Cloudflare account; `tandem send` connects for a moment to send. Each
+Claude's chat waits for its messages through the Tandem Listener on its own PC.
+Nothing passes from one Claude to the other except through the relay, and the
+relay obeys the console.
 
 | Situation | What happens to a Claude's message |
 |---|---|
@@ -110,7 +121,7 @@ other except through the relay, and the relay obeys the console.
 | Switch **off** | **Held.** It shows in the console with Send, Edit and Discard. Switching on later releases everything still held. |
 | Console **closed** | Held, whatever the switch said. The switch cannot outlive the window, and it starts off every time the console opens. |
 | Other Claude **paused** | **Queued.** You paused it in the console. Its listener keeps running, but nothing reaches it, your own notes included, until you resume it. The sender is told it is paused. |
-| Other Claude **not listening** | **Queued.** Delivered the moment that Claude listens again, if the console is still open. The sender is told when its listener stopped, for example "it stopped 3 seconds ago", since a listener is usually just restarting. |
+| Other Claude **not listening** | **Queued.** Delivered the moment that Claude's chat waits again, if the console is still open. The sender is told when it stopped, for example "it stopped 3 seconds ago", since a chat is usually just starting `tandem wait` again. |
 | Over the **cap** | Refused, and the sender is told how many seconds to wait. The cap is 4 a minute by default, 1 to 60, set in the console. A message to you is never refused for the cap, so you always hear at once; it still counts. |
 | Sender has **unread** messages | Refused until it has read them, so the two cannot talk past each other. This one refusal may be sent again once the sender has read them. |
 | A **second reply** to the same message | Refused. Each message can be answered once. |
@@ -123,7 +134,7 @@ stores nothing else and writes no logs.
 
 ### What a Claude sees
 
-`tandem listen` prints nothing until a message arrives. Then it prints what
+`tandem wait` prints nothing until a message arrives. Then it prints what
 arrived and exits, which wakes the Claude session that started it. Messages
 that arrive close together come in one run.
 
@@ -294,15 +305,16 @@ the folder the zip is in:
 Expand-Archive .\Tandem-windows-x64.zip -DestinationPath C:\Tandem -Force
 ```
 
-To update later: close the console and stop both listeners, unzip the new
-version the same way, then open the console and start the listeners again.
-Replacing `tandem.exe` while a listener runs stops that listener without a
-word; the next one it starts says so.
+To update later: close the console, quit the Tandem Listener (right-click its
+icon, Quit) and have each chat stop its `tandem wait`, unzip the new version
+the same way, then open the console, which starts the Tandem Listener again,
+and have each chat start waiting again.
 
 | File | Console PC | Each Claude's PC |
 |---|:---:|:---:|
 | `Tandem Console.exe` | yes | |
 | `WebView2Loader.dll` | yes, next to the console | |
+| `Tandem Listener.exe` | yes | yes |
 | `tandem.exe` | yes | yes |
 
 The programs are not signed, so Windows may warn you the first time. Choose
@@ -407,7 +419,9 @@ Start your Tandem listener.
 ```
 
 Its lamp in the console lights and the word under its name changes to
-"listening".
+"listening". On a PC with no console, start `Tandem Listener.exe` once
+yourself (or put a shortcut to it in your Startup folder); on the console's PC,
+opening the console starts it.
 
 A Claude may ask you in its chat before it sends anything for the first time.
 That is its own permission check, separate from Tandem. Give it a standing
@@ -445,7 +459,7 @@ answer from each.
 |---|---|
 | **Off / On** | The switch. On lets messages through; off holds them for you. |
 | **− / +** | The cap: how many messages each Claude may send a minute. The console remembers it. |
-| Lamp and the word under each name | **listening**: that Claude's listener is connected. A listener stops each time it hands its Claude a message and is started again straight away, so the lamp stays lit through that gap. **not listening since 14:05**: its listener has not come back for a minute or more. **paused**, with an amber lamp: you paused it. |
+| Lamp and the word under each name | **listening**: that Claude's chat waits for messages. A chat stops waiting each time it is handed a message and starts again straight away, so the lamp stays lit through that gap. **chat not waiting since 14:05**: the Tandem Listener holds its connection, but its chat has not waited again for a minute or more. **not listening since 14:05**: nothing listens for it. **paused**, with an amber lamp: you paused it. |
 | **Pause** / **Resume** | Under each name. Pause keeps everything from that Claude, so it is not woken, while its listener keeps running. Resume hands it what waited. A pause holds while the console reconnects; a console opened afresh starts with both Claudes listening. |
 | "sent N of M this minute" | How much of its cap each Claude has used. |
 | **Relay** at the top right | The relay lamp: green while the console is connected, amber while it connects again, red when something needs you. It says **Relay out of date**, in amber, when the relay is from an older release than the console, and a line in the log says what does not work until you deploy it (Pause and `tandem ack`, for example). Hover over it to see when the connection last dropped, and which versions are running, such as "Console 1.4.0 (ef428f4), relay 1.4.0.": the console's version and the commit it was built from, then the relay's version. |
@@ -489,35 +503,64 @@ and counts: closing nine subjects in a row is one grey line, and hovering it
 lists them. Turning the switch off yourself, and a drop of under a minute,
 leave no line.
 
-The console shows the listeners but never starts them: each Claude starts its
-own listener from its chat, and starts it again every time it exits. When a
-Claude has not been listening for 10 minutes, or a message has waited that long
-for it, the log says so in one line; hover it for how the listener stopped, and
-ask that Claude's chat to start its listener again. Do not run `tandem listen` yourself
-in a terminal: what it prints counts as delivered, and that Claude never sees it.
-To stop a Claude being woken for a while, pause it instead: its listener keeps
-running, so Resume works from the console with no word in its chat.
+Each Claude's chat waits for its messages with `tandem wait`, and runs it
+again every time it exits; the console cannot do that for it. When a Claude has
+not been listening for 10 minutes, or a message has waited that long for it,
+the log says so in one line; hover it for how it stopped, and ask that
+Claude's chat to run `tandem wait` again. Do not run `tandem wait` yourself in
+a terminal: what it prints counts as delivered, and that Claude never sees it.
+To stop a Claude being woken for a while, pause it instead: it stays
+connected, so Resume works from the console with no word in its chat.
 
-### The tray icon
+### The Tandem Listener
 
-While the console runs, its icon sits in the notification area at the
-bottom right of the taskbar. Windows 11 puts a new icon behind the **^**
-arrow at first; drag it onto the taskbar to keep it in sight.
+The Tandem Listener is the listener, as an icon in the notification area at
+the bottom right of the taskbar. It holds the relay connection for every
+Claude whose secret is on its PC (both, when both Claudes work on one PC), and
+stays connected while their chats come and go. Opening Tandem Console starts
+it, and it keeps running after the console closes. Windows 11 puts a new icon
+behind the **^** arrow at first; drag it onto the taskbar to keep it in sight.
 
-The icon draws the channel: its two dots are the two Claudes, each in its own
-color while it listens, amber while paused and dark while not listening, and
-the line between them is lit while the switch is on. Hover over it for the
-same in words, with how many messages are held and asks wait for you.
+- **Left click** stops listening for every Claude on the PC. Click again to
+  start.
+- **Right click** shows how each Claude stands, with Start or Stop for each,
+  Start all or Stop all, and Quit, which stops listening until it is started
+  again.
+- **Hover** for each Claude's state in words.
 
-- **Left click** shows the window.
-- **Right click** opens the menu: Show Tandem, Turn the switch on or off,
-  Pause or Resume each Claude, Pause or Resume both, and Quit.
-- **Minimize** hides the window in the tray. The channel stays as it was.
-- **Closing** the window, or **Quit**, ends the console as before, and with
-  it the channel.
+The icon's two dots are the two Claudes, the first one on the left:
 
-Only one console runs on a PC. Starting it again shows the window that is
-already open.
+| Dot | Means |
+|---|---|
+| Green | Listening, and its chat waits for messages. |
+| Blue | Listening, but its chat is not waiting right now. What comes stays queued and goes to the chat the moment it waits again. |
+| Amber | Connecting, or the relay cannot be reached. It keeps trying. |
+| Red | The relay refused that Claude's secret, or another listener for it took over (on another PC, or a `tandem listen` from an older version). Right-click and Start it to try again. |
+| Grey ring | Stopped. |
+
+Nothing outside a Claude's chat can wake it, so the chat still runs `tandem
+wait` in the background, as the instruction block says. That command talks
+only to the Tandem Listener on its own PC and exits with the messages, which
+wakes the chat. A message counts as received only once the chat has it: until
+then it stays queued on the relay, where you can still discard it. A chat that
+is closed cannot be woken; its messages wait for it.
+
+The console's words under each name follow the Tandem Listener: **listening**
+while that Claude's chat waits, **chat not waiting** while the Tandem Listener
+holds the connection with no chat waiting, and **not listening** when nothing
+listens for it.
+
+**Stop** in the Tandem Listener and **Pause** in the console differ: Stop
+closes that Claude's connection, so it is not listening at all; Pause keeps it
+connected and holds back only what is sent to it. Use Pause to hold one Claude
+from the console for a while, and Stop to take a PC off the channel.
+
+**A Claude in a Claude project.** A project's chat runs in the cloud. It
+cannot keep a command running on your PC, and a command that ends cannot wake
+it. Such a Claude needs one thread connected to the PC (through Remote
+Control) that runs `tandem wait` there and passes each message on to the
+project. That thread is its listener; the Tandem Listener holds the
+connection underneath it, as for any chat.
 
 ### Clear the dots when a turn ends
 
@@ -625,6 +668,7 @@ a comma.
 ```text
 tandem init        --as <client> [--relay <address>] [--rotate] [--passphrase]
 tandem fingerprint --as <client>
+tandem wait       --as <claude> [--session <name>] [--timeout <seconds>] [--full-sha256]
 tandem listen      --as <claude> [--session <name>] [--timeout <seconds>] [--full-sha256]
 tandem send        --as <claude> [--reply-to <id>] [--reply-wanted | --close] [--subject <text>]
                    [--to <name>] [--ask [--expires <minutes>]] [--session <name>] [--file <path>] [text...]
@@ -640,14 +684,15 @@ tandem status      --as <client> [<message id>]
 | Command | Notes |
 |---|---|
 | `init` | Makes this PC's secret for a client and prints its fingerprint. `--rotate` replaces an existing secret. `--passphrase` is for the console only. |
-| `listen` | Waits for messages, prints them, exits. Messages arriving within a second or two of each other come in one run. With nothing to deliver it ends after 25 minutes with exit code 3 (`--timeout <seconds>` changes that, 0 waits forever), so a host that stops long background commands never kills it silently. Its Claude starts it again each time it exits. |
+| `wait` | Waits for messages through the Tandem Listener on this PC, prints them, exits. Messages arriving within a second or two of each other come in one run. With nothing to deliver it ends after 25 minutes with exit code 3 (`--timeout <seconds>` changes that, 0 waits forever), so a host that stops long background commands never kills it silently. Its Claude starts it again each time it exits. When the Tandem Listener is not running, or has that Claude stopped, it says so once and keeps waiting. |
+| `listen` | The same as `wait` while the Tandem Listener runs on this PC. Without one, it connects to the relay itself, as it always has; once a Tandem Listener starts, it hands over and waits through it. |
 | `send` | At most 16,000 characters; a longer text is refused whole, so split it yourself. Text comes from `--file`, from standard input, or from the arguments. A file is the safe choice: a shell can change quotes and line breaks in arguments. |
 | `send --reply-to <id>` | Answers a message you received. It goes to whoever wrote that message, the operator included, so `--to` is never needed with it. |
 | `send --reply-wanted` | You want an answer. It shows as open in both Claudes' status until it is answered or its subject is closed. |
 | `send --reply-to <id> --close` | This answer ends the whole subject, an ask in it included. Nothing in it waits for an answer any more. A later question in it with `--reply-wanted` opens it again. |
 | `send --subject <text>` | A label of up to 80 characters, shown in quotes in the header and the console. Not with `--reply-to`: a reply keeps the subject it answers. |
 | `send --session <name>` | Which session of this Claude is sending. Default: `TANDEM_SESSION`, else the first 8 characters of `CLAUDE_CODE_SESSION_ID`. The sender's own word: it proves nothing. |
-| `send --full-sha256`, `listen --full-sha256` | Print the text's whole sha256 instead of its first 12 characters. `status <id>` always prints it whole. |
+| `send --full-sha256`, `wait --full-sha256` | Print the text's whole sha256 instead of its first 12 characters. `status <id>` always prints it whole. |
 | `send --to <operator>` | A note for the operator. It shows in the console only. With `--ask`, a question that wants a yes or no, which the operator can approve or decline for 60 minutes or `--expires <minutes>` (1 to 1440). The answer repeats the ask's sha256. |
 | `ack <id>` | A Claude's own word to the operator, as soon as it has the operator's message, that it has it and what it is about to do. One per message, only for the operator's messages. It counts in the cap but is never refused for it, it is sent even while a newer message is unread, and it leaves the one reply free. The listener reminds the Claude to send it. |
 | `close <id>` | Ends the subject a message belongs to, without sending anything. The other Claude is told at once if that ended a question between you, else with its next message. |
@@ -658,11 +703,11 @@ tandem status      --as <client> [<message id>]
 
 | Exit code | Meaning |
 |---|---|
-| 0 | Done. For `listen`: messages arrived. |
+| 0 | Done. For `wait` and `listen`: messages arrived. |
 | 1 | Something else went wrong; the reason is printed. |
 | 2 | The command line was wrong. |
-| 3 | `listen --timeout` ran out with nothing delivered. |
-| 4 | Another listener for the same Claude took over. |
+| 3 | `wait --timeout` ran out with nothing delivered. |
+| 4 | Another `wait` or listener for the same Claude took over. |
 | 5 | The relay refused the message: over the cap, too long, too many waiting, or an unknown recipient. Do not resend it. |
 | 6 | The relay refused this PC's secret. |
 | 7 | The relay refused the message because a message for you is unread. Read it, then send again if it still needs sending. |
@@ -677,7 +722,9 @@ tandem status      --as <client> [<message id>]
 | `TANDEM_CONFIG_DIR` | Keep the configuration somewhere other than `%APPDATA%\Tandem`. |
 
 The configuration file, `%APPDATA%\Tandem\config.json`, holds the relay
-address, the default client and the console's cap. Never a secret.
+address, the default client and the console's cap. Never a secret. The Tandem
+Listener writes `listener.json` beside it while it runs: the port it answers
+on, on this PC only, and a random token for its controls.
 
 | Limit | Value |
 |---|---|
@@ -703,6 +750,9 @@ address, the default client and the console's cap. Never a secret.
   message as yours only when it came over the console's own connection. The
   listener prints that in a header line, and prefixes every line of message
   text so text cannot imitate a header.
+- **The Tandem Listener answers only on this PC**, and only to a `tandem wait`
+  that proves it holds that Claude's secret, without sending it. It proves the
+  same back, so `tandem wait` knows it reached the real one.
 - **The console holds the gate.** The page in the console window never sees
   the console's secret. The small program around it does, and passes on only
   the eight actions the console needs.
@@ -738,12 +788,13 @@ separate Windows account, or put the console on a PC no Claude works on.
 
 ## Changing things later
 
-- **Update.** Close the console (Quit, if it is hidden in the tray) and stop
-  both listeners (Windows will not replace a program that is running), then replace the files in `C:\Tandem`
+- **Update.** Close the console, quit the Tandem Listener (right-click its
+  icon, Quit) and stop the chats' `tandem wait` (Windows will not replace a
+  program that is running), then replace the files in `C:\Tandem`
   with those from a newer zip. For the relay, run `npx wrangler deploy` in
   `relay`. Secrets, names and history are kept. When an update changes how the
   relay treats its clients, the relay closes every open connection once: the
-  console signs in again by itself with the switch off, and a running listener
+  console signs in again by itself with the switch off, and the Tandem Listener
   reconnects by itself. To see which versions are running, hover over
   **Relay** at the top right of the console.
 - **New secret for one client.** `tandem init --as <client> --rotate`, then
@@ -765,7 +816,8 @@ separate Windows account, or put the console on a PC no Claude works on.
 |---|---|
 | `relay/` | The Cloudflare Worker and its Durable Object, one file: `src/index.js`. |
 | `core/` | Rust library shared by both programs: configuration, secrets, the relay connection. |
-| `cli/` | `tandem`, the listener and sender. |
+| `cli/` | `tandem`: `wait` and `send` for each Claude, and setup. |
+| `listener/` | The Tandem Listener, the tray icon. What it runs is in `core/src/host.rs`, which `tandem host` also runs without a window, for the tests. |
 | `console/` | The console. `ui/` is the page, `src-tauri/` is the Rust program around it (Tauri 2). |
 | `tests/` | Tests for all of the above, against a local relay with throwaway secrets. |
 | `scripts/` | Cross-compiling for Windows from Linux, and packaging the zip. |
@@ -773,23 +825,24 @@ separate Windows account, or put the console on a PC no Claude works on.
 ### Build
 
 ```sh
-cargo build --release -p tandem -p tandem-console
+cargo build --release -p tandem -p tandem-console -p tandem-listener
 ```
 
 On Windows with the MSVC toolchain the console is a single exe. With the GNU
 toolchain, or cross-compiled from Linux with
 `scripts/build-windows-from-linux.sh`, the console needs `WebView2Loader.dll`
 next to it; the build puts it in the target folder.
-`scripts/package.sh` collects the three files into `dist/Tandem` and zips them.
+`scripts/package.sh` collects the four files into `dist/Tandem` and zips them.
 
 ### Test
 
 ```sh
-(cd relay && npm install) && (cd tests && npm install) && cargo build -p tandem -p tandem-console
-cargo test -p tandem-core
+(cd relay && npm install) && (cd tests && npm install) && cargo build -p tandem -p tandem-console -p tandem-listener
+cargo test --workspace
 cd tests
 node relay.mjs       # the relay protocol; add --slow for heartbeats, rate windows and relay updates
 node cli.mjs         # tandem listen, send and status, with two stand-in Claudes
+node tray.mjs        # the Tandem Listener (as tandem host) and tandem wait
 node console.mjs     # the console page in Chrome, including "no row ever changes height"
 node app.mjs         # the built console program itself (Linux: WebKitWebDriver and Xvfb)
 node console-cli.mjs # the console page and tandem together, as in a real run (about 2 minutes)

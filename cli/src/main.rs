@@ -1,11 +1,12 @@
 //! tandem: the listener and sender each Claude session runs.
 //!
-//!   tandem listen --as claude-a                  wait for messages, print them, exit 0
+//!   tandem wait   --as claude-a                  wait for messages through the Tandem Listener, print them, exit 0
+//!   tandem listen --as claude-a                  the same, straight from the relay when no Tandem Listener runs
 //!   tandem send   --as claude-a --file note.txt  post one message to the relay
 //!   tandem status --as claude-a [id]             who is listening, or one message's receipt
 //!
 //! Exit codes: 0 done, 1 error, 2 bad usage, 3 nothing arrived before --timeout,
-//! 4 another listener took over, 5 the relay refused the message, 6 the relay
+//! 4 another listener (or wait) took over, 5 the relay refused the message, 6 the relay
 //! refused this PC's secret, 7 refused because a message for you is unread
 //! (read it, then send again if it still needs sending), 8 refused because the
 //! --reply-to id cannot be answered.
@@ -16,6 +17,7 @@ use serde_json::{json, Value};
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::time::Duration;
+use tandem_core::host::{self, WaitError};
 use tandem_core::net::{self, ConnectError, Incoming, Socket};
 use tandem_core::secret::Stored;
 use tandem_core::{ago, config, is_claude, is_client, is_session, local_time, secret, stamps, text_hash, CONSOLE, OPERATOR};
@@ -63,8 +65,8 @@ const EXIT_CODES: &str = "Exit codes:
   0  done
   1  error: the line before it says what went wrong
   2  bad usage: a flag or argument is wrong
-  3  listen: nothing arrived before --timeout
-  4  listen: another listener for the same Claude took over
+  3  wait, listen: nothing arrived before --timeout
+  4  wait, listen: another listener for the same Claude took over
   5  send: the relay refused the message (the line before it says why)
   6  the relay refused this PC's secret
   7  send: refused because a message for you is unread. Read it, then send again if it still needs sending
@@ -104,7 +106,23 @@ enum Command {
         #[arg(long = "as", value_name = "CLIENT")]
         client: Option<String>,
     },
-    /// Wait for messages for this Claude, print them and exit
+    /// Wait for messages for this Claude through the Tandem Listener on this PC, print them and exit
+    #[command(after_help = EXIT_CODES)]
+    Wait {
+        /// Which Claude this is (one of the two names in the relay's TANDEM_CLAUDES). Default: TANDEM_CLIENT, else the name saved by tandem init
+        #[arg(long = "as", value_name = "CLIENT")]
+        client: Option<String>,
+        /// Which session of this Claude is waiting (see send --session). Default: TANDEM_SESSION, else the start of CLAUDE_CODE_SESSION_ID
+        #[arg(long, value_name = "NAME")]
+        session: Option<String>,
+        /// Stop after this many seconds with nothing delivered (exit code 3; start it again). Default 1500 (25 minutes), which keeps it under the time limit some hosts put on background commands. 0 waits forever
+        #[arg(long, value_name = "SECONDS", default_value_t = DEFAULT_LISTEN_SECONDS)]
+        timeout: u64,
+        /// Print each text's whole sha256 in its header, not only the first 12 characters
+        #[arg(long = "full-sha256")]
+        full_sha256: bool,
+    },
+    /// Wait for messages for this Claude, print them and exit. Goes through the Tandem Listener when it runs on this PC, else straight to the relay
     #[command(after_help = EXIT_CODES)]
     Listen {
         /// Which Claude this is (one of the two names in the relay's TANDEM_CLAUDES). Default: TANDEM_CLIENT, else the name saved by tandem init
@@ -211,6 +229,9 @@ enum Command {
         #[arg(long, value_name = "NAME")]
         session: Option<String>,
     },
+    /// Run the Tandem Listener without a window, until Ctrl+C. The tray app runs the same thing
+    #[command(hide = true)]
+    Host,
     /// Check the relay and see who is listening and what waits for an answer. With a message id: what became of that message
     #[command(after_help = EXIT_CODES)]
     Status {
@@ -257,6 +278,10 @@ async fn run(command: Command) -> Result<i32> {
             println!("{}", secret::require(&client)?.fingerprint());
             Ok(0)
         }
+        Command::Wait { client, session, timeout, full_sha256 } => {
+            wait(&claude(client)?, session_name(session)?, (timeout > 0).then_some(timeout), full_sha256).await
+        }
+        Command::Host => run_host().await,
         Command::Listen { client, session, timeout, full_sha256 } => {
             listen(&claude(client)?, session_name(session)?, (timeout > 0).then_some(timeout), full_sha256).await
         }
@@ -471,6 +496,8 @@ enum Outcome {
     Delivered,
     TimedOut,
     Replaced,
+    /// The Tandem Listener says the relay refused this PC's secret.
+    Refused,
     Stopped(&'static str),
     Dropped(String),
 }
@@ -557,6 +584,11 @@ async fn listen(client: &str, who: Option<String>, timeout: Option<u64>, full: b
     let mut announced = false;
     let mut announced_stop = false;
     let mut signals = Signals::new();
+    // When the Tandem Listener runs on this PC it holds the relay connection.
+    if host::is_running().await {
+        eprintln!("[tandem] the Tandem Listener runs on this PC, so this waits through it, like tandem wait.");
+        return through_tray(client, who.as_deref(), &secret, deadline, timeout, full, &mut signals).await;
+    }
 
     loop {
         if past(deadline) {
@@ -572,13 +604,7 @@ async fn listen(client: &str, who: Option<String>, timeout: Option<u64>, full: b
             },
         };
         match connected {
-            Err(ConnectError::Unauthorized) => {
-                eprintln!("[tandem] the relay refused this PC's secret for {client}.");
-                eprintln!("[tandem] Its fingerprint is not enrolled on the relay, the secret was rotated,");
-                eprintln!("[tandem] or {client} is not one of the two Claude names the relay is set up with.");
-                eprintln!("[tandem] Show the fingerprint with: tandem fingerprint --as {client}");
-                return Ok(EXIT_UNAUTHORIZED);
-            }
+            Err(ConnectError::Unauthorized) => return Ok(refused_secret(client)),
             Err(ConnectError::Refused(code)) => bail!("the relay answered HTTP {code}. Check the relay address"),
             Err(ConnectError::Unreachable(why)) => {
                 if attempt == 0 {
@@ -591,14 +617,20 @@ async fn listen(client: &str, who: Option<String>, timeout: Option<u64>, full: b
                     eprintln!("[tandem] listening as {client}");
                     announced = true;
                 }
-                match session(&mut socket, client, deadline, full, &mut announced_stop, &mut signals).await {
+                match session(&mut socket, client, deadline, full, &mut announced_stop, &mut signals, None).await {
                     Outcome::Delivered => return Ok(0),
                     Outcome::Stopped(why) => return Ok(stopped_by(why)),
                     Outcome::TimedOut => return Ok(timed_out(client, timeout)),
                     Outcome::Replaced => {
+                        // The Tandem Listener, just started, took over the connection: wait through it.
+                        if host::is_running().await {
+                            eprintln!("[tandem] the Tandem Listener started and holds the connection now. This waits through it.");
+                            return through_tray(client, who.as_deref(), &secret, deadline, timeout, full, &mut signals).await;
+                        }
                         eprintln!("[tandem] another listener for {client} took over. This one is stopping.");
                         return Ok(EXIT_REPLACED);
                     }
+                    Outcome::Refused => return Ok(refused_secret(client)),
                     Outcome::Dropped(why) => eprintln!("[tandem] connection lost ({why}). Reconnecting."),
                 }
             }
@@ -614,6 +646,151 @@ async fn listen(client: &str, who: Option<String>, timeout: Option<u64>, full: b
             _ = tokio::time::sleep_until(until) => {}
         }
     }
+}
+
+fn refused_secret(client: &str) -> i32 {
+    eprintln!("[tandem] the relay refused this PC's secret for {client}.");
+    eprintln!("[tandem] Its fingerprint is not enrolled on the relay, the secret was rotated,");
+    eprintln!("[tandem] or {client} is not one of the two Claude names the relay is set up with.");
+    eprintln!("[tandem] Show the fingerprint with: tandem fingerprint --as {client}");
+    EXIT_UNAUTHORIZED
+}
+
+// ------------------------------------------------------------------ wait ----
+
+/// Wait for messages through the Tandem Listener on this PC. It never goes
+/// to the relay itself: the Tandem Listener is the listener.
+async fn wait(client: &str, who: Option<String>, timeout: Option<u64>, full: bool) -> Result<i32> {
+    let secret = secret::load(client)?;
+    let deadline = timeout.map(|s| Instant::now() + Duration::from_secs(s));
+    let mut signals = Signals::new();
+    through_tray(client, who.as_deref(), &secret, deadline, timeout, full, &mut signals).await
+}
+
+/// What the Tandem Listener last said about this Claude, so each change is told once.
+struct TrayNotes {
+    client: String,
+    last: Option<String>,
+}
+
+impl TrayNotes {
+    /// Say what changed, on standard error. True when the relay refused this PC's secret.
+    fn note(&mut self, frame: &Value) -> bool {
+        let state = frame["state"].as_str().unwrap_or("");
+        if state == "refused" {
+            return true;
+        }
+        let before = self.last.replace(state.to_string());
+        if before.as_deref() == Some(state) {
+            return false;
+        }
+        let c = &self.client;
+        let detail = one_line(frame["detail"].as_str().unwrap_or("no reason given"));
+        match state {
+            "listening" | "connecting" => {
+                if before.is_some_and(|b| b != "listening" && b != "connecting") {
+                    eprintln!("[tandem] the Tandem Listener listens for {c} again.");
+                }
+            }
+            "stopped" => eprintln!(
+                "[tandem] {c} is stopped in the Tandem Listener (its icon by the clock). Nothing reaches you until it is started there again. Keep this running."
+            ),
+            "replaced" => eprintln!(
+                "[tandem] another listener for {c} took over from the Tandem Listener: on another PC, or a tandem listen from an older version. Nothing reaches you here until {c} is started again in the Tandem Listener. Keep this running."
+            ),
+            "unreachable" => eprintln!("[tandem] the Tandem Listener cannot reach the relay right now ({detail}). It keeps trying; keep this running."),
+            "failed" => eprintln!("[tandem] the Tandem Listener cannot listen for {c}: {detail}. Keep this running."),
+            _ => {}
+        }
+        false
+    }
+}
+
+async fn through_tray(
+    client: &str,
+    who: Option<&str>,
+    secret: &str,
+    deadline: Option<Instant>,
+    timeout: Option<u64>,
+    full: bool,
+    signals: &mut Signals,
+) -> Result<i32> {
+    let far = Instant::now() + Duration::from_secs(60 * 60 * 24 * 365 * 10);
+    let mut announced = false;
+    let mut absent = false;
+    // How the Tandem Listener's own relay connections ended means nothing here.
+    let mut announced_stop = true;
+    let mut notes = TrayNotes { client: client.to_string(), last: None };
+    loop {
+        if past(deadline) {
+            return Ok(timed_out(client, timeout));
+        }
+        let connected = tokio::select! {
+            why = signals.recv() => return Ok(stopped_by(why)),
+            result = host::connect_wait(client, who, secret) => result,
+        };
+        match connected {
+            Err(WaitError::Refused(why)) => {
+                eprintln!("[tandem] {why}.");
+                return Ok(EXIT_ERROR);
+            }
+            Err(WaitError::NotRunning) => {
+                if !absent {
+                    eprintln!("[tandem] the Tandem Listener is not running on this PC. Waiting for it: Tandem Console starts it when it opens, or start Tandem Listener.exe. Keep this running.");
+                    absent = true;
+                }
+            }
+            Ok(mut socket) => {
+                if !announced {
+                    eprintln!("[tandem] waiting as {client}, through the Tandem Listener");
+                    announced = true;
+                } else if absent {
+                    eprintln!("[tandem] the Tandem Listener is back.");
+                }
+                match session(&mut socket, client, deadline, full, &mut announced_stop, signals, Some(&mut notes)).await {
+                    Outcome::Delivered => return Ok(0),
+                    Outcome::Stopped(why) => return Ok(stopped_by(why)),
+                    Outcome::TimedOut => return Ok(timed_out(client, timeout)),
+                    Outcome::Replaced => {
+                        eprintln!("[tandem] another listener for {client} took over. This one is stopping.");
+                        return Ok(EXIT_REPLACED);
+                    }
+                    Outcome::Refused => return Ok(refused_secret(client)),
+                    Outcome::Dropped(why) => {
+                        eprintln!("[tandem] the Tandem Listener ended the connection ({why}). Waiting for it.");
+                        absent = true;
+                    }
+                }
+            }
+        }
+        let until = (Instant::now() + Duration::from_secs(2)).min(deadline.unwrap_or(far));
+        tokio::select! {
+            why = signals.recv() => return Ok(stopped_by(why)),
+            _ = tokio::time::sleep_until(until) => {}
+        }
+    }
+}
+
+/// `tandem host`: the Tandem Listener without a window, until Ctrl+C.
+async fn run_host() -> Result<i32> {
+    let Some(claim) = host::claim()? else {
+        host::ask_running(json!({ "cmd": "start" })).await?;
+        println!("[tandem] the Tandem Listener already runs on this PC. It was asked to start listening.");
+        return Ok(0);
+    };
+    let running = host::serve(claim).await?;
+    let names: Vec<String> = running.view().into_iter().map(|c| c.name).collect();
+    println!(
+        "[tandem] Tandem Listener on 127.0.0.1:{} for {}",
+        running.port(),
+        if names.is_empty() { "no Claude yet".to_string() } else { names.join(", ") }
+    );
+    let _ = std::io::stdout().flush();
+    let mut signals = Signals::new();
+    let why = signals.recv().await;
+    running.shutdown().await;
+    println!("[tandem] the Tandem Listener stopped because {why}.");
+    Ok(0)
 }
 
 fn stopped_by(why: &str) -> i32 {
@@ -650,7 +827,15 @@ fn footer(client: &str, printed: u64, closes: u64) {
     let _ = std::io::stdout().flush();
 }
 
-async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>, full: bool, announced_stop: &mut bool, signals: &mut Signals) -> Outcome {
+async fn session(
+    socket: &mut Socket,
+    client: &str,
+    deadline: Option<Instant>,
+    full: bool,
+    announced_stop: &mut bool,
+    signals: &mut Signals,
+    mut tray: Option<&mut TrayNotes>,
+) -> Outcome {
     let mut ping = tokio::time::interval_at(Instant::now() + PING_EVERY, PING_EVERY);
     let mut heard = Instant::now();
     // With no deadline this simply never fires.
@@ -718,6 +903,15 @@ async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>, f
                     if value["type"] == "hello" && !*announced_stop {
                         *announced_stop = true;
                         previous_stop(&value);
+                    }
+                    if value["type"] == "tray" {
+                        if let Some(notes) = tray.as_deref_mut() {
+                            if notes.note(&value) && printed + closes == 0 {
+                                net::close(socket).await;
+                                return Outcome::Refused;
+                            }
+                        }
+                        continue;
                     }
                     if value["type"] != "deliver" {
                         continue;
@@ -1293,8 +1487,9 @@ fn presence_alone(p: &Value, now: i64) -> String {
         Some(at) if now > 0 => format!(", its listener last ran until {} ({}){}", local_time(at), ago(now - at), stop_words(p)),
         _ => String::new(),
     };
+    let tray = p["tray"].as_bool().unwrap_or(false);
     if p["listening"].as_bool().unwrap_or(false) {
-        format!("listening{session}")
+        format!("listening{session}{}", if tray { ", through the Tandem Listener" } else { "" })
     } else if p["between_until"].is_number() {
         format!("between messages{stopped}{session}. Messages are delivered when it listens again")
     } else {
@@ -1382,16 +1577,23 @@ fn own_listener_alone(p: &Value, now: i64) -> String {
             Some(at) if now > 0 => format!(", since {} ({})", local_time(at), ago(now - at)),
             _ => String::new(),
         };
-        return format!("your listener is running{session}{since}");
+        let tray = if p["tray"].as_bool().unwrap_or(false) { ", through the Tandem Listener" } else { "" };
+        return format!("your listener is running{session}{since}{tray}");
     }
+    // The Tandem Listener is connected; what comes waits until a chat waits again.
+    let held = if p["tray"].as_bool().unwrap_or(false) {
+        ". The Tandem Listener on this PC is connected; your messages wait until you run tandem wait again"
+    } else {
+        ""
+    };
     let last = match p["stopped_at"].as_i64() {
         Some(at) if now > 0 => format!(". It last ran until {} ({}){}", local_time(at), ago(now - at), stop_words(p)),
         _ => String::new(),
     };
     if p["between_until"].is_number() {
-        "your listener is not running (it handed you a message a moment ago)".to_string()
+        format!("your listener is not running (it handed you a message a moment ago){held}")
     } else {
-        format!("your listener is not running{last}")
+        format!("your listener is not running{last}{held}")
     }
 }
 

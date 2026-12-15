@@ -21,6 +21,14 @@
 // connection too, so a console that opens fresh starts with both Claudes
 // listening.
 //
+// A Claude's listener can also be the Tandem Listener, a tray app that holds
+// the connection for the Claudes on its PC (via=tray). Its chat then waits
+// for messages through it with `tandem wait`, and the Tandem Listener says
+// whether a chat is waiting (`chat` frames). A Claude counts as listening only
+// while its chat waits, and is handed messages only then: until a chat waits
+// they stay queued here, where the operator can still discard them. They
+// count as read only once the chat has them.
+//
 // The last 200 messages are kept so the console can show history. Nothing
 // else is stored, and nothing is logged.
 //
@@ -377,7 +385,14 @@ export class TandemRoom extends DurableObject {
 			const session = cleanSession(url.searchParams.get("session"));
 			// How this Claude's previous listener ended, read before this connection counts.
 			const lastStop = this.sql.exec("SELECT stopped_at, how, session FROM listeners WHERE claude = ?", client).toArray()[0] ?? null;
-			server.serializeAttachment({ client, mode, at: now, gen: GENERATION, inflight: [], session });
+			const att = { client, mode, at: now, gen: GENERATION, inflight: [], session };
+			if (mode === "listen" && url.searchParams.get("via") === "tray") {
+				// The Tandem Listener: whether a chat waits through it right now, and since when.
+				att.tray = true;
+				att.chat = url.searchParams.get("chat") === "1";
+				att.chatSince = now;
+			}
+			server.serializeAttachment(att);
 			this.send(server, {
 				type: "hello",
 				you: client,
@@ -457,6 +472,8 @@ export class TandemRoom extends DurableObject {
 	/** Remember when a Claude's listener stopped, so a sender can be told. */
 	stopped(att, how, at = Date.now()) {
 		if (!att || att.mode !== "listen" || !this.claudes.includes(att.client)) return;
+		// Through the Tandem Listener, a chat that stopped waiting was noted when it stopped.
+		if (att.tray && !att.chat) return;
 		try {
 			this.sql.exec(
 				"INSERT INTO listeners (claude, stopped_at, session, how) VALUES (?, ?, ?, ?) ON CONFLICT(claude) DO UPDATE SET stopped_at = excluded.stopped_at, session = excluded.session, how = excluded.how",
@@ -554,9 +571,11 @@ export class TandemRoom extends DurableObject {
 			// paused: the operator paused it in the console. Nothing reaches it until resumed.
 			const paused = this.isPaused(claude, gate);
 			const ws = this.listenerSocket(claude, except);
-			if (ws) {
-				const att = ws.deserializeAttachment();
-				out[claude] = { listening: true, since: att.at, between_until: null, stopped_at: null, session: att.session ?? null, paused, ...this.writingOf(claude, now), ...this.clearedOf(claude, now) };
+			const att = ws ? ws.deserializeAttachment() : null;
+			// tray: the Tandem Listener holds its connection. It listens only while its chat waits.
+			const tray = !!att?.tray;
+			if (att && (!tray || att.chat)) {
+				out[claude] = { listening: true, since: tray ? att.chatSince : att.at, between_until: null, stopped_at: null, session: att.session ?? null, paused, tray, ...this.writingOf(claude, now), ...this.clearedOf(claude, now) };
 				continue;
 			}
 			const last = this.sql
@@ -576,6 +595,7 @@ export class TandemRoom extends DurableObject {
 				stopped_at: stop?.stopped_at ?? null,
 				session: stop?.session ?? null,
 				paused,
+				tray,
 				...this.writingOf(claude, now),
 				...this.clearedOf(claude, now),
 			};
@@ -984,6 +1004,8 @@ export class TandemRoom extends DurableObject {
 		const ws = this.listenerSocket(recipient);
 		if (!ws) return;
 		const att = ws.deserializeAttachment();
+		// The Tandem Listener with no chat waiting: nothing to hand over to yet.
+		if (att.tray && !att.chat) return;
 		const already = new Set(att.inflight || []);
 		const ready = this.sql
 			.exec(
@@ -1025,6 +1047,7 @@ export class TandemRoom extends DurableObject {
 		if (msg.type === "lookup") return this.claudeLookup(ws, att, msg);
 		if (msg.type === "close") return this.claudeClose(ws, att, msg);
 		if (msg.type === "writing") return this.claudeWriting(ws, att, msg);
+		if (msg.type === "chat" && att.mode === "listen" && att.tray) return this.trayChat(ws, att, msg);
 		if (msg.type === "done" && att.mode === "listen") {
 			// The listener has handed everything it took to its Claude.
 			att.taken = 0;
@@ -1038,6 +1061,33 @@ export class TandemRoom extends DurableObject {
 			return;
 		}
 		return this.send(ws, { type: "error", error: "unknown_type" });
+	}
+
+	/**
+	 * The Tandem Listener says whether a chat waits through it: {waiting,
+	 * session, how}. how says why a chat stopped waiting, as for a listener:
+	 * handed (it handed the chat what it took), closed or dropped.
+	 */
+	trayChat(ws, att, msg) {
+		const waiting = msg.waiting === true;
+		const session = cleanSession(typeof msg.session === "string" ? msg.session : null);
+		const now = Date.now();
+		if (att.chat && !waiting && ["handed", "closed", "dropped"].includes(msg.how)) this.stopped(att, msg.how, now);
+		if (waiting !== !!att.chat) att.chatSince = now;
+		att.chat = waiting;
+		if (waiting || session) att.session = session;
+		// What a chat took and did not hand over went with it, as when a listener exits.
+		att.taken = 0;
+		att.handed = false;
+		// With no chat waiting, what was handed over and not acknowledged is
+		// queued again, and goes to the next chat that waits.
+		if (!waiting) {
+			att.inflight = [];
+			att.told = [];
+		}
+		ws.serializeAttachment(att);
+		this.tellConsole(this.stateMessage());
+		if (waiting) this.flush(att.client);
 	}
 
 	/**
@@ -1239,7 +1289,7 @@ export class TandemRoom extends DurableObject {
 			to: recipient,
 			state: gate.console && gate.open ? "queued" : "held",
 			channel: !gate.console ? "no_console" : gate.open ? "open" : "closed",
-			peer_listening: this.listenerSocket(recipient) !== null,
+			peer_listening: !!presence?.listening,
 			peer_state: this.presenceWord(recipient),
 			peer_stopped_at: presence?.stopped_at ?? null,
 			// The operator paused the recipient: it gets the message once resumed.
