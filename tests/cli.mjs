@@ -556,6 +556,28 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		const idle = await run(pcA, ["idle", "--as", "claude-a"]);
 		assert(idle.stdout.includes("[tandem] the console showed no dots for claude-a. Nothing changed."), `idle with no dots says so:\n${idle.stdout}`);
 	}],
+	["status says when each Claude's dots were last cleared, and by what", async () => {
+		// Times are of today (17:04:51), or with the date just after midnight.
+		const T = "[0-9: -]+";
+		const status = async (pc, who) => (await run(pc, ["status", "--as", who])).stdout;
+		let st = await status(pcA, "claude-a");
+		assert(new RegExp(`\\ndots\\s+yours: none since ${T} \\([^)]*\\), cleared by tandem typing --stop\\. tandem idle last ran ${T} \\([^)]*\\)\\n`).test(st), `typing --stop cleared them, and a later tandem idle is seen though it cleared nothing:\n${st}`);
+		await run(pcA, ["typing", "--as", "claude-a"]);
+		st = await status(pcA, "claude-a");
+		assert(new RegExp(`\\ndots\\s+yours: shown since ${T} \\(writing\\), until ${T} at the latest\\. Last cleared ${T} \\([^)]*\\) by tandem typing --stop\\.`).test(st), `while they show, the last clear before them:\n${st}`);
+		const idle = await run(pcA, ["idle", "--as", "claude-a"]);
+		assert(idle.stdout.includes("[tandem] the console no longer shows claude-a writing."), idle.stdout);
+		st = await status(pcA, "claude-a");
+		assert(new RegExp(`\\ndots\\s+yours: none since ${T} \\([^)]*\\), cleared by tandem idle \\(your turn ended\\)\\n`).test(st), `tandem idle cleared them:\n${st}`);
+		const sb = await status(pcB, "claude-b");
+		assert(new RegExp(`\\n {13}claude-a: none since ${T} \\([^)]*\\), cleared by tandem idle \\(its turn ended\\)\\n`).test(sb), `the other Claude sees them too:\n${sb}`);
+		await run(pcA, ["typing", "--as", "claude-a"]);
+		eq((await run(pcA, ["send", "--as", "claude-a", "--to", "Sam", "C30b done, nothing to ask"])).code, 0, "sent");
+		st = await status(pcA, "claude-a");
+		assert(new RegExp(`\\ndots\\s+yours: none since ${T} \\([^)]*\\), cleared by a message you sent\\. tandem idle last ran ${T}`).test(st), `a send cleared them:\n${st}`);
+		con.drop("busy");
+		con.drop("message");
+	}],
 	["tandem close ends a subject without sending anything", async () => {
 		const idOf = (out) => (out.match(/\(id ([0-9a-f]{8})\)/) || [])[1];
 		const lb = await listener(con, pcB, "claude-b");

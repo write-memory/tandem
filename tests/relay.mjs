@@ -10,7 +10,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writ
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { Client, NAMES, OPERATOR_NAME, PORT, RELAY_DIR, assert, closeAll, eq, gen, group, keyVarFor, relayWithoutStamp, report, say, secrets, sha, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
+import { Client, NAMES, OPERATOR_NAME, PORT, RELAY_DIR, assert, closeAll, eq, gen, group, keyVarFor, relayWithShortDots, relayWithoutStamp, report, say, secrets, sha, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
 
 const SLOW = process.argv.includes("--slow");
 const ONLY = (process.argv.find((a) => a.startsWith("--only=")) || "").slice(7);
@@ -858,6 +858,67 @@ await group("J. a Claude says it is writing", (() => {
 			await writing("claude-a");
 			eq((await writing("claude-a", true)).had, "writing", "and when there were, which kind");
 		}],
+		["the relay keeps when the dots were last cleared and by what: a send, tandem idle, typing --stop", async () => {
+			const stop = async (by) => {
+				const c = await Client.connect("claude-b", "send");
+				await c.next("hello");
+				c.send({ type: "writing", stop: true, ...(by ? { by } : {}) });
+				const answer = await c.next("writing");
+				await c.close();
+				return answer;
+			};
+			const con = await Client.connect("console", "");
+			const hello = await con.next("hello");
+			const first = hello.presence["claude-b"];
+			assert("dots_cleared_at" in first && "dots_cleared_by" in first && "idle_at" in first, "the console is told when the dots last went: " + JSON.stringify(first));
+			eq(hello.presence["claude-a"].idle_at, null, "no tandem idle seen yet");
+			con.drop("message");
+			con.drop("busy");
+			// Sending clears them.
+			await writing("claude-b");
+			await con.next("busy");
+			const sent = await say("claude-b", "J5 sent", { to: "Sam" });
+			let p = (await con.next("busy")).presence["claude-b"];
+			eq(p.dots_cleared_by, "sent", "a send cleared them");
+			eq(p.dots_cleared_kind, "writing", "which kind they were");
+			assert(p.dots_cleared_at > 0 && p.dots_cleared_at <= sent.now, "and when");
+			const sentAt = p.dots_cleared_at;
+			// tandem idle after a send clears nothing, but it is seen.
+			const late = await stop("idle");
+			eq(late.had, null, "nothing to clear");
+			p = (await con.next("busy")).presence["claude-b"];
+			eq(p.dots_cleared_by, "sent", "the send still cleared them last");
+			eq(p.dots_cleared_at, sentAt, "at the same time");
+			eq(p.idle_at, late.now, "tandem idle ran after it");
+			// tandem idle with dots up.
+			await writing("claude-b");
+			await con.next("busy");
+			const idle = await stop("idle");
+			p = (await con.next("busy")).presence["claude-b"];
+			eq(p.dots_cleared_by, "idle", "tandem idle cleared them");
+			eq(p.dots_cleared_at, idle.now, "when it ran");
+			eq(p.idle_at, idle.now, "and it is the last tandem idle");
+			// tandem typing --stop, and the same from an older tandem that does not say which.
+			await writing("claude-b");
+			await con.next("busy");
+			const typing = await stop("typing");
+			p = (await con.next("busy")).presence["claude-b"];
+			eq(p.dots_cleared_by, "typing", "tandem typing --stop cleared them");
+			eq(p.dots_cleared_at, typing.now, "then");
+			eq(p.idle_at, idle.now, "it is no tandem idle");
+			await writing("claude-b");
+			await con.next("busy");
+			await stop();
+			p = (await con.next("busy")).presence["claude-b"];
+			eq(p.dots_cleared_by, "stop", "an older tandem: idle or typing --stop");
+			// A Claude's own status sees the same, and the other Claude's is untouched.
+			const s = await Client.connect("claude-a", "send");
+			const sh = await s.next("hello");
+			await s.close();
+			eq(sh.presence["claude-b"].dots_cleared_by, "stop", "the other Claude sees it");
+			eq(sh.presence["claude-a"].dots_cleared_at, hello.presence["claude-a"].dots_cleared_at, "and claude-a's are untouched");
+			await con.close();
+		}],
 		["the other Claude can read an ask's state, and a subject has an id for both", async () => {
 			const lookup = async (client, id) => {
 				const s = await Client.connect(client, "send");
@@ -1005,6 +1066,60 @@ await group("K. close notices", (() => {
 		}],
 	];
 })(), { only: ONLY });
+
+{
+	// Dots that run out after 1.5 s instead of minutes.
+	const short = relayWithShortDots(1500);
+	await group("K. dots that run out", (() => {
+		return [
+			["dots that run out count as cleared when they ran out, for writing and for working", async () => {
+				const con = await Client.connect("console", "");
+				await con.next("hello");
+				con.send({ type: "gate", open: true });
+				await con.next("state");
+				const c = await Client.connect("claude-a", "send");
+				await c.next("hello");
+				c.send({ type: "writing", stop: false });
+				const on = await c.next("writing");
+				await c.close();
+				await sleep(1700);
+				const look = async (who = "claude-a") => {
+					const s = await Client.connect(who, "send");
+					const h = await s.next("hello");
+					await s.close();
+					return h.presence[who];
+				};
+				let p = await look();
+				eq(p.writing_until, null, "they are gone");
+				eq(p.dots_cleared_by, "expired", "they ran out");
+				eq(p.dots_cleared_kind, "writing", "while it was writing");
+				eq(p.dots_cleared_at, on.until, "when they ran out, not when someone looked");
+				// Starting them again keeps the record of the time they ran out until they go again.
+				const again = await Client.connect("claude-a", "send");
+				await again.next("hello");
+				again.send({ type: "writing", stop: false });
+				await again.next("writing");
+				await again.close();
+				p = await look();
+				assert(p.writing_until > Date.now() - 1000, "they are back");
+				eq(p.dots_cleared_by, "expired", "the last clear is still the time they ran out");
+				eq(p.dots_cleared_at, on.until, "at that time");
+				// A handover that gets no answer and no tandem idle.
+				const b = await Client.connect("claude-b", "listen");
+				await b.next("hello");
+				con.send({ type: "say", to: "claude-b", text: "K1 nothing to answer" });
+				await b.take();
+				await sleep(1700);
+				p = await look("claude-b");
+				eq(p.dots_cleared_by, "expired", "working dots run out too");
+				eq(p.dots_cleared_kind, "working", "and say which kind they were");
+				await b.close();
+				await con.close();
+			}],
+		];
+	})(), { only: ONLY, relay: { dir: short } });
+	rmSync(short, { recursive: true, force: true });
+}
 
 if (SLOW) {
 	await group("D. heartbeat and idle", (() => {

@@ -248,8 +248,10 @@ async fn run(command: Command) -> Result<i32> {
             send(&claude(client)?, how, file, text).await
         }
         Command::Close { client, session, id } => close(&claude(client)?, session_name(session)?, &id).await,
-        Command::Typing { client, session, stop } => typing(&claude(client)?, session_name(session)?, stop).await,
-        Command::Idle { client, session } => typing(&claude(client)?, session_name(session)?, true).await,
+        Command::Typing { client, session, stop } => {
+            typing(&claude(client)?, session_name(session)?, if stop { Dots::Stop } else { Dots::Show }).await
+        }
+        Command::Idle { client, session } => typing(&claude(client)?, session_name(session)?, Dots::Idle).await,
         Command::Status { client, id: None } => status(&any_client(client)?).await,
         Command::Status { client, id: Some(id) } => receipt(&claude(client)?, &id).await,
     }
@@ -1114,8 +1116,20 @@ async fn close(client: &str, session: Option<String>, id: &str) -> Result<i32> {
     Ok(0)
 }
 
+/// What tandem typing and tandem idle ask of the console's three dots.
+#[derive(Clone, Copy, PartialEq)]
+enum Dots {
+    /// tandem typing: show them.
+    Show,
+    /// tandem typing --stop: take them away without sending.
+    Stop,
+    /// tandem idle: take them away, the turn has ended.
+    Idle,
+}
+
 /// tandem typing: tell the console this Claude is writing a message.
-async fn typing(client: &str, session: Option<String>, stop: bool) -> Result<i32> {
+async fn typing(client: &str, session: Option<String>, dots: Dots) -> Result<i32> {
+    let stop = dots != Dots::Show;
     let relay = config::relay(&config::load()?)?;
     let secret = secret::load(client)?;
     let mut socket = match net::connect_session(&relay, client, Some("send"), session.as_deref(), &secret).await {
@@ -1126,7 +1140,13 @@ async fn typing(client: &str, session: Option<String>, stop: bool) -> Result<i32
         }
         Err(e) => bail!("{e}"),
     };
-    net::send_json(&mut socket, &json!({ "type": "writing", "stop": stop }))
+    // `by` tells the relay which command took the dots away, for tandem status.
+    let message = match dots {
+        Dots::Show => json!({ "type": "writing", "stop": false }),
+        Dots::Stop => json!({ "type": "writing", "stop": true, "by": "typing" }),
+        Dots::Idle => json!({ "type": "writing", "stop": true, "by": "idle" }),
+    };
+    net::send_json(&mut socket, &message)
         .await
         .map_err(|why| anyhow::anyhow!("{why}"))?;
     let answer = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1213,20 +1233,58 @@ fn stop_words(p: &Value) -> &'static str {
     }
 }
 
-/// This Claude's own listener.
-fn own_listener(p: &Value, now: i64) -> String {
-    let dots = match (p["writing_until"].as_i64(), p["writing_kind"].as_str()) {
-        (Some(until), kind) if until > now => format!(
-            ". The console shows dots beside your name ({}) until {}",
-            if kind == Some("working") { "working on what you were handed" } else { "writing" },
+/// A Claude's three dots in the console: shown or not, when they last went
+/// and what took them away, and when that Claude last ran tandem idle. `you`
+/// is true for this Claude's own, false for the other Claude's.
+fn dots_words(p: &Value, now: i64, you: bool) -> String {
+    let at = |ms: i64| if now > 0 { format!("{} ({})", local_time(ms), ago(now - ms)) } else { local_time(ms) };
+    let (subject, object) = if you { ("you", "your") } else { ("it", "its") };
+    let shown = match (p["writing_until"].as_i64(), p["writing_since"].as_i64()) {
+        (Some(until), since) if until > now => Some(format!(
+            "shown{} ({}), until {} at the latest",
+            since.map(|s| format!(" since {}", local_time(s))).unwrap_or_default(),
+            if p["writing_kind"] == "working" {
+                format!("working on what {subject} {} handed", if you { "were" } else { "was" })
+            } else {
+                "writing".to_string()
+            },
             local_time(until)
-        ),
-        _ => String::new(),
+        )),
+        _ => None,
     };
-    own_listener_alone(p, now) + &dots
+    // An older relay does not say when the dots went.
+    if p.get("idle_at").is_none() {
+        return shown.unwrap_or_else(|| "none".to_string());
+    }
+    // What took them away, said after "cleared".
+    let cause = match (p["dots_cleared_by"].as_str(), p["dots_cleared_kind"].as_str()) {
+        (Some("sent"), _) => format!("by a message {subject} sent"),
+        (Some("idle"), _) => format!("by tandem idle ({object} turn ended)"),
+        (Some("typing"), _) => "by tandem typing --stop".to_string(),
+        (Some("stop"), _) => "by tandem idle or tandem typing --stop".to_string(),
+        (Some("expired"), Some("working")) => format!("when they ran out: {subject} sent nothing and tandem idle did not run in time"),
+        (Some("expired"), _) => format!("when they ran out: {subject} sent nothing in time after tandem typing"),
+        (Some(other), _) => format!("by {}", one_line(other)),
+        (None, _) => String::new(),
+    };
+    let cleared_at = p["dots_cleared_at"].as_i64();
+    let mut words = match (shown, cleared_at) {
+        (Some(shown), Some(when)) if !cause.is_empty() => format!("{shown}. Last cleared {} {cause}", at(when)),
+        (Some(shown), _) => shown,
+        (None, Some(when)) if !cause.is_empty() => format!("none since {}, cleared {cause}", at(when)),
+        (None, _) => "none".to_string(),
+    };
+    match p["idle_at"].as_i64() {
+        // Said already: tandem idle is what took them away.
+        Some(idle) if p["dots_cleared_by"] == "idle" && Some(idle) == cleared_at => {}
+        Some(idle) => words.push_str(&format!(". tandem idle last ran {}", at(idle))),
+        None => words.push_str(&format!(". The relay has not seen tandem idle from {}", if you { "you" } else { "it" })),
+    }
+    words
 }
 
-fn own_listener_alone(p: &Value, now: i64) -> String {
+/// This Claude's own listener.
+fn own_listener(p: &Value, now: i64) -> String {
     if p["listening"].as_bool().unwrap_or(false) {
         let session = match p["session"].as_str().filter(|s| is_session(s)) {
             Some(name) => format!(" (session {name})"),
@@ -1294,6 +1352,14 @@ async fn status(client: &str) -> Result<i32> {
                     println!("other Claude {peer}, {}", presence_words(&hello["presence"][peer.as_str()], now));
                 } else {
                     println!("other Claude {peer}");
+                }
+            }
+            if hello["presence"].is_object() {
+                // The console's three dots beside each name, and what last took them away.
+                let now = hello["now"].as_i64().unwrap_or(0);
+                println!("dots         yours: {}", dots_words(&hello["presence"][client], now, true));
+                if let Some(peer) = hello["peer"].as_str() {
+                    println!("             {}: {}", one_line(peer), dots_words(&hello["presence"][peer], now, false));
                 }
             }
             if hello["operator"].is_string() {

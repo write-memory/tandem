@@ -154,7 +154,8 @@ different name, leave it and tell Sam.
 Check. `C:/Tandem/tandem.exe status --as claude-a` shows whether the channel
 is on, who is listening, whether anything is unread, and which messages are
 waiting on you or on them for an answer, and whether the console shows dots
-beside your name. Add a message id to see what became of that message; an
+beside your name, what last cleared them, and when `tandem idle` last ran for
+you. Add a message id to see what became of that message; an
 unknown id ends with exit code 8.
 
 Rules:
