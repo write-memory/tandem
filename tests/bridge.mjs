@@ -133,7 +133,11 @@ export async function startBridge({ port, relay, secret, pref = null, passphrase
 			});
 			ws.on("message", (data) => {
 				const text = String(data);
-				if (text !== "pong") emit("relay", JSON.parse(text));
+				if (text === "pong") return;
+				const m = JSON.parse(text);
+				// Test hook: play a relay from before relays said their version.
+				if (state.relayWithoutVersion && m.type === "hello") delete m.version;
+				emit("relay", m);
 			});
 			ws.on("close", (code) => {
 				clearInterval(pinger);
@@ -152,7 +156,7 @@ export async function startBridge({ port, relay, secret, pref = null, passphrase
 			if (cmd === "start") {
 				if (link) link.close();
 				else connect();
-				return reply({ version: "1.0.0", rate_per_minute: state.pref, link: lastState });
+				return reply({ version: "1.0.0", commit: "abc1234", rate_per_minute: state.pref, link: lastState });
 			}
 			if (cmd === "retry") {
 				if (!link) connect();

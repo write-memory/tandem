@@ -6,11 +6,11 @@
 // Every height of every message row is recorded each time the row changes,
 // and the last test checks that no row ever changed height.
 
-import { mkdirSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { chromium } from "playwright-core";
 import { fakeTauri, startBridge } from "./bridge.mjs";
-import { BASE, Client, PORT, assert, closeAll, eq, gen, report, results, say, secrets, sha, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
+import { BASE, Client, PORT, RELAY_DIR, assert, closeAll, eq, gen, report, results, say, secrets, sha, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
 
 const OUT = process.argv[2] ? path.resolve(process.argv[2]) : null;
 if (OUT) mkdirSync(OUT, { recursive: true });
@@ -631,6 +631,27 @@ await test("Export sits beside Add image, and the relay lamp keeps its own place
 	await page.setViewportSize({ width: 1180, height: 800 });
 	eq(await page.locator("#relay-status.ok").count(), 1, "the lamp is green while connected");
 	eq((await page.textContent("#relay-word")).trim(), "Relay", "with one short word");
+});
+
+await test("the relay lamp's tooltip ends with which console and which relay these are", async () => {
+	const relayVersion = JSON.parse(readFileSync(path.join(RELAY_DIR, "package.json"), "utf8")).version;
+	const lastLine = () => page.evaluate(() => document.getElementById("relay-status").title.split("\n").at(-1));
+	const waitLastLine = (want) => page.waitForFunction((w) => document.getElementById("relay-status").title.split("\n").at(-1) === w, want);
+	// The bridge plays a console 1.0.0 built from commit abc1234.
+	eq(await lastLine(), `Console 1.0.0 (abc1234), relay ${relayVersion}.`, "connected: the console's version and build, and the relay's version");
+	assert((await page.getAttribute("#relay-status", "title")).startsWith("Connected to the relay."), "after what the lamp already said");
+	// While the relay is out of reach, only the console's own version is known.
+	// The relay that answers next is one from before relays said their version.
+	bridge.state.relayWithoutVersion = true;
+	bridge.drop(1500);
+	await page.waitForSelector("#relay-status.wait");
+	eq(await lastLine(), "Console 1.0.0 (abc1234).", "not connected: the console alone");
+	await connected(page);
+	await waitLastLine("Console 1.0.0 (abc1234). The relay does not say its version, so it is an older one.");
+	bridge.state.relayWithoutVersion = false;
+	bridge.drop(0);
+	await waitLastLine(`Console 1.0.0 (abc1234), relay ${relayVersion}.`);
+	await connected(page);
 });
 
 await test("nothing overflows the window sideways", async () => {

@@ -25,6 +25,9 @@
 //                     client: TANDEM_KEY_CONSOLE, TANDEM_KEY_CLAUDE_A, ...
 
 import { DurableObject } from "cloudflare:workers";
+// The relay's release, from relay/package.json. The console shows it in the
+// relay lamp's tooltip, so you can tell which relay you are connected to.
+import { version as VERSION } from "../package.json";
 
 const CONSOLE = "console";
 const OPERATOR = "operator"; // `from` of messages typed in the console
@@ -335,6 +338,7 @@ export class TandemRoom extends DurableObject {
 			this.send(server, {
 				type: "hello",
 				you: CONSOLE,
+				version: VERSION,
 				now,
 				names: { claudes: this.claudes, operator: this.operatorName },
 				gate: this.gate(),

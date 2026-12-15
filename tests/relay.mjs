@@ -77,6 +77,7 @@ await group("A. core flow", (() => {
 		["console opens: switch is OFF, the held message is in history, still nothing delivered", async () => {
 			con = await Client.connect("console", "");
 			const hello = await con.next("hello");
+			eq(hello.version, JSON.parse(readFileSync(path.join(RELAY_DIR, "package.json"), "utf8")).version, "hello.version is the relay's release");
 			eq(hello.gate.open, false, "gate.open");
 			eq(hello.gate.limit, 4, "gate.limit");
 			eq(hello.presence["claude-b"].listening, true, "claude-b listening");
