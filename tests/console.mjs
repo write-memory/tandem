@@ -874,6 +874,23 @@ await test("Export saves the whole conversation, or one subject, with receipts a
 	assert(options.some((o) => /^Subject "export check" · [0-9a-z-]+ \(1\)$/.test(o)), `each subject can be chosen, with its id: ${options.join(" | ")}`);
 	await page.click("#export-save");
 	await page.waitForFunction(() => document.getElementById("export-done").textContent.startsWith("Saved: "));
+	// The note beside the buttons names the whole path, so it is long. Each
+	// button keeps its label on one line inside it, and the note stays inside
+	// the dialog.
+	const actions = await page.evaluate(() => {
+		const body = document.querySelector("#exporter .reader-body").getBoundingClientRect();
+		const note = document.getElementById("export-done").getBoundingClientRect();
+		const buttons = [...document.querySelectorAll(".export-actions button")].map((b) => {
+			const range = document.createRange();
+			range.selectNodeContents(b);
+			const lines = new Set([...range.getClientRects()].map((r) => Math.round(r.top))).size;
+			return { label: b.textContent, lines, fits: b.scrollWidth <= b.clientWidth && b.scrollHeight <= b.clientHeight };
+		});
+		return { buttons, noteInside: note.right <= body.right };
+	});
+	for (const b of actions.buttons) assert(b.lines === 1 && b.fits, `"${b.label}" on one line inside its button beside a long note: ${JSON.stringify(b)}`);
+	assert(actions.noteInside, "the saved note stays inside the dialog");
+	await shot(page, "export-saved");
 	const all = bridge.state.exports.at(-1);
 	assert(/^tandem-conversation-\d{8}-\d{6}\.md$/.test(all.name), all.name);
 	assert(all.text.startsWith("# Tandem conversation: everything the relay keeps"), "a title");
