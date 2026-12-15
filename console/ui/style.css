@@ -455,7 +455,12 @@ button:not(:disabled) { cursor: pointer; }
 .msg.can-answer .acts .act-decline,
 .msg.is-note .acts .act-reply,
 .msg.is-edited .acts .act-open,
-.msg.clipped .acts .act-open { display: inline-block; }
+.msg.clipped .acts .act-open,
+.acts .act-copy { display: inline-block; }
+/* Copy says "Copied" for a moment. It is as wide as that word, so the
+ * header does not shift. */
+.acts .act-copy, #reader-copy { min-width: 62px; }
+.acts .act-copy.copied, #reader-copy.copied { border-color: var(--paper); }
 .status {
 	flex: none;
 	text-align: right;
@@ -625,6 +630,7 @@ textarea:disabled { opacity: .5; }
 .reader::backdrop { background: rgba(0, 0, 0, .8); }
 .reader header { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 12px 18px; border-bottom: 1px solid var(--frame); }
 .reader h2 { margin: 0; font-size: 15px; font-weight: 660; font-stretch: 114%; }
+.reader-actions { flex: none; display: flex; gap: 8px; }
 .reader-body { padding: 16px 18px 20px; overflow-y: auto; max-height: calc(84vh - 56px); user-select: text; cursor: text; }
 .reader-body h3 { margin: 0 0 6px; font-size: 12px; font-weight: 640; color: var(--smoke); }
 .reader-body h3:not(:first-child) { margin-top: 20px; }

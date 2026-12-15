@@ -117,7 +117,10 @@
 	<dialog class="reader" id="reader" aria-labelledby="reader-title">
 		<header>
 			<h2 id="reader-title"></h2>
-			<button class="ghost" id="reader-close" type="button">Close</button>
+			<div class="reader-actions">
+				<button class="ghost" id="reader-copy" type="button">Copy</button>
+				<button class="ghost" id="reader-close" type="button" autofocus>Close</button>
+			</div>
 		</header>
 		<div class="reader-body" id="reader-body"></div>
 	</dialog>
