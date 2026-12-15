@@ -23,6 +23,12 @@
 		capValue: $("cap-value"),
 		strip: document.querySelector(".strip"),
 		heldText: $("held-text"),
+		heldBefore: $("held-before"),
+		heldAfter: $("held-after"),
+		asksOpen: $("asks-open"),
+		asks: $("asks"),
+		asksList: $("asks-list"),
+		asksClose: $("asks-close"),
 		discardAll: $("discard-all"),
 		toast: $("toast"),
 		relay: $("relay-status"),
@@ -1319,12 +1325,23 @@
 		// Of those queued, the ones waiting because you paused their Claude.
 		let paused = 0;
 		for (const m of state.messages.values()) if (labelOf(m) === "queued" && state.presence[m.to]?.paused) paused++;
-		const parts = [];
-		if (held) parts.push(`${held} held`);
-		if (asks) parts.push(asks === 1 ? "1 ask for you" : `${asks} asks for you`);
-		if (queued - paused) parts.push(`${queued - paused} queued for a Claude that is not listening`);
-		if (paused) parts.push(`${paused} waiting for a Claude you paused`);
-		ui.heldText.textContent = parts.length ? parts.join(", ") : "Nothing is held";
+		const head = held ? `${held} held` : "";
+		const tail = [];
+		if (queued - paused) tail.push(`${queued - paused} queued for a Claude that is not listening`);
+		if (paused) tail.push(`${paused} waiting for a Claude you paused`);
+		// One line, "2 held, 3 asks for you, ...". The asks part is a button
+		// that opens the list of them, so it is its own element.
+		if (asks) {
+			ui.heldBefore.textContent = head ? `${head}, ` : "";
+			ui.asksOpen.textContent = asks === 1 ? "1 ask for you" : `${asks} asks for you`;
+			ui.heldAfter.textContent = tail.length ? `, ${tail.join(", ")}` : "";
+		} else {
+			ui.heldBefore.textContent = [head, ...tail].filter(Boolean).join(", ") || "Nothing is held";
+			ui.asksOpen.textContent = "";
+			ui.heldAfter.textContent = "";
+		}
+		ui.asksOpen.hidden = !asks;
+		renderAsks();
 		ui.strip.classList.toggle("has-held", held + asks > 0);
 		const waiting = held + queued;
 		ui.discardAll.hidden = waiting === 0 || !state.online;
@@ -1334,6 +1351,126 @@
 
 	const nearEnd = () => ui.log.scrollHeight - ui.log.scrollTop - ui.log.clientHeight < 96;
 	const scrollToEnd = () => (ui.log.scrollTop = ui.log.scrollHeight);
+
+	// ----------------------------------------------------------- asks ----
+
+	/**
+	 * The asks waiting for you, oldest first. Their count in the strip opens
+	 * this list: who asked, when, about what and until when, the ask itself,
+	 * and the same Approve, Decline and Reply as on its row, with Go to
+	 * message to find the row in the log. An ask leaves the list once it is
+	 * answered or expires, and the list closes when none is left.
+	 */
+	const waitingAsks = () => [...state.messages.values()].filter((m) => labelOf(m) === "asks you");
+
+	function showAsks() {
+		if (!ui.asks.hidden || ui.asksOpen.hidden) return;
+		ui.asks.hidden = false;
+		ui.asksOpen.setAttribute("aria-expanded", "true");
+		renderAsks();
+		// Focus goes to the list, not to a button in it, so an Enter or Space
+		// typed for something else answers nothing.
+		ui.asks.focus({ preventScroll: true });
+	}
+
+	/** Put the list away, and move focus to `to` if given. */
+	function hideAsks(to) {
+		if (ui.asks.hidden) return;
+		ui.asks.hidden = true;
+		ui.asksOpen.setAttribute("aria-expanded", "false");
+		ui.asksList.replaceChildren();
+		if (to) (to === ui.asksOpen && ui.asksOpen.hidden ? ui.log : to).focus({ preventScroll: true });
+	}
+
+	function renderAsks() {
+		if (ui.asks.hidden) return;
+		const asks = waitingAsks();
+		const focusIn = ui.asks.contains(document.activeElement);
+		if (!asks.length) return hideAsks(focusIn ? ui.log : null);
+		// Change only what changed, so the keyboard stays where it was.
+		const ids = new Set(asks.map((m) => m.id));
+		let lostFocus = false;
+		for (const item of [...ui.asksList.children]) {
+			if (ids.has(item.dataset.id)) continue;
+			if (item.contains(document.activeElement)) lostFocus = true;
+			item.remove();
+		}
+		const shown = new Set([...ui.asksList.children].map((item) => item.dataset.id));
+		for (const m of asks) if (!shown.has(m.id)) ui.asksList.append(askItem(m));
+		// Answering needs the relay; Go to message does not.
+		for (const b of ui.asksList.querySelectorAll("button[data-live]")) b.disabled = !state.online;
+		if (lostFocus) ui.asks.focus({ preventScroll: true });
+	}
+
+	function askItem(m) {
+		const item = document.createElement("li");
+		item.className = `ask-item ${m.from === state.names.a ? "lane-a" : m.from === state.names.b ? "lane-b" : "lane-op"}`;
+		item.dataset.id = m.id;
+		const head = document.createElement("div");
+		head.className = "ask-head";
+		const part = (cls, text, title = "") => {
+			const el = document.createElement("span");
+			el.className = cls;
+			el.textContent = text;
+			if (title) el.title = title;
+			head.append(el);
+		};
+		part("ask-from", person(m.from));
+		if (m.session) part("ask-sess", m.session, `Sent by the session named ${m.session}`);
+		if (m.subject) part("ask-subj", m.subject, `Subject: ${m.subject} (${subjectId(m)})`);
+		if (m.image) part("ask-img", `image ${kb(m.image.bytes)}`);
+		// The same times its row shows.
+		const asked = `asked ${clock.format(new Date(m.at))}`;
+		part("ask-when", m.expires_at ? `${asked}, open until ${clock.format(new Date(m.expires_at + state.skew))}` : asked);
+		const text = document.createElement("p");
+		text.className = "ask-text";
+		text.textContent = preview(m.text);
+		const acts = document.createElement("div");
+		acts.className = "ask-acts";
+		for (const [act, label, kind, live] of [
+			["approve", "Approve", "solid", true],
+			["decline", "Decline", "ghost", true],
+			["reply", "Reply", "ghost", true],
+			["goto", "Go to message", "ghost", false],
+		]) {
+			const b = document.createElement("button");
+			b.type = "button";
+			b.className = `${kind} ask-${act}`;
+			b.textContent = label;
+			b.dataset.act = act;
+			if (live) {
+				b.dataset.live = "";
+				b.disabled = !state.online;
+			}
+			acts.append(b);
+		}
+		item.append(head, text, acts);
+		return item;
+	}
+
+	ui.asksOpen.addEventListener("click", () => (ui.asks.hidden ? showAsks() : hideAsks(null)));
+	ui.asksClose.addEventListener("click", () => hideAsks(ui.asksOpen));
+	ui.asksList.addEventListener("click", (event) => {
+		const button = event.target.closest("button[data-act]");
+		if (!button) return;
+		const id = button.closest(".ask-item").dataset.id;
+		const m = state.messages.get(id);
+		if (!m) return;
+		const act = button.dataset.act;
+		if (act === "approve" || act === "decline") return answerAsk(id, act === "approve" ? "approved" : "declined");
+		// Reply and Go to message both take you to the ask's row in the log.
+		hideAsks(act === "goto" ? ui.log : null);
+		showRow(id);
+		if (act === "reply") enterReply(m);
+	});
+	// A click anywhere else, or Esc, puts the list away.
+	document.addEventListener("pointerdown", (event) => {
+		if (!ui.asks.hidden && !ui.asks.contains(event.target) && !ui.asksOpen.contains(event.target)) hideAsks(null);
+	});
+	document.addEventListener("keydown", (event) => {
+		if (event.key !== "Escape" || ui.asks.hidden || event.target.closest?.("dialog")) return;
+		hideAsks(ui.asksOpen);
+	});
 
 	// -------------------------------------------------------- actions ----
 
@@ -1360,10 +1497,12 @@
 		}
 		if (button.dataset.act === "edit") return enterEdit(m);
 		if (button.dataset.act === "reply") return enterReply(m);
-		// One click answers an ask. The answer goes to the Claude that asked, tied to its ask.
-		if (button.dataset.act === "approve") return send({ type: "say", reply_to: id, verdict: "approved", text: "Approved." });
-		if (button.dataset.act === "decline") return send({ type: "say", reply_to: id, verdict: "declined", text: "Declined." });
+		if (button.dataset.act === "approve") return answerAsk(id, "approved");
+		if (button.dataset.act === "decline") return answerAsk(id, "declined");
 	});
+
+	/** One click answers an ask. The answer goes to the Claude that asked, tied to its ask. */
+	const answerAsk = (id, verdict) => send({ type: "say", reply_to: id, verdict, text: verdict === "approved" ? "Approved." : "Declined." });
 
 	/** Bring a message into view and mark it for a moment. */
 	function showRow(id) {

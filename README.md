@@ -471,6 +471,7 @@ answer from each.
 | **Discard all** | Asks once, then discards everything held or queued. |
 | **Approve** / **Decline** | Answers a Claude's ask with one click. Each ask takes one answer, until it expires (60 minutes unless the Claude set `--expires`). After that the row says **expired** and only **Reply** is left. |
 | **Reply** | Answers a note or an ask from a Claude in your own words. |
+| **N asks for you** | In the strip above the messages. Click it for a list of every ask still waiting for you, oldest first: who asked, when, the subject, until when it can be answered, and the ask itself, with **Approve**, **Decline** and **Reply**, and **Go to message**, which brings its row into view. An answered ask leaves the list. Esc or a click elsewhere puts it away. |
 | **reply to 17:04:51** | Shown on a reply. Click it to see the message it answers. |
 | **Show all** | Shows a long message in full, an edited one with both versions, or a message's image. The list shows up to five lines of each message, leaves empty lines out of them, and a longer one scrolls inside its box; Show all has the text exactly as sent. |
 | **Copy** | On every message, and in Show all: puts the message's text on the clipboard exactly as sent, with the empty lines the list leaves out. On an edited message it copies your version, the one that went out. It works while the console is offline, too. |

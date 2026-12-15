@@ -296,6 +296,31 @@ button:not(:disabled) { cursor: pointer; }
 .held-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--line); flex: none; }
 .strip.has-held .held-dot { background: var(--hold); box-shadow: 0 0 10px rgba(255, 178, 36, .85); }
 .strip.has-held .held-text { color: var(--hold); font-weight: 640; }
+/* "3 asks for you" opens the list of them. It reads as part of the line,
+ * underlined like "reply to" on a row, with a small arrow that says it opens. */
+.asks-open {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 0;
+	border: 0;
+	background: none;
+	font-weight: inherit;
+	text-decoration: underline dotted;
+	text-underline-offset: 3px;
+}
+.asks-open::after {
+	content: "";
+	width: 5px;
+	height: 5px;
+	margin-top: -3px;
+	border: solid currentColor;
+	border-width: 0 1.5px 1.5px 0;
+	transform: rotate(45deg);
+	transition: transform .15s;
+}
+.asks-open:hover { text-decoration-style: solid; }
+.asks-open[aria-expanded="true"]::after { margin-top: 3px; transform: rotate(-135deg); }
 .toast { color: var(--hold); font-weight: 560; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-height: 1em; }
 .relay { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; white-space: nowrap; }
 .relay span { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
@@ -528,6 +553,64 @@ button:not(:disabled) { cursor: pointer; }
 }
 .msg.is-discarded.clipped:not(.at-end) .body::after { background: linear-gradient(transparent, var(--void) 92%); }
 
+
+/* --------------------------------------------------------------- asks ---- */
+
+/* The asks waiting for you, dropped down over the log from their count. */
+.asks {
+	position: absolute;
+	top: 42px;
+	left: 8px;
+	z-index: 4;
+	display: flex;
+	flex-direction: column;
+	width: min(640px, calc(100% - 16px));
+	max-height: calc(100% - 50px);
+	border: 1.5px solid var(--hold);
+	border-radius: 11px;
+	background: var(--void);
+	box-shadow: 0 0 0 3px rgba(255, 178, 36, .22), 0 14px 40px rgba(0, 0, 0, .85);
+	outline: none;
+}
+.asks header { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 12px 8px 14px; border-bottom: 1px solid var(--frame); }
+.asks h2 { margin: 0; font-size: 13.5px; font-weight: 660; font-stretch: 112%; color: var(--hold); }
+.asks-list {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+	overflow-y: auto;
+	scrollbar-width: thin;
+	scrollbar-color: var(--frame) transparent;
+}
+.ask-item { --who: var(--paper); padding: 9px 14px 10px; }
+.ask-item + .ask-item { border-top: 1px solid var(--line); }
+.ask-item.lane-a { --who: var(--first-ink); }
+.ask-item.lane-b { --who: var(--second-ink); }
+.ask-head { display: flex; align-items: baseline; gap: .6em; min-width: 0; overflow: hidden; font-size: 12px; color: var(--ash); white-space: nowrap; }
+.ask-from { flex: none; font-size: 13.5px; font-weight: 680; font-stretch: 116%; color: var(--who); }
+.ask-sess { flex: none; font-stretch: 94%; }
+.ask-sess::before { content: "("; }
+.ask-sess::after { content: ")"; }
+.ask-subj { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-weight: 560; color: var(--paper); }
+.ask-subj::before { content: "· "; color: var(--ash); font-weight: 460; }
+.ask-img { flex: none; font-weight: 560; color: var(--paper); }
+.ask-when { flex: none; margin-left: auto; padding-left: 8px; font-stretch: 94%; font-variant-numeric: tabular-nums; }
+/* The ask as the list shows it: five lines, and the rest scrolls. */
+.ask-text {
+	max-height: calc(var(--body) * var(--lh) * 5);
+	margin: 4px 0 8px;
+	overflow-y: auto;
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	user-select: text;
+	cursor: text;
+	scrollbar-width: thin;
+	scrollbar-color: rgba(255, 255, 255, .28) transparent;
+}
+.ask-acts { display: flex; gap: 6px; }
+.ask-acts button { height: 22px; padding: 0 10px; border-radius: 11px; }
+.ask-acts .ask-decline:not(:disabled):hover { border-color: var(--fault); color: var(--fault); }
+.ask-acts .ask-goto { margin-left: auto; }
 
 /* ------------------------------------------------------------ blocker ---- */
 
