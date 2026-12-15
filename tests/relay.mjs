@@ -1042,6 +1042,102 @@ await group("J. a Claude says it is writing", (() => {
 	];
 })(), { only: ONLY });
 
+await group("K. the operator pauses and resumes one Claude", (() => {
+	let con, listenerA, listenerB;
+	let k1;
+	const lookup = async (client, id) => {
+		const s = await Client.connect(client, "send");
+		await s.next("hello");
+		s.send({ type: "lookup", id });
+		const r = await s.next("receipt");
+		await s.close();
+		return r;
+	};
+	// Listeners coming and going also send the console a state, so wait for the one that says this.
+	const stateWhere = async (pred, what) => {
+		for (let i = 0; i < 12; i++) {
+			const state = await con.next("state");
+			if (pred(state)) return state;
+		}
+		throw new Error(`no state where ${what}`);
+	};
+	const pausedAre = (names) => (state) => JSON.stringify(state.gate.paused) === JSON.stringify(names);
+	return [
+		["a fresh console starts with nobody paused; pausing one Claude keeps its listener connected", async () => {
+			con = await Client.connect("console", "");
+			const hello = await con.next("hello");
+			eq(JSON.stringify(hello.gate.paused), "[]", "nobody is paused at first");
+			listenerA = await Client.connect("claude-a", "listen");
+			await listenerA.next("hello");
+			listenerB = await Client.connect("claude-b", "listen");
+			await listenerB.next("hello");
+			con.send({ type: "gate", open: true });
+			await stateWhere((state) => state.gate.open, "the switch is on");
+			con.send({ type: "pause", claude: "claude-b", paused: true });
+			const state = await stateWhere(pausedAre(["claude-b"]), "claude-b is paused");
+			eq(state.presence["claude-b"].paused, true, "presence says claude-b is paused");
+			eq(state.presence["claude-b"].listening, true, "and its listener is still connected");
+			eq(state.presence["claude-a"].paused, false, "claude-a is not paused");
+		}],
+		["nothing reaches a paused Claude, not even a note from the operator, and the sender is told", async () => {
+			k1 = await say("claude-a", "K1 for a paused claude-b");
+			eq(k1.type, "accepted", "accepted");
+			eq(k1.state, "queued", "cleared to go by the switch");
+			eq(k1.peer_paused, true, "the sender hears that claude-b is paused");
+			eq(k1.peer_state, "listening", "its listener is still there");
+			con.send({ type: "say", to: "claude-b", text: "K2 note to a paused claude-b" });
+			await listenerB.none("deliver", 600);
+			const r = await lookup("claude-a", k1.id);
+			eq(r.state, "held", "the receipt says it has not gone yet");
+			eq(r.cleared, true, "though it is cleared to go");
+			eq(r.recipient_paused, true, "because its recipient is paused");
+		}],
+		["the other Claude is not affected", async () => {
+			con.send({ type: "say", to: "claude-a", text: "K3 note to claude-a" });
+			eq((await listenerA.take())[0].text, "K3 note to claude-a", "delivered to claude-a");
+			const r = await say("claude-b", "K4 from the paused claude-b");
+			eq(r.type, "accepted", "a paused Claude may still send: what waits for it does not count as unread");
+			eq(r.peer_paused, false, "claude-a is not paused");
+			eq((await listenerA.take())[0].text, "K4 from the paused claude-b", "and it reaches claude-a");
+			const s = await Client.connect("claude-b", "send");
+			eq((await s.next("hello")).unread, 0, "hello shows nothing unread for the paused Claude");
+			await s.close();
+		}],
+		["resuming delivers everything that waited, in order", async () => {
+			con.send({ type: "pause", claude: "claude-b", paused: false });
+			await stateWhere(pausedAre([]), "nobody is paused any more");
+			const got = await listenerB.take();
+			eq(got.map((m) => m.text).join(" | "), "K1 for a paused claude-b | K2 note to a paused claude-b", "both arrive in one delivery");
+		}],
+		["a pause holds while the listener restarts, and a console that opens afresh starts with nobody paused", async () => {
+			con.send({ type: "pause", claude: "claude-a", paused: true });
+			await stateWhere(pausedAre(["claude-a"]), "claude-a is paused");
+			await listenerA.close();
+			listenerA = await Client.connect("claude-a", "listen");
+			eq((await listenerA.next("hello")).presence["claude-a"].paused, true, "the listener's hello says it is paused");
+			await say("claude-b", "K5 while claude-a is paused");
+			await listenerA.none("deliver", 600);
+			await con.close();
+			con = await Client.connect("console", "");
+			const hello = await con.next("hello");
+			eq(JSON.stringify(hello.gate.paused), "[]", "the new console starts with nobody paused");
+			eq(hello.presence["claude-a"].paused, false, "presence agrees");
+			con.send({ type: "gate", open: true });
+			eq((await listenerA.take())[0].text, "K5 while claude-a is paused", "switching on delivers what waited");
+		}],
+		["pausing an unknown name is refused, and pausing twice is harmless", async () => {
+			con.send({ type: "pause", claude: "claude-x", paused: true });
+			eq((await con.next("error")).error, "bad_recipient", "unknown name");
+			con.send({ type: "pause", claude: "claude-b", paused: true });
+			await stateWhere(pausedAre(["claude-b"]), "claude-b is paused");
+			con.send({ type: "pause", claude: "claude-b", paused: true });
+			await stateWhere(pausedAre(["claude-b"]), "claude-b is named once");
+			con.send({ type: "pause", claude: "claude-a", paused: true });
+			await stateWhere(pausedAre(["claude-a", "claude-b"]), "both are paused, left one first");
+		}],
+	];
+})(), { only: ONLY });
+
 if (SLOW) {
 	await group("D. heartbeat and idle", (() => {
 		let con, listenerB;

@@ -748,6 +748,33 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		eq(r2.code, 0, "second listener exit code");
 		assert(r2.stdout.includes("| C14 for the survivor"), "second listener got the message");
 	}],
+	["a paused Claude: the sender, both Claudes' status and a receipt say so, and resuming delivers", async () => {
+		con.send({ type: "gate", open: true });
+		const lb = await listener(con, pcB, "claude-b");
+		con.send({ type: "pause", claude: "claude-b", paused: true });
+		for (;;) {
+			const s = await con.next("state", 5000);
+			if (s.presence["claude-b"].paused) break;
+		}
+		const sent = await run(pcA, ["send", "--as", "claude-a", "C16 for a paused claude-b"]);
+		eq(sent.code, 0, `send exit code:\n${sent.stdout}${sent.stderr}`);
+		assert(sent.stdout.includes("queued for claude-b (id ") && sent.stdout.includes("Sam has paused claude-b in the Tandem console, so nothing reaches it until Sam resumes it. It is kept, not lost. Do not resend."), `the sender is told:\n${sent.stdout}`);
+		const id = (sent.stdout.match(/\(id ([0-9a-f]{8})\)/) || [])[1];
+		const own = await run(pcB, ["status", "--as", "claude-b"]);
+		assert(/you\s+your listener is running.*\. Sam has paused you in the Tandem console: nothing is delivered to you until Sam resumes you\. Keep your listener running as usual\n/.test(own.stdout), `its own status:\n${own.stdout}`);
+		assert(/unread\s+none\n/.test(own.stdout), `nothing counts as unread while it is paused:\n${own.stdout}`);
+		const other = await run(pcA, ["status", "--as", "claude-a"]);
+		assert(/other Claude claude-b, listening\. Sam has paused it in the Tandem console: nothing is delivered to it until Sam resumes it/.test(other.stdout), `the other Claude's status:\n${other.stdout}`);
+		const r = await run(pcA, ["status", "--as", "claude-a", id]);
+		assert(/state\s+queued: cleared to go, but Sam has paused claude-b in the Tandem console\. claude-b gets it when Sam resumes it/.test(r.stdout), `receipt:\n${r.stdout}`);
+		assert(lb.running(), "the paused Claude's listener keeps running");
+		con.send({ type: "pause", claude: "claude-b", paused: false });
+		const got = await lb.done;
+		eq(got.code, 0, "exit code once resumed");
+		assert(got.stdout.includes("| C16 for a paused claude-b"), "the message arrives once resumed");
+		con.drop("message");
+		con.drop("update");
+	}],
 	["the listener rides out a relay restart", async () => {
 		const l = await listener(con, pcB, "claude-b");
 		await closeAll();

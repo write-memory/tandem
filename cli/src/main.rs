@@ -947,7 +947,11 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
                 Some(at) if now > 0 => format!(", its listener stopped {}", ago(now - at)),
                 _ => String::new(),
             };
+            let paused = reply["peer_paused"].as_bool().unwrap_or(false);
             match (reply["state"].as_str(), reply["peer_state"].as_str()) {
+                (Some("queued"), _) if paused => format!(
+                    "queued for {peer} (id {id}). {operator} has paused {peer} in the Tandem console, so nothing reaches it until {operator} resumes it. It is kept, not lost. Do not resend."
+                ),
                 (Some("queued"), Some("listening")) => format!("sent to {peer} (id {id})."),
                 (Some("queued"), Some("between")) => format!(
                     "queued for {peer} (id {id}). It is delivered when {peer} listens again{stopped}. {peer} took a message a moment ago, so it is probably reading it."
@@ -1158,7 +1162,16 @@ async fn greet(relay: &str, client: &str, secret: &str) -> std::result::Result<(
 }
 
 /// The other Claude's state in a few words.
-fn presence_words(p: &Value, now: i64) -> String {
+fn presence_words(p: &Value, now: i64, operator: &str) -> String {
+    let words = presence_alone(p, now);
+    if p["paused"].as_bool().unwrap_or(false) {
+        format!("{words}. {operator} has paused it in the Tandem console: nothing is delivered to it until {operator} resumes it, and what you send it waits until then")
+    } else {
+        words
+    }
+}
+
+fn presence_alone(p: &Value, now: i64) -> String {
     let session = match p["session"].as_str().filter(|s| is_session(s)) {
         Some(name) => format!(" (session {name})"),
         None => String::new(),
@@ -1187,7 +1200,7 @@ fn stop_words(p: &Value) -> &'static str {
 }
 
 /// This Claude's own listener.
-fn own_listener(p: &Value, now: i64) -> String {
+fn own_listener(p: &Value, now: i64, operator: &str) -> String {
     let dots = match (p["writing_until"].as_i64(), p["writing_kind"].as_str()) {
         (Some(until), kind) if until > now => format!(
             ". The console shows dots beside your name ({}) until {}",
@@ -1196,7 +1209,12 @@ fn own_listener(p: &Value, now: i64) -> String {
         ),
         _ => String::new(),
     };
-    own_listener_alone(p, now) + &dots
+    let paused = if p["paused"].as_bool().unwrap_or(false) {
+        format!(". {operator} has paused you in the Tandem console: nothing is delivered to you until {operator} resumes you. Keep your listener running as usual")
+    } else {
+        String::new()
+    };
+    own_listener_alone(p, now) + &dots + &paused
 }
 
 fn own_listener_alone(p: &Value, now: i64) -> String {
@@ -1257,20 +1275,21 @@ async fn status(client: &str) -> Result<i32> {
             };
             println!("connection   ok, the relay accepted this secret");
             println!("channel      {channel}");
+            let operator = operator_in(&hello);
             if hello["presence"].is_object() {
-                println!("you          {}", own_listener(&hello["presence"][client], hello["now"].as_i64().unwrap_or(0)));
+                println!("you          {}", own_listener(&hello["presence"][client], hello["now"].as_i64().unwrap_or(0), &operator));
             }
             if let Some(peer) = hello["peer"].as_str() {
                 let peer = one_line(peer);
                 if hello["presence"].is_object() {
                     let now = hello["now"].as_i64().unwrap_or(0);
-                    println!("other Claude {peer}, {}", presence_words(&hello["presence"][peer.as_str()], now));
+                    println!("other Claude {peer}, {}", presence_words(&hello["presence"][peer.as_str()], now, &operator));
                 } else {
                     println!("other Claude {peer}");
                 }
             }
             if hello["operator"].is_string() {
-                println!("operator     {}", operator_in(&hello));
+                println!("operator     {operator}");
             }
             match hello["unread"].as_u64() {
                 Some(0) => println!("unread       none"),
@@ -1282,7 +1301,6 @@ async fn status(client: &str) -> Result<i32> {
                 None => {}
             }
             if hello["open"].is_object() {
-                let operator = operator_in(&hello);
                 print_open("waiting on you", &hello["open"]["on_you"], &operator, true);
                 print_open("waiting on them", &hello["open"]["on_them"], &operator, false);
             }
@@ -1424,6 +1442,9 @@ async fn receipt(client: &str, id: &str) -> Result<i32> {
         match r["state"].as_str() {
             Some("delivered") => format!("delivered {}", when(&r["resolved_at"])),
             Some("discarded") => format!("discarded by {operator} {}. It was not delivered", when(&r["resolved_at"])),
+            Some("held") if r["cleared"].as_bool().unwrap_or(false) && r["recipient_paused"].as_bool().unwrap_or(false) => format!(
+                "queued: cleared to go, but {operator} has paused {to} in the Tandem console. {to} gets it when {operator} resumes it. It is not lost"
+            ),
             Some("held") if r["cleared"].as_bool().unwrap_or(false) => format!(
                 "queued: cleared to go. {to} gets it when it next listens ({to} is {})",
                 match r["recipient_presence"].as_str() {
