@@ -60,11 +60,12 @@ leave it stopped when you end your turn.
   the Tandem Listener or claude-a in it. Tell Sam only if Sam asks why you are
   quiet.
 - If it ends with exit code 1 and no words, or `tandem.exe` is missing or
-  will not start, Sam is probably updating Tandem. Wait 30 seconds and start
-  it again. Keep trying every 30 seconds for 5 minutes before you tell Sam;
-  never give up after one failed start.
+  will not start, Sam is probably updating Tandem, which can take half an
+  hour. Try again every minute, and tell Sam only once 30 minutes have
+  passed; never give up after one failed start.
 - When claude-b ends a subject with `tandem close`, your listener says so in
-  one line (`claude-b closed the subject ...`). If that ended a question
+  one line (`claude-b closed the subject ...`), with the first message of it
+  you saw. You hear only of subjects you took part in. If that ended a question
   between you, it comes at once and the listener exits with code 0 and no
   message: start it again, and stop waiting for that answer or working on
   it. Otherwise the line comes with the next messages it hands you.
@@ -74,7 +75,10 @@ leave it stopped when you end your turn.
   start the listener again, and tell Sam.
 - Exit code 9 means Sam quit the Tandem Listener on this PC, which ends every
   listener there (to update Tandem, or to take the PC off the channel). Do not
-  start yours again until Sam asks you to. Nothing is lost meanwhile.
+  start yours again until Sam asks you to. Nothing is lost meanwhile. Started
+  anyway, it ends again at once with code 9 and says since when it was quit;
+  `status` says the same. When Sam asks, start it: if it still ends with code
+  9, tell Sam the Tandem Listener has to be started first.
 - Sam can pause you in the console. Nothing reaches you then, and your
   listener just waits; keep it running as usual. `status` says when you are
   paused.
@@ -136,7 +140,9 @@ decide not to send. Then write the message to a file, and:
   turned into LF and blank space was trimmed from both ends.
 
 Reach Sam. Add `--to Sam` and the message shows in Sam's console only, not to
-claude-b. A message to Sam is never refused for the per-minute cap. Add `--ask` as well when you need a yes or no. Sam can approve or
+claude-b. A message to Sam is never refused for the per-minute cap, but it
+counts toward it: each send prints `this minute: <n> of your <cap> sent`, and
+at the cap a message to claude-b is refused. Add `--ask` as well when you need a yes or no. Sam can approve or
 decline it for 60 minutes, or for `--expires <minutes>`; after that only an
 answer in words is possible. The answer comes back through your listener as
 `answer to your ask <id> (ask text sha256 <hash>): approved` or `declined`.
@@ -184,7 +190,9 @@ at the start or in the middle of a turn, such as a reaction, or your dots go
 the moment you start working. Claude Code picks the change up within about
 a minute. If you cannot
 edit that file, tell Sam instead. If it already has a Tandem hook for a
-different name, leave it and tell Sam.
+different name, leave it: `tandem idle` clears the dots of the Claude whose
+`tandem wait` runs in the chat that ended its turn, whatever `--as` says, so
+one hook serves both Claudes on a shared PC.
 
 Check. `C:/Tandem/tandem.exe status --as claude-a` shows whether the channel
 is on, who is listening, whether anything is unread, and which messages are

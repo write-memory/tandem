@@ -33,6 +33,12 @@
 //!   /control?token=T   {"cmd":"start"|"stop","claude":X} (all Claudes
 //!       without "claude"), {"cmd":"toggle"} and {"cmd":"state"}. Each is
 //!       answered, and every later change pushed, as {"type":"state",...}.
+//!       Its "sessions" says which chat session waits, or last waited, for
+//!       each Claude, which `tandem idle` uses to tell which Claude it is.
+//!
+//! Quit leaves `listener-quit.json` in the configuration folder, with when;
+//! the next Tandem Listener to start here removes it. While it stands,
+//! `tandem wait` does not start (exit code 9).
 
 use crate::net::{self, ConnectError, Incoming, Socket};
 use crate::{config, is_claude, is_session, secret};
@@ -210,6 +216,9 @@ struct Slot {
     told: Option<(bool, Option<String>)>,
     /// Counts chats leaving, so a later one coming back cancels the news.
     left: u64,
+    /// The session of the chat that waits now, or last waited, for this
+    /// Claude. `tandem idle` uses it to tell which Claude a chat is.
+    last_session: Option<String>,
 }
 
 impl Slot {
@@ -227,6 +236,7 @@ impl Slot {
             wait: None,
             told: None,
             left: 0,
+            last_session: None,
         }
     }
 
@@ -395,10 +405,16 @@ impl Host {
     }
 
     pub fn state_json(&self) -> Value {
+        // Which chat session waits, or last waited, for each Claude.
+        let sessions: serde_json::Map<String, Value> = {
+            let st = self.lock();
+            st.claudes.iter().filter_map(|(name, slot)| slot.last_session.clone().map(|s| (name.clone(), Value::String(s)))).collect()
+        };
         json!({
             "type": "state",
             "version": VERSION,
             "claudes": self.view().iter().map(ClaudeView::to_json).collect::<Vec<_>>(),
+            "sessions": sessions,
         })
     }
 
@@ -460,8 +476,10 @@ impl Host {
     }
 
     /// Quit: end every chat's wait (they exit with code 9 rather than wait for
-    /// a Tandem Listener that was quit on purpose), close every relay
-    /// connection, and remove `listener.json`.
+    /// a Tandem Listener that was quit on purpose), tell the relay and close
+    /// every relay connection, remove `listener.json`, and leave
+    /// `listener-quit.json`, so a `tandem wait` started after this refuses
+    /// until a Tandem Listener starts here again.
     pub async fn shutdown(&self) {
         let mut waits: Vec<mpsc::UnboundedSender<Out>> = Vec::new();
         let tasks: Vec<JoinHandle<()>> = {
@@ -474,6 +492,10 @@ impl Host {
                         let _ = wait.tx.send(Out::Close(CLOSE_QUITTING, "the Tandem Listener was quit"));
                         waits.push(wait.tx);
                     }
+                    // The relay notes the Quit, so the console and the other Claude can
+                    // say since when, as during an update. Sent before the connection
+                    // closes: the relay task sends what is queued before it leaves.
+                    slot.to_relay(json!({ "type": "quitting" }));
                     slot.halt(Link::Stopped);
                     slot.task.take()
                 })
@@ -490,6 +512,8 @@ impl Host {
                 let _ = std::fs::remove_file(info_path().unwrap_or_default());
             }
         }
+        // Until a Tandem Listener starts here again, tandem wait refuses to start.
+        let _ = write_quit_mark();
     }
 
     fn launch(&self, name: &str, slot: &mut Slot) {
@@ -606,6 +630,9 @@ impl Host {
         if let Some(slot) = st.claudes.get_mut(name) {
             if let Some(old) = slot.wait.take() {
                 let _ = old.tx.send(Out::Close(CLOSE_TAKEN_OVER, "another tandem wait for this Claude took over"));
+            }
+            if session.is_some() {
+                slot.last_session = session.clone();
             }
             let mut wait = Wait { id, tx, session, handed: false, given: HashSet::new(), acked: HashSet::new(), hello_sent: false };
             let _ = wait.tx.send(Out::Text(tray_frame(slot).to_string()));
@@ -806,7 +833,15 @@ async fn pump(
     let mut heard = Instant::now();
     loop {
         tokio::select! {
-            _ = stop.changed() => return End::Stop,
+            _ = stop.changed() => {
+                // What was queued before the stop goes out first (a Quit's notice).
+                while let Ok(text) = out.try_recv() {
+                    if net::send_text(socket, text).await.is_err() {
+                        break;
+                    }
+                }
+                return End::Stop;
+            }
             _ = ping.tick() => {
                 if heard.elapsed() > SILENCE_LIMIT {
                     return End::Dropped("the relay stopped answering".into());
@@ -1069,6 +1104,32 @@ fn write_info(port: u16, token: &str) -> Result<()> {
     Ok(())
 }
 
+fn quit_path() -> Result<PathBuf> {
+    Ok(config::dir()?.join("listener-quit.json"))
+}
+
+/// When the Tandem Listener on this PC was last quit (milliseconds since
+/// 1970), if no Tandem Listener has started here since. `tandem wait` does not
+/// start while this stands, so a chat that missed its exit code 9 cannot start
+/// listening again by mistake.
+pub fn quit_mark() -> Option<i64> {
+    let text = std::fs::read_to_string(quit_path().ok()?).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    v["at"].as_i64()
+}
+
+fn write_quit_mark() -> Result<()> {
+    let text = json!({ "at": crate::now_ms(), "version": VERSION }).to_string() + "\n";
+    std::fs::write(quit_path()?, text)?;
+    Ok(())
+}
+
+fn clear_quit_mark() {
+    if let Ok(path) = quit_path() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// Being the one Tandem Listener of this user. Released when dropped, or when
 /// the process ends however it ends.
 pub struct Claim {
@@ -1101,6 +1162,8 @@ pub async fn serve(claim: Claim) -> Result<Host> {
     let port = listener.local_addr()?.port();
     let token = random_hex(32);
     write_info(port, &token)?;
+    // Started again after a Quit: waits may start again.
+    clear_quit_mark();
     let (changed, _) = watch::channel(0u64);
     let host = Host {
         inner: Arc::new(Inner {

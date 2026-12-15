@@ -277,6 +277,11 @@ await test("a Claude the Tandem Listener holds shows its chat not waiting, and l
 	eq(await page.textContent(".sub-b .presence"), "listening", "listening");
 	const title = await page.getAttribute(".sub-b .presence", "title");
 	assert(title.includes("through the Tandem Listener") && title.includes("session relay-thread"), "the tooltip says how, and which session: " + title);
+	// Quit, as before an update: the words say since when, and the tooltip why.
+	tray.send({ type: "quitting" });
+	await page.waitForFunction(() => /^Listener quit since \d/.test(document.querySelector(".sub-b .presence").textContent));
+	eq(await page.locator(".end-b.listening").count(), 0, "its lamp is off");
+	assert((await page.getAttribute(".sub-b .presence", "title")).includes("when the Tandem Listener on its PC was quit (to update Tandem there"), "the tooltip says what that means");
 	await tray.close();
 	listenerB = await Client.connect("claude-b", "listen");
 	await page.waitForSelector(".end-b.listening");
