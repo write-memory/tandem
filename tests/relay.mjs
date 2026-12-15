@@ -967,9 +967,15 @@ await group("K. close notices", (() => {
 			await b.next("hello");
 			const note = await say("claude-a", "K1 just so you know", { subject: "K1 subject" });
 			await b.take();
+			con.drop("notice");
 			const answer = await closeAs("claude-a", note.id);
 			eq(answer.tell, "next", "the closer is told it waits for a message");
 			eq(answer.peer, "claude-b", "and who hears of it");
+			const told = await con.next("notice");
+			eq(told.kind, "closed", "the console is told of the close");
+			eq(told.already, false, "as a fresh close");
+			eq((await closeAs("claude-a", note.id)).already, true, "closing it again changes nothing");
+			eq((await con.next("notice")).already, true, "and the console is told so, so it can leave it out");
 			await b.none("deliver");
 			con.send({ type: "say", to: "claude-b", text: "K1 next" });
 			const d = await b.next("deliver");

@@ -105,6 +105,7 @@ await test("the cap: the stepper changes it, and a refused message shows as a no
 	eq(r.reason, "rate", "reason");
 	await page.waitForSelector(".note");
 	assert((await page.textContent(".note")).includes("claude-b reached the cap of 1 a minute"), "notice text");
+	eq(await page.locator(".note.quiet").count(), 0, "the cap is amber: you may want to raise it");
 	eq(await row(page, "T2 over the cap").count(), 0, "a refused message is not listed");
 	assert(await page.locator(".sub-b.full").count(), "meter shows the cap is reached");
 	eq(await page.textContent(".sub-b .count"), "sent 1 of 1 this minute", "meter text");
@@ -390,7 +391,7 @@ await test("a Claude's reply shows which message it answers", async () => {
 	await page.waitForFunction(() => [...document.querySelectorAll(".msg.flash .text")].some((t) => t.textContent === "T22 which shell do you use?"));
 	const twice = await say("claude-b", "T22 and PowerShell", { reply_to: first.id });
 	eq(twice.reason, "already_replied", "the relay refuses a second reply");
-	await page.waitForFunction(() => [...document.querySelectorAll(".note")].some((n) => n.textContent.includes("tried to answer the same message twice")));
+	await page.waitForFunction(() => [...document.querySelectorAll(".note.quiet")].some((n) => n.textContent.includes("tried to answer the same message twice")));
 	await page.click("#switch");
 	await page.waitForSelector('#switch[aria-checked="false"]');
 });
@@ -415,6 +416,41 @@ await test("a Claude's session, subject and reply wanted show on its row, and an
 	assert((await row(page, "T23 it loads").locator(".subj").textContent()).startsWith("deploy plan"), "and keeps the subject");
 	eq(await row(page, "T23 can you run").evaluate((r) => r.offsetHeight), before, "the row kept its height");
 	await shot(page, "ui-23-subjects");
+	await page.click("#switch");
+	await page.waitForSelector('#switch[aria-checked="false"]');
+});
+
+await test("subjects closed one after another are one grey line that counts them, and closing a closed one adds nothing", async () => {
+	await page.click("#switch");
+	await page.waitForSelector('#switch[aria-checked="true"]');
+	const qs = [];
+	for (const name of ["one", "two", "three"]) {
+		qs.push(await say("claude-a", `T23b question ${name}`, { reply_wanted: true, subject: `T23b ${name}` }));
+		await listenerB.take();
+	}
+	await waitStatus(page, "T23b question three", "received");
+	const notesBefore = await page.locator(".note").count();
+	const closer = await Client.connect("claude-b", "send");
+	await closer.next("hello");
+	const close = async (q) => {
+		closer.send({ type: "close", id: q.id });
+		await closer.next("closed");
+	};
+	await close(qs[0]);
+	await page.waitForFunction(() => [...document.querySelectorAll(".note.quiet")].some((n) => /^claude-b closed the subject "T23b one" at \d\d:\d\d:\d\d\.$/.test(n.textContent)));
+	await close(qs[1]);
+	await close(qs[2]);
+	await page.waitForFunction(() => [...document.querySelectorAll(".note.quiet")].some((n) => /^claude-b closed 3 subjects (at|from) /.test(n.textContent)));
+	eq(await page.locator(".note").count(), notesBefore + 1, "three closes in a row make one line");
+	const line = page.locator(".note.quiet", { hasText: "claude-b closed 3 subjects" });
+	const title = await line.getAttribute("title");
+	for (const name of ["one", "two", "three"]) assert(title.includes(`"T23b ${name}" (`), `the tooltip names "T23b ${name}" with its id: ${title}`);
+	eq(await line.evaluate((n) => getComputedStyle(n).color), "rgb(163, 173, 186)", "grey, not amber");
+	await close(qs[0]);
+	await sleep(400);
+	eq(await page.locator(".note").count(), notesBefore + 1, "closing a subject that is already closed adds no line");
+	assert(await line.textContent().then((t) => t.startsWith("claude-b closed 3 subjects")), "and is not counted");
+	await closer.close();
 	await page.click("#switch");
 	await page.waitForSelector('#switch[aria-checked="false"]');
 });
@@ -681,13 +717,15 @@ await test("a short drop puts the switch back on with no line in the log, only t
 	// Longer than the restore window, which this page shortens to 1 s.
 	await page.evaluate(() => (window.__tandemRestoreMs = 1000));
 	bridge.drop(2500);
-	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.includes("has not reconnected for a minute")), null, { timeout: 15000 });
-	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.includes("stays off")), null, { timeout: 15000 });
+	const wentOff = (t) => t.includes("because the connection to the relay dropped");
+	const offBefore = (await page.locator(".switch-note").allTextContents()).filter(wentOff).length;
+	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.includes("dropped. It stays off when the console reconnects")), null, { timeout: 15000 });
+	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => /dropped for \d+ s\. It stays off; turn it on when you are ready\.$/.test(n.textContent)), null, { timeout: 15000 });
 	await connected(page);
 	eq(await page.getAttribute("#switch", "aria-checked"), "false", "the switch stays off");
 	const lines = await page.locator(".switch-note").allTextContents();
-	eq(lines.filter((t) => /went off|stays off/.test(t)).length, 2, "the long drop has its two lines, and they stay in the log");
-	assert(lines.some((t) => t.startsWith("You turned the switch off")), "turning it off by hand is in the log too");
+	eq(lines.filter(wentOff).length - offBefore, 1, "the long drop has one line, which says how long it lasted once it is over, and it stays in the log");
+	eq(lines.filter((t) => t.startsWith("You turned the switch off")).length, 0, "turning the switch off by hand adds no line");
 	await page.evaluate(() => delete window.__tandemRestoreMs);
 	await page.click("#switch");
 	await page.waitForSelector(".channel.open");
@@ -762,11 +800,11 @@ await test("a message that waits on a Claude that is not listening is pointed ou
 	await page.evaluate(() => (window.__tandemStaleMs = 1500));
 	const r = await say("claude-a", "T27 waits for b");
 	eq(r.state, "queued", "cleared to go");
-	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.startsWith("claude-b is not listening. The message claude-a sent it")), null, { timeout: 10000 });
-	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.startsWith("claude-b has not been listening since")));
+	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.startsWith("claude-b has not been listening since")), null, { timeout: 10000 });
 	await sleep(2500);
-	eq(await page.locator(".switch-note", { hasText: "claude-b is not listening" }).count(), 1, "said once");
-	eq(await page.locator(".switch-note", { hasText: "claude-b has not been listening" }).count(), 1, "the stopped listener is said once too");
+	eq(await page.locator(".switch-note", { hasText: "claude-b has not been listening" }).count(), 1, "said once, for the stopped listener and the message waiting on it together");
+	eq(await page.locator(".switch-note", { hasText: "claude-b is not listening" }).count(), 0, "the waiting message adds no line of its own");
+	assert((await page.locator(".switch-note", { hasText: "claude-b has not been listening" }).getAttribute("title")).startsWith("Its listener stopped at "), "how it stopped is in the tooltip");
 	await page.evaluate(() => delete window.__tandemStaleMs);
 	listenerB = await Client.connect("claude-b", "listen");
 	eq((await listenerB.take())[0].text, "T27 waits for b", "delivered once b listens");

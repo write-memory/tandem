@@ -1242,7 +1242,7 @@ export class TandemRoom extends DurableObject {
 		const urgent = this.questionBetween(thread, att.client, peer);
 		const fresh = this.close(thread, att.client);
 		if (fresh) this.sql.exec("UPDATE closed SET tell = ? WHERE thread = ?", urgent ? 2 : 1, thread);
-		this.tellConsole({ type: "notice", kind: "closed", client: att.client, id: row.id, at: Date.now() });
+		this.tellConsole({ type: "notice", kind: "closed", client: att.client, id: row.id, already: !fresh, at: Date.now() });
 		this.send(ws, { type: "closed", id: publicId(row), thread: this.publicOf(thread), already: !fresh, peer, tell: urgent ? "now" : "next" });
 		if (fresh && urgent) this.flush(peer);
 	}
