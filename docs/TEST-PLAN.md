@@ -126,9 +126,11 @@ On a Claude project, that goes to the thread connected to the PC.
 | 6.7 | Right-click the icon, Stop claude-a, then Start claude-a. | Only claude-a's dot and lamp change. |
 | 6.8 | Close the console. | The icon stays, the dots stay green. Messages are held, as always with the console closed. |
 | 6.9 | Open the console again. | No second icon appears. Both Claudes are listening. |
+| 6.10 | Right-click the icon, Quit. | The icon goes. Each chat's `tandem wait` ends with exit code 9 and says the Tandem Listener was quit; neither chat starts it again. Task Manager shows no `tandem` left running. |
+| 6.11 | Open the console, then say to each chat: *Start your Tandem listener.* | The icon is back, both dots turn green, and the lamps light. |
 
 Covered automatically: everything above on Linux with `tandem host` in place
-of the tray app (`tray.mjs`), and the console starting the Tandem Listener
+of the tray app (`tray.mjs`, where Ctrl+C on `tandem host` stands in for Quit), and the console starting the Tandem Listener
 (`app.mjs`). Not covered: the icon itself on Windows, clicks on it, and real
 chats being woken through it.
 

@@ -30,6 +30,7 @@ const EXIT_REFUSED: i32 = 5;
 const EXIT_UNAUTHORIZED: i32 = 6;
 const EXIT_UNREAD: i32 = 7;
 const EXIT_BAD_REPLY: i32 = 8;
+const EXIT_LISTENER_QUIT: i32 = 9;
 
 /// The notes under `tandem send --help`.
 const SEND_NOTES: &str = concat!(
@@ -70,7 +71,8 @@ const EXIT_CODES: &str = "Exit codes:
   5  send: the relay refused the message (the line before it says why)
   6  the relay refused this PC's secret
   7  send: refused because a message for you is unread. Read it, then send again if it still needs sending
-  8  send --reply-to, close, status <id>: that id cannot be answered, closed or found (not received, or already answered)";
+  8  send --reply-to, close, status <id>: that id cannot be answered, closed or found (not received, or already answered)
+  9  wait, listen: the Tandem Listener on this PC was quit, which ends every listener there. Start it again only when asked";
 
 /// What a session name is, for the help.
 #[derive(Parser)]
@@ -498,6 +500,8 @@ enum Outcome {
     Replaced,
     /// The Tandem Listener says the relay refused this PC's secret.
     Refused,
+    /// The Tandem Listener was quit.
+    Quit,
     Stopped(&'static str),
     Dropped(String),
 }
@@ -631,6 +635,7 @@ async fn listen(client: &str, who: Option<String>, timeout: Option<u64>, full: b
                         return Ok(EXIT_REPLACED);
                     }
                     Outcome::Refused => return Ok(refused_secret(client)),
+                    Outcome::Quit => return Ok(listener_quit(client)),
                     Outcome::Dropped(why) => eprintln!("[tandem] connection lost ({why}). Reconnecting."),
                 }
             }
@@ -756,6 +761,7 @@ async fn through_tray(
                         return Ok(EXIT_REPLACED);
                     }
                     Outcome::Refused => return Ok(refused_secret(client)),
+                    Outcome::Quit => return Ok(listener_quit(client)),
                     Outcome::Dropped(why) => {
                         eprintln!("[tandem] the Tandem Listener ended the connection ({why}). Waiting for it.");
                         absent = true;
@@ -791,6 +797,15 @@ async fn run_host() -> Result<i32> {
     running.shutdown().await;
     println!("[tandem] the Tandem Listener stopped because {why}.");
     Ok(0)
+}
+
+/// The Tandem Listener was quit on purpose: end, rather than wait for it, so
+/// nothing of Tandem keeps running on this PC.
+fn listener_quit(client: &str) -> i32 {
+    eprintln!(
+        "[tandem] the Tandem Listener on this PC was quit, and this listener stopped with it. Do not start the listener again until you are asked to. Nothing is lost: what comes for {client} waits on the relay."
+    );
+    EXIT_LISTENER_QUIT
 }
 
 fn stopped_by(why: &str) -> i32 {
@@ -895,6 +910,9 @@ async fn session(
                     }
                     if code == net::CLOSE_REPLACED {
                         return Outcome::Replaced;
+                    }
+                    if tray.is_some() && code == host::CLOSE_QUITTING {
+                        return Outcome::Quit;
                     }
                     return Outcome::Dropped(if reason.is_empty() { format!("code {code}") } else { reason });
                 }

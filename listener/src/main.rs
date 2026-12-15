@@ -4,7 +4,8 @@
 //! through it with `tandem wait`.
 //!
 //! Click the icon to stop listening, and again to start. Right-click it to
-//! start or stop each Claude on its own, and to quit. Tandem Console starts it
+//! start or stop each Claude on its own, and to quit. Quit also ends every
+//! chat's `tandem wait` on this PC (exit code 9). Tandem Console starts it
 //! when the console opens, and it keeps running after the console closes.
 //! Starting it while it already runs makes the running one listen for every
 //! Claude, and leaves it in charge.
@@ -83,7 +84,7 @@ fn shown(views: &[ClaudeView], note: Option<&str>) -> Shown {
         let any_on = views.iter().any(|v| v.on);
         menu.push(("all".into(), if any_on { "Stop all" } else { "Start all" }.into(), true));
     }
-    menu.push(("quit".into(), "Quit (stops listening)".into(), true));
+    menu.push(("quit".into(), "Quit (stops listening, ends tandem wait)".into(), true));
     Shown { dots, lit, tooltip, menu }
 }
 
@@ -283,7 +284,7 @@ mod tests {
         let words: Vec<&str> = s.menu.iter().map(|l| l.1.as_str()).collect();
         assert_eq!(
             words[1..],
-            ["claude-a: listening, chat waiting", "Stop claude-a", "claude-b: stopped", "Start claude-b", "Stop all", "Quit (stops listening)"]
+            ["claude-a: listening, chat waiting", "Stop claude-a", "claude-b: stopped", "Start claude-b", "Stop all", "Quit (stops listening, ends tandem wait)"]
         );
         assert_eq!(s.menu[2].0, "one:claude-a");
         assert!(!s.menu[1].2, "a state line cannot be clicked");

@@ -12,17 +12,17 @@ type C:\Tandem as the folder. Do not end up with C:\Tandem\Tandem.
   tandem.exe           what each Claude's chat runs: tandem wait and send
 
 Updating to a new version, on each PC:
-  1. Close Tandem Console, quit the Tandem Listener (right-click its icon by
-     the clock, Quit) and have each chat stop its tandem wait. Windows will
-     not replace a program that is running. A Claude that tries to start its
-     listener while tandem.exe is being replaced keeps trying every 30
-     seconds for 5 minutes (its instructions say so), so nothing is lost if
-     the update is quick. To be safe, tell both Claudes first: "Tandem is
-     updating. Wait until I say it is done."
+  1. Tell both Claudes first: "Tandem is updating. Wait until I say it is
+     done." Close Tandem Console and quit the Tandem Listener (right-click
+     its icon by the clock, Quit). Quit also ends each chat's tandem wait
+     (exit code 9), and its instructions tell it not to start again until
+     asked, so no tandem.exe is left running. Windows will not replace a
+     program that is running.
   2. Unpack the new zip into C:\Tandem, replacing the files there. Secrets and
      settings are kept elsewhere and stay as they are.
-  3. Open Tandem Console, which starts the Tandem Listener, and have each
-     chat start its tandem wait again.
+  3. Open Tandem Console, which starts the Tandem Listener (on a PC without
+     the console, start Tandem Listener.exe), and ask each chat to start its
+     listener again.
 
 Exit codes of tandem.exe:
   0  done
@@ -36,6 +36,8 @@ Exit codes of tandem.exe:
      again if it still needs sending
   8  send --reply-to, close, status <id>: that id cannot be answered, closed
      or found
+  9  wait, listen: the Tandem Listener on this PC was quit, which ends every
+     listener there. Start it again only when asked
 
 Nothing here works until the relay is deployed, each PC has its secret, and
 the relay has the matching fingerprints. The steps are in the README:

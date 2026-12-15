@@ -250,16 +250,40 @@ await group("Tandem Listener and tandem wait", [
 		eq(r.code, 0, "exit code");
 		assert(r.stdout.includes("for the listen"), "printed it");
 	}],
-	["when the Tandem Listener quits, a waiting chat waits for it to come back, and gets what came meanwhile", async () => {
-		const w = tandem(["wait", "--as", "claude-a"]);
-		await until(() => ctl.of("claude-a")?.chat, "the chat to wait");
+	["quitting the Tandem Listener ends every waiting chat's wait with code 9, and what comes meanwhile waits on the relay", async () => {
+		const wa = tandem(["wait", "--as", "claude-a"]);
+		const wb = tandem(["wait", "--as", "claude-b"]);
+		await until(() => ctl.of("claude-a")?.chat && ctl.of("claude-b")?.chat, "both chats to wait");
+		// One of them stopped in the Tandem Listener: its wait ends too.
+		ctl.cmd("stop", "claude-b");
+		await until(() => ctl.of("claude-b")?.state === "stopped", "claude-b stopped");
 		ctl.close();
 		const end = await host.stop();
 		eq(end.code, 0, "tandem host exit code");
 		assert(!existsSync(path.join(pc, "listener.json")), "listener.json is removed");
+		for (const [who, w] of [["claude-a", wa], ["claude-b", wb]]) {
+			const r = await w.done;
+			eq(r.code, 9, `${who}'s wait exit code`);
+			assert(r.stderr.includes("the Tandem Listener on this PC was quit, and this listener stopped with it"), `${who} says why: ` + r.stderr);
+			assert(r.stderr.includes("Do not start the listener again until you are asked to"), `${who} is told not to start again`);
+		}
+		await presence("claude-a", (x) => !x.listening && !x.tray, "gone");
+		const sent = await fromB("while the tray was quit");
+		await startHost();
+		const w = tandem(["wait", "--as", "claude-a"]);
+		const r = await w.done;
+		eq(r.code, 0, "the next wait's exit code");
+		assert(r.stdout.includes(sent.id), "gets what came meanwhile");
+	}],
+	["when the Tandem Listener dies without quitting, a waiting chat waits for it to come back, and gets what came meanwhile", async () => {
+		const w = tandem(["wait", "--as", "claude-a"]);
+		await until(() => ctl.of("claude-a")?.chat, "the chat to wait");
+		ctl.close();
+		host.child.kill("SIGKILL");
+		await host.done;
 		await until(() => /the Tandem Listener ended the connection/.test(w.stderr), "the chat to notice: " + w.stderr);
 		await presence("claude-a", (x) => !x.listening && !x.tray, "gone");
-		const sent = await fromB("while the tray was closed");
+		const sent = await fromB("while the tray was down");
 		await sleep(2500);
 		assert(w.running(), "keeps waiting");
 		await startHost();

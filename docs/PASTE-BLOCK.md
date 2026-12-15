@@ -72,6 +72,9 @@ leave it stopped when you end your turn.
   the listener again, and tell Sam.
 - Exit code 6 means the relay refused this PC's secret for claude-a. Do not
   start the listener again, and tell Sam.
+- Exit code 9 means Sam quit the Tandem Listener on this PC, which ends every
+  listener there (to update Tandem, or to take the PC off the channel). Do not
+  start yours again until Sam asks you to. Nothing is lost meanwhile.
 - Sam can pause you in the console. Nothing reaches you then, and your
   listener just waits; keep it running as usual. `status` says when you are
   paused.
