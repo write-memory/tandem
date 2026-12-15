@@ -15,6 +15,12 @@
 // The switch lives on the console's own connection, so it cannot outlive it:
 // closing the console is the same as switching OFF.
 //
+// The operator can also pause one Claude from the console. Nothing is
+// delivered to a paused Claude, so it is not woken, while its listener stays
+// connected; resuming it delivers what waited. Pauses live on the console's
+// connection too, so a console that opens fresh starts with both Claudes
+// listening.
+//
 // The last 200 messages are kept so the console can show history. Nothing
 // else is stored, and nothing is logged.
 //
@@ -428,8 +434,8 @@ export class TandemRoom extends DurableObject {
 		this.ctx.acceptWebSocket(server, [tagFor(client, mode)]);
 
 		if (mode === CONSOLE) {
-			// The switch starts OFF on every new console connection.
-			server.serializeAttachment({ client, mode, at: now, gen: GENERATION, open: false, limit: RATE_DEFAULT });
+			// The switch starts OFF, and no Claude is paused, on every new console connection.
+			server.serializeAttachment({ client, mode, at: now, gen: GENERATION, open: false, limit: RATE_DEFAULT, paused: [] });
 			this.send(server, {
 				type: "hello",
 				you: CONSOLE,
@@ -590,12 +596,21 @@ export class TandemRoom extends DurableObject {
 		return this.live(tagFor(claude, "listen"), LISTENER_LEASE_MS, except);
 	}
 
-	/** The switch, as the relay sees it right now. No console means closed. */
+	/**
+	 * The switch, as the relay sees it right now. No console means closed.
+	 * paused: the Claudes the operator paused, which nothing is delivered to.
+	 */
 	gate() {
 		const ws = this.consoleSocket();
-		if (!ws) return { console: false, open: false, limit: RATE_DEFAULT };
+		if (!ws) return { console: false, open: false, limit: RATE_DEFAULT, paused: [] };
 		const att = ws.deserializeAttachment();
-		return { console: true, open: att.open === true, limit: clampLimit(att.limit) };
+		const paused = Array.isArray(att.paused) ? this.claudes.filter((claude) => att.paused.includes(claude)) : [];
+		return { console: true, open: att.open === true, limit: clampLimit(att.limit), paused };
+	}
+
+	/** Whether the operator paused this Claude in the console. */
+	isPaused(claude, gate = this.gate()) {
+		return gate.paused.includes(claude);
 	}
 
 	channelWord() {
@@ -610,11 +625,14 @@ export class TandemRoom extends DurableObject {
 	presence(except) {
 		const out = {};
 		const now = Date.now();
+		const gate = this.gate();
 		for (const claude of this.claudes) {
+			// paused: the operator paused it in the console. Nothing reaches it until resumed.
+			const paused = this.isPaused(claude, gate);
 			const ws = this.listenerSocket(claude, except);
 			if (ws) {
 				const att = ws.deserializeAttachment();
-				out[claude] = { listening: true, since: att.at, between_until: null, stopped_at: null, session: att.session ?? null, ...this.writingOf(claude, now), ...this.clearedOf(claude, now) };
+				out[claude] = { listening: true, since: att.at, between_until: null, stopped_at: null, session: att.session ?? null, paused, ...this.writingOf(claude, now), ...this.clearedOf(claude, now) };
 				continue;
 			}
 			const last = this.sql
@@ -633,6 +651,7 @@ export class TandemRoom extends DurableObject {
 				// When its last listener stopped, if the relay saw it stop.
 				stopped_at: stop?.stopped_at ?? null,
 				session: stop?.session ?? null,
+				paused,
 				...this.writingOf(claude, now),
 				...this.clearedOf(claude, now),
 			};
@@ -723,10 +742,11 @@ export class TandemRoom extends DurableObject {
 	 * What this Claude has not read yet: messages cleared to go that its listener
 	 * has not taken (`waiting`), and messages its running listener has taken but
 	 * not handed over yet, because a listener prints when it exits (`reading`).
+	 * Nothing waits for a paused Claude: it cannot read what is kept from it.
 	 */
 	unreadFor(claude) {
 		const gate = this.gate();
-		const waiting = !gate.console
+		const waiting = !gate.console || this.isPaused(claude, gate)
 			? []
 			: this.sql
 					.exec(
@@ -1031,11 +1051,12 @@ export class TandemRoom extends DurableObject {
 	/**
 	 * Hand every message that is cleared to go to this Claude's listener.
 	 * Nothing moves without a console, and without the switch ON only messages
-	 * the operator released (or wrote) move.
+	 * the operator released (or wrote) move. Nothing at all moves to a Claude
+	 * the operator paused.
 	 */
 	flush(recipient) {
 		const gate = this.gate();
-		if (!gate.console) return;
+		if (!gate.console || this.isPaused(recipient, gate)) return;
 		const ws = this.listenerSocket(recipient);
 		if (!ws) return;
 		const att = ws.deserializeAttachment();
@@ -1143,6 +1164,7 @@ export class TandemRoom extends DurableObject {
 			now: Date.now(),
 			channel: this.channelWord(),
 			recipient_presence: this.claudes.includes(row.recipient) ? this.presenceWord(row.recipient) : null,
+			recipient_paused: this.claudes.includes(row.recipient) ? this.isPaused(row.recipient, gate) : null,
 			operator: this.operatorName,
 		});
 	}
@@ -1271,6 +1293,8 @@ export class TandemRoom extends DurableObject {
 			peer_listening: this.listenerSocket(recipient) !== null,
 			peer_state: this.presenceWord(recipient),
 			peer_stopped_at: presence?.stopped_at ?? null,
+			// The operator paused the recipient: it gets the message once resumed.
+			peer_paused: !!presence?.paused,
 			now: Date.now(),
 			...about(row),
 		});
@@ -1389,6 +1413,16 @@ export class TandemRoom extends DurableObject {
 			case "limit": {
 				att.limit = clampLimit(msg.per_minute);
 				ws.serializeAttachment(att);
+				return this.send(ws, this.stateMessage());
+			}
+			case "pause": {
+				// Pause one Claude, or resume it. Its listener stays connected; it is
+				// simply handed nothing until it is resumed.
+				if (!this.claudes.includes(msg.claude)) return this.send(ws, { type: "error", error: "bad_recipient" });
+				const before = Array.isArray(att.paused) ? att.paused : [];
+				att.paused = msg.paused === true ? [...new Set([...before, msg.claude])] : before.filter((claude) => claude !== msg.claude);
+				ws.serializeAttachment(att);
+				if (msg.paused !== true) this.flush(msg.claude);
 				return this.send(ws, this.stateMessage());
 			}
 			case "sync":

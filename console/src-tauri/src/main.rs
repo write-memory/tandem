@@ -11,6 +11,11 @@
 //!
 //! When the console's secret is kept under a passphrase, the window asks for
 //! it once each time it opens. The unlocked secret lives only in this process.
+//!
+//! The console also has an icon in the Windows notification area (see
+//! tray.rs). Minimizing the window hides it there; closing it still ends the
+//! process. Only one console runs on a PC: starting it again shows the window
+//! that is already open.
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
@@ -23,6 +28,8 @@ use tandem_core::net::{self, ConnectError, Incoming, Socket};
 use tandem_core::secret::Stored;
 use tandem_core::{config, secret, CONSOLE};
 use tauri::{AppHandle, Emitter, Manager, State};
+
+mod tray;
 use tokio::sync::{mpsc, Notify};
 use tokio::time::Instant;
 
@@ -31,7 +38,7 @@ const PING_EVERY: Duration = Duration::from_secs(10);
 const SILENCE_LIMIT: Duration = Duration::from_secs(32);
 
 /// What the page may ask the relay to do.
-const ALLOWED: [&str; 7] = ["gate", "limit", "sync", "release", "discard", "discard_all", "say"];
+const ALLOWED: [&str; 8] = ["gate", "limit", "sync", "release", "discard", "discard_all", "say", "pause"];
 
 #[derive(Default)]
 struct Link {
@@ -280,9 +287,26 @@ async fn pump(app: &AppHandle, link: &Link, socket: &mut Socket, rx: &mut mpsc::
 
 fn main() {
     tauri::Builder::default()
+        // A second start shows this window instead of opening a second console,
+        // which would take over from this one, hidden in the tray, and leave it behind.
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| tray::show_window(app)))
         .manage(Link::default())
-        .invoke_handler(tauri::generate_handler![start, retry, unlock, relay_send, save_rate, save_export])
+        .setup(|app| {
+            // Without a tray (a system that offers none) the window works as before.
+            if let Err(why) = tray::build(app) {
+                eprintln!("Tandem: no tray icon ({why})");
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![start, retry, unlock, relay_send, save_rate, save_export, tray::tray_state])
         .on_window_event(|window, event| {
+            // Minimizing hides the window in the tray. The channel stays as it
+            // was, as it does for any minimized window; the tray icon shows it.
+            if let tauri::WindowEvent::Resized(_) = event {
+                if window.is_minimized().unwrap_or(false) {
+                    let _ = window.hide();
+                }
+            }
             // One window. Closing it ends the process, and with it the relay
             // connection, so the relay stops forwarding at once.
             //

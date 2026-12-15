@@ -9,7 +9,8 @@ type C:\Tandem as the folder. Do not end up with C:\Tandem\Tandem.
   tandem.exe           listener and sender, for each PC a Claude works on
 
 Updating to a new version, on each PC:
-  1. Close Tandem Console and stop the listeners. Replacing tandem.exe while a
+  1. Close Tandem Console (right-click its tray icon and choose Quit if the
+     window is hidden) and stop the listeners. Replacing tandem.exe while a
      listener runs stops it without a word. A Claude that tries to start its
      listener while tandem.exe is being replaced keeps trying every 30
      seconds for 5 minutes (its instructions say so), so nothing is lost if
