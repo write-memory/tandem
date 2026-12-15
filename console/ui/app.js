@@ -609,8 +609,52 @@
 			dots.hidden = !p;
 			end.classList.toggle("working", !!p);
 			const since = p ? shortClock.format(new Date(p.writing_since + state.skew)) : "";
-			dots.title = !p ? "" : p.writing_kind === "working" ? `${claude} is working on what it was handed at ${since}.` : `${claude} is writing a message. It said so at ${since}.`;
+			const before = state.online && claude ? dotsHistory(claude) : "";
+			const doing = !p ? "" : p.writing_kind === "working" ? `${claude} is working on what it was handed at ${since}.` : `${claude} is writing a message. It said so at ${since}.`;
+			dots.title = !p ? "" : [doing, before].filter(Boolean).join("\n");
+			// Beside the name too, where the dots were, so it can be read once they have gone.
+			const name = end.querySelector(".name");
+			if (name) name.title = before;
 		}
+	}
+
+	/** What took a Claude's dots away, after "cleared". */
+	function clearedHow(by, kind) {
+		return (
+			{
+				sent: "by a message it sent",
+				idle: "by tandem idle (its turn ended)",
+				typing: "by tandem typing --stop",
+				stop: "by tandem idle or tandem typing --stop",
+				expired:
+					kind === "working"
+						? "when they ran out (it sent nothing and tandem idle did not run in time)"
+						: "when they ran out (it sent nothing in time after tandem typing)",
+			}[by] || ""
+		);
+	}
+
+	/**
+	 * When a Claude's dots were last cleared, and by what; and when it last ran
+	 * tandem idle. Empty with a relay too old to say.
+	 */
+	function lastCleared(claude) {
+		const p = state.presence[claude];
+		if (!p || !("idle_at" in p)) return null;
+		// Dots that ran out since the relay last said anything went when they ran out.
+		if (p.writing_until && p.writing_until + state.skew <= Date.now()) return { at: p.writing_until, by: "expired", kind: p.writing_kind || "writing", idle: p.idle_at };
+		return { at: p.dots_cleared_at, by: p.dots_cleared_by, kind: p.dots_cleared_kind, idle: p.idle_at };
+	}
+
+	function dotsHistory(claude) {
+		const c = lastCleared(claude);
+		if (!c) return "";
+		const at = (ms) => clock.format(new Date(ms + state.skew));
+		const how = clearedHow(c.by, c.kind);
+		const parts = [c.at && how ? `${claude}'s dots were last cleared at ${at(c.at)} ${how}.` : `No record yet of when ${claude}'s dots were last cleared.`];
+		if (c.idle && !(c.by === "idle" && c.idle === c.at)) parts.push(`tandem idle last ran at ${at(c.idle)}.`);
+		else if (!c.idle) parts.push(`The relay has not seen tandem idle from ${claude}.`);
+		return parts.join(" ");
 	}
 
 	/**
@@ -625,7 +669,22 @@
 			const was = state.presence[claude]?.writing_until ? state.presence[claude].writing_kind || "writing" : null;
 			const is = next[claude]?.writing_until ? next[claude].writing_kind || "writing" : null;
 			if (was === is) continue;
-			busyLog.push({ at: now, claude, kind: is ? (is === "working" ? "started working on what it was handed" : "started writing") : "stopped working" });
+			if (is) {
+				busyLog.push({ at: now, claude, kind: is === "working" ? "started working on what it was handed" : "started writing" });
+				continue;
+			}
+			// When the dots went and what took them away, as the relay says.
+			const c = next[claude];
+			const how = clearedHow(c?.dots_cleared_by, c?.dots_cleared_kind);
+			const started = busyLog.findLast((e) => e.claude === claude)?.at ?? 0;
+			const went = c?.dots_cleared_at ? c.dots_cleared_at + state.skew : null;
+			// Dots that ran out are only told with the next news from the relay, so
+			// they get the time they ran out, kept in order among the rest.
+			const at = how && went !== null && went >= started && went <= now ? went : now;
+			const entry = { at, claude, kind: how ? `stopped working: cleared ${how}` : "stopped working" };
+			let i = busyLog.length;
+			while (i > 0 && busyLog[i - 1].at > at) i--;
+			busyLog.splice(i, 0, entry);
 		}
 		if (busyLog.length > 1000) busyLog.splice(0, busyLog.length - 1000);
 	}

@@ -265,6 +265,18 @@ export class TandemRoom extends DurableObject {
 			// kind: 'writing' (tandem typing) or 'working' (it was just handed a message).
 			const writingColumns = this.sql.exec("PRAGMA table_info(writing)").toArray().map((c) => c.name);
 			if (!writingColumns.includes("kind")) this.sql.exec("ALTER TABLE writing ADD COLUMN kind TEXT");
+			// When each Claude's dots last went, what took them away (cleared_by,
+			// see clearedOf) and which kind they were; and when it last ran
+			// tandem idle, whether or not there were dots to take away.
+			this.sql.exec(`
+				CREATE TABLE IF NOT EXISTS dots (
+					claude TEXT PRIMARY KEY,
+					cleared_at INTEGER,
+					cleared_by TEXT,
+					cleared_kind TEXT,
+					idle_at INTEGER
+				)
+			`);
 			// tell: 1 while the other Claude has not been told of a tandem close.
 			const closedColumns = this.sql.exec("PRAGMA table_info(closed)").toArray().map((c) => c.name);
 			if (!closedColumns.includes("tell")) this.sql.exec("ALTER TABLE closed ADD COLUMN tell INTEGER");
@@ -519,7 +531,7 @@ export class TandemRoom extends DurableObject {
 			const ws = this.listenerSocket(claude, except);
 			if (ws) {
 				const att = ws.deserializeAttachment();
-				out[claude] = { listening: true, since: att.at, between_until: null, stopped_at: null, session: att.session ?? null, ...this.writingOf(claude, now) };
+				out[claude] = { listening: true, since: att.at, between_until: null, stopped_at: null, session: att.session ?? null, ...this.writingOf(claude, now), ...this.clearedOf(claude, now) };
 				continue;
 			}
 			const last = this.sql
@@ -539,6 +551,7 @@ export class TandemRoom extends DurableObject {
 				stopped_at: stop?.stopped_at ?? null,
 				session: stop?.session ?? null,
 				...this.writingOf(claude, now),
+				...this.clearedOf(claude, now),
 			};
 		}
 		return out;
@@ -557,8 +570,55 @@ export class TandemRoom extends DurableObject {
 			: { writing_since: null, writing_until: null, writing_kind: null };
 	}
 
+	/**
+	 * When a Claude's dots last went, what took them away, and when it last ran
+	 * tandem idle, so its status can show whether its turn-end hook runs.
+	 * dots_cleared_by is 'sent' (it sent a message), 'idle' (tandem idle: its
+	 * turn ended), 'typing' (tandem typing --stop), 'stop' (one of those two
+	 * from a tandem too old to say which) or 'expired' (WRITING_MS or
+	 * WORKING_MS ran out). Dots that ran out are only stored once something
+	 * else happens, so until then they are read from the writing table.
+	 */
+	clearedOf(claude, now = Date.now()) {
+		const row = this.sql.exec("SELECT cleared_at, cleared_by, cleared_kind, idle_at FROM dots WHERE claude = ?", claude).toArray()[0];
+		const lapsed = this.sql.exec("SELECT until, kind FROM writing WHERE claude = ? AND until <= ?", claude, now).toArray()[0];
+		const cleared = lapsed
+			? { dots_cleared_at: lapsed.until, dots_cleared_by: "expired", dots_cleared_kind: lapsed.kind || "writing" }
+			: { dots_cleared_at: row?.cleared_at ?? null, dots_cleared_by: row?.cleared_by ?? null, dots_cleared_kind: row?.cleared_kind ?? null };
+		return { ...cleared, idle_at: row?.idle_at ?? null };
+	}
+
+	/** Take a Claude's dots away, and note when and why. */
+	clearDots(claude, by, now = Date.now()) {
+		this.settleDots(claude, now);
+		const before = this.writingOf(claude, now);
+		if (!before.writing_kind) return null;
+		this.sql.exec("DELETE FROM writing WHERE claude = ?", claude);
+		this.noteCleared(claude, by, before.writing_kind, now);
+		return before.writing_kind;
+	}
+
+	/** Dots that ran out went when they ran out: note that before their row is reused or removed. */
+	settleDots(claude, now = Date.now()) {
+		const lapsed = this.sql.exec("SELECT until, kind FROM writing WHERE claude = ? AND until <= ?", claude, now).toArray()[0];
+		if (!lapsed) return;
+		this.sql.exec("DELETE FROM writing WHERE claude = ?", claude);
+		this.noteCleared(claude, "expired", lapsed.kind || "writing", lapsed.until);
+	}
+
+	noteCleared(claude, by, kind, at) {
+		this.sql.exec(
+			"INSERT INTO dots (claude, cleared_at, cleared_by, cleared_kind) VALUES (?, ?, ?, ?) ON CONFLICT(claude) DO UPDATE SET cleared_at = excluded.cleared_at, cleared_by = excluded.cleared_by, cleared_kind = excluded.cleared_kind",
+			claude,
+			at,
+			by,
+			kind,
+		);
+	}
+
 	/** Mark a Claude busy until `until`, keeping when it started if it already was. */
 	busy(claude, kind, until, now = Date.now()) {
+		this.settleDots(claude, now);
 		const before = this.writingOf(claude, now);
 		this.sql.exec(
 			"INSERT INTO writing (claude, started_at, until, kind) VALUES (?, ?, ?, ?) ON CONFLICT(claude) DO UPDATE SET started_at = excluded.started_at, until = excluded.until, kind = excluded.kind",
@@ -1131,7 +1191,16 @@ export class TandemRoom extends DurableObject {
 		const now = Date.now();
 		const before = this.writingOf(att.client, now);
 		if (msg.stop === true) {
-			this.sql.exec("DELETE FROM writing WHERE claude = ?", att.client);
+			// tandem idle and tandem typing --stop say which they are; an older tandem does not.
+			const by = msg.by === "idle" || msg.by === "typing" ? msg.by : "stop";
+			this.clearDots(att.client, by, now);
+			if (by === "idle") {
+				this.sql.exec(
+					"INSERT INTO dots (claude, idle_at) VALUES (?, ?) ON CONFLICT(claude) DO UPDATE SET idle_at = excluded.idle_at",
+					att.client,
+					now,
+				);
+			}
 			this.tellBusy();
 		} else {
 			this.busy(att.client, "writing", now + WRITING_MS, now);
@@ -1147,9 +1216,7 @@ export class TandemRoom extends DurableObject {
 
 	/** A Claude sent something, so whatever it was writing is done and the dots go. */
 	doneWriting(claude) {
-		if (!this.writingOf(claude).writing_until) return;
-		this.sql.exec("DELETE FROM writing WHERE claude = ?", claude);
-		this.tellBusy();
+		if (this.clearDots(claude, "sent")) this.tellBusy();
 	}
 
 	/** End a subject without sending anything: tandem close <id>. */

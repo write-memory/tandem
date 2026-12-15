@@ -698,10 +698,10 @@ await test("a short drop puts the switch back on with no line in the log, only t
 });
 
 await test("three dots show while a Claude works on what it was handed or writes, and go when it answers or its turn ends", async () => {
-	const tell = async (stop = false) => {
+	const tell = async (stop = false, by = undefined) => {
 		const c = await Client.connect("claude-b", "send");
 		await c.next("hello");
-		c.send({ type: "writing", stop });
+		c.send({ type: "writing", stop, by });
 		const answer = await c.next("writing");
 		await c.close();
 		return answer;
@@ -729,6 +729,23 @@ await test("three dots show while a Claude works on what it was handed or writes
 	await page.waitForSelector(".end-b .typing:not([hidden])");
 	await tell(true);
 	await page.waitForSelector(".end-b .typing[hidden]", { state: "attached" });
+	// Once they have gone, the name beside them says when and by what.
+	const nameSays = (re) => page.waitForFunction((src) => new RegExp(src).test(document.querySelector(".end-b .name").title), re.source, { timeout: 3000 });
+	await nameSays(/^claude-b's dots were last cleared at \d\d:\d\d:\d\d by tandem idle or tandem typing --stop\. The relay has not seen tandem idle from claude-b\.$/);
+	await page.fill("#draft", "T29 and this needs nothing either");
+	await page.click("#send");
+	await listenerB.take();
+	await page.waitForSelector(".end-b .typing:not([hidden])");
+	await nameSays(/^claude-b's dots were last cleared at /);
+	assert((await page.getAttribute(".end-b .typing", "title")).includes("\nclaude-b's dots were last cleared at "), "the dots say what took the last ones away");
+	await tell(true, "idle");
+	await page.waitForSelector(".end-b .typing[hidden]", { state: "attached" });
+	await nameSays(/^claude-b's dots were last cleared at \d\d:\d\d:\d\d by tandem idle \(its turn ended\)\.$/);
+	await tell();
+	await page.waitForSelector(".end-b .typing:not([hidden])");
+	await say("claude-b", "T29 one more thing", { to: "Sam" });
+	await page.waitForSelector(".end-b .typing[hidden]", { state: "attached" });
+	await nameSays(/^claude-b's dots were last cleared at \d\d:\d\d:\d\d by a message it sent\. tandem idle last ran at \d\d:\d\d:\d\d\.$/);
 });
 
 await test("a message that waits on a Claude that is not listening is pointed out once, and its presence says since when", async () => {
@@ -961,6 +978,7 @@ await test("Export saves the whole conversation, or one subject, with receipts a
 	assert(/received by claude-b \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(all.text), "when each Claude received it");
 	assert(all.text.includes(`text sha256 ${sha("T40 export me")}`), "the same checksum the Claudes see");
 	assert(/claude-b started working on what it was handed/.test(all.text), "working moments this window saw");
+	assert(/claude-b stopped working: cleared by a message it sent/.test(all.text), `and what ended them:\n${all.text}`);
 	const pick = await page.evaluate(() => [...document.querySelectorAll("#export-what option")].find((o) => o.textContent.startsWith('Subject "export check"')).value);
 	await page.selectOption("#export-what", pick);
 	await page.click("#export-save");
