@@ -514,6 +514,27 @@ button:not(:disabled) { cursor: pointer; }
 }
 .msg.is-discarded.clipped:not(.at-end) .body::after { background: linear-gradient(transparent, var(--void) 92%); }
 
+/* Under your message: what each Claude said the moment it took it, on that
+ * Claude's side and in its color. One line of fixed height, there from the
+ * start, so the row does not grow when the words arrive. */
+.acks {
+	display: flex;
+	gap: 16px;
+	height: 20px;
+	margin-top: 3px;
+	font-size: var(--small);
+	line-height: 20px;
+	white-space: nowrap;
+}
+.ack { min-width: 0; overflow: hidden; text-overflow: ellipsis; color: var(--paper); }
+.ack.lane-b { margin-left: auto; text-align: right; }
+.ack b { margin-right: .5em; font-weight: 680; font-stretch: 108%; }
+.ack.lane-a b { color: var(--first-ink); }
+.ack.lane-b b { color: var(--second-ink); }
+.ack.is-waiting { color: var(--smoke); font-style: italic; }
+.ack.is-waiting b { color: var(--smoke); font-style: normal; }
+.ack.is-gone { visibility: hidden; }
+
 /* ------------------------------------------------------------ blocker ---- */
 
 .blocker {
