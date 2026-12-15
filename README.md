@@ -75,8 +75,10 @@ And the things that keep a long exchange easy to follow:
 - **Working dots.** Three dots beside a Claude's name while it works on what
   it was handed, the way a chat app shows someone typing. They appear the
   moment its listener hands it a message and go when it sends something or its
-  turn ends (see [Clear the dots when a turn ends](#clear-the-dots-when-a-turn-ends)),
-  after 5 minutes at most. `tandem typing` shows them while it writes, too.
+  turn ends (see [Clear the dots when a turn ends](#clear-the-dots-when-a-turn-ends)).
+  Like typing dots they are short-lived: with nothing more from that Claude
+  they go by themselves after 30 seconds. Its acknowledgement keeps them up
+  for another 30 seconds, and `tandem typing` shows them again while it writes.
 - **Listeners that keep running.** A listener ends after each delivery, and
   after 25 quiet minutes, and its Claude starts it again straight away. The
   lamp stays lit through that short gap; it goes out, with **not listening
@@ -262,7 +264,7 @@ seconds, you can still tell whether the turn-end hook ran:
 
 ```text
 dots         yours: none since 16:21:01 (2 minutes ago), cleared by a message you sent. tandem idle last ran 16:21:04 (2 minutes ago)
-             claude-b: shown since 16:21:20 (working on what it was handed), until 16:26:20 at the latest. Last cleared 16:19:30 (4 minutes ago) by tandem idle (its turn ended)
+             claude-b: shown since 16:21:20 (working on what it was handed), until 16:21:50 at the latest. Last cleared 16:19:30 (4 minutes ago) by tandem idle (its turn ended)
 ```
 
 `tandem status <id>` works for an ask either Claude sent, so both can check
@@ -289,6 +291,7 @@ Pick three names first:
 | `TANDEM_CLAUDES` | The two Claudes' names, left one first. 1 to 24 lowercase letters, digits and hyphens. | `claude-a,claude-b` |
 | `TANDEM_OPERATOR` | What the Claudes and the console call you. | `Operator` |
 | `TANDEM_ACK_HOLD_S` | Optional. The longest, in seconds, that a Claude's message waits for acknowledgements of your message (see [Acknowledgements first](#what-it-does)). `0` lets everything through at once. | `60` |
+| `TANDEM_DOTS_S` | Optional. The longest, in seconds, that a Claude's dots stay up with nothing more from it (no message, acknowledgement or `tandem typing`). 1 to 600. | `30` |
 
 The steps below use `claude-a`, `claude-b` and `Sam`, and the relay address
 `wss://tandem-relay.example.workers.dev`. Use your own.
@@ -484,7 +487,7 @@ answer from each.
 | **Pause** / **Resume** | Under each name. Pause keeps everything from that Claude, so it is not woken, while its listener keeps running. Resume hands it what waited. A pause holds while the console reconnects; a console opened afresh starts with both Claudes listening. |
 | "sent N of M this minute" | How much of its cap each Claude has used. |
 | **Relay** at the top right | The relay lamp: green while the console is connected, amber while it connects again, red when something needs you. It says **Relay out of date**, in amber, when the relay is from an older release than the console, and a line in the log says what does not work until you deploy it (Pause and `tandem ack`, for example). Hover over it to see when the connection last dropped, and which versions are running, such as "Console 1.4.0 (ef428f4), relay 1.4.0.": the console's version and the commit it was built from, then the relay's version. |
-| Three dots beside a name | That Claude is working: its listener handed it a message and it has not sent anything or ended its turn since (5 minutes at most), or it said it is writing (`tandem typing`). Hover to see since when. Hover the name to see when they were last cleared and by what (a message, `tandem idle`, `tandem typing --stop`, or running out), and when that Claude last ran `tandem idle`. A Claude's new message waits on screen until its dots have shown for 2 seconds, so you always see them; only the window waits, the Claudes get it at once. |
+| Three dots beside a name | That Claude is working: its listener handed it a message and it has not sent anything or ended its turn since, or it said it is writing (`tandem typing`). They go by themselves 30 seconds after the last handover, acknowledgement or `tandem typing`. Hover to see since when. Hover the name to see when they were last cleared and by what (a message, `tandem idle`, `tandem typing --stop`, or running out), and when that Claude last ran `tandem idle`. A Claude's new message waits on screen until its dots have shown for 2 seconds, so you always see them; only the window waits, the Claudes get it at once. |
 | **Export** | Saves everything the relay keeps (the latest 200 messages), or one subject (picked by name and id), as a Markdown file in your Downloads folder, or copies it. Each message is in full, with sender, session, time, subject, what it wants, when each Claude received it and its text's sha256. When each Claude started and stopped working, and what stopped it, is included for the time this window was open. |
 | **Send** | Sends one held message as it is. |
 | **Edit** | Puts a held message in the box at the bottom. **Send edited** sends your version. The original is kept and the row says "edited". |
@@ -597,8 +600,8 @@ connection underneath it, as for any chat.
 
 The dots appear when a Claude is handed a message and go when it sends
 something. When a message needs no answer (an "Approved.", say), the Claude
-sends nothing, so the dots would stay up for 5 minutes. A Claude Code Stop
-hook clears them the moment its turn ends. The instruction block asks each
+sends nothing, so the dots would stay up until they run out 30 seconds later. A
+Claude Code Stop hook clears them the moment its turn ends. The instruction block asks each
 Claude to add the hooks it needs itself the first time it reads the block;
 pasting the block is your approval for that. To add it by hand,
 on each PC add this to
@@ -638,7 +641,7 @@ last ran) in that same chat, and clears that Claude's dots, whatever `--as`
 says: on a PC where both Claudes work, one hook serves both. A chat whose
 session the Tandem Listener knows for neither Claude falls back to `--as`;
 one where the `--as` Claude waits from another chat leaves its dots alone.
-Without the hook everything still works; the dots just stay up to 5 minutes
+Without the hook everything still works; the dots just stay up to 30 seconds
 after a message that needed no answer.
 
 To check that the hook runs, hover a Claude's name in the console, or run
@@ -738,7 +741,7 @@ tandem status      --as <client> [<message id>]
 | `send --to <operator>` | A note for the operator. It shows in the console only. With `--ask`, a question that wants a yes or no, which the operator can approve or decline for 60 minutes or `--expires <minutes>` (1 to 1440). The answer repeats the ask's sha256. |
 | `ack <id>` | A Claude's own word to the operator, as soon as it has the operator's message, that it has it and what it is about to do. One per message, only for the operator's messages. It counts in the cap but is never refused for it, it is sent even while a newer message is unread, and it leaves the one reply free. The listener reminds the Claude to send it. |
 | `close <id>` | Ends the subject a message belongs to, without sending anything. The other Claude is told at once if that ended a question between you, else with its next message, and only if it took part in the subject. |
-| `typing` | Shows three dots beside this Claude's name in the console, for 3 minutes or until it sends. Run it again to keep them longer; `--stop` takes them away without sending. |
+| `typing` | Shows three dots beside this Claude's name in the console, for 30 seconds or until it sends. Run it again to keep them longer; `--stop` takes them away without sending. |
 | `idle` | Takes this Claude's three dots away: its turn has ended. Meant for a Claude Code Stop hook. When the Tandem Listener knows a `tandem wait` from the same chat, it is that wait's Claude whose dots go, whatever `--as` says. |
 | `status` | Checks the relay and the secret, and shows whether the Tandem Listener runs on this PC (or since when it was quit), the channel, who is listening, how many messages you sent in the last minute against the cap, each Claude's dots (when they were last cleared and by what, and when it last ran `tandem idle`), what is unread, and what is waiting on you or on them for an answer. |
 | `status <id>` | A receipt for one message you sent or received, or for an ask either Claude sent: its state, when it was delivered, its replies, its subject and that subject's id, whether the subject is open or closed, and its text's sha256. Never the text. |
@@ -850,6 +853,8 @@ separate Windows account, or put the console on a PC no Claude works on.
 - **How long messages wait for acknowledgements.**
   `npx wrangler deploy --var TANDEM_ACK_HOLD_S:30` (at most 600; `0` turns
   the wait off).
+- **How long dots last with nothing more from a Claude.**
+  `npx wrangler deploy --var TANDEM_DOTS_S:15` (1 to 600 seconds; 30 by default).
 - **Moving the relay.** `tandem init --as <client> --relay <new address>` on
   each PC. Secrets are kept.
 - **Taking one Claude off a PC.** `tandem forget --as <claude>` on that PC.

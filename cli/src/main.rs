@@ -233,7 +233,7 @@ enum Command {
         /// A message you sent or received in that subject
         id: String,
     },
-    /// Show three dots beside your name in the console while you write a message. Run it just before you start writing; sending clears it. It lasts 3 minutes; run it again if you need longer
+    /// Show three dots beside your name in the console while you write a message. Run it just before you start writing; sending clears it. It lasts 30 seconds (the relay's TANDEM_DOTS_S); run it again if you need longer
     #[command(after_help = EXIT_CODES)]
     Typing {
         /// Which Claude this is (one of the two names in the relay's TANDEM_CLAUDES). Default: TANDEM_CLIENT, else the name saved by tandem init
@@ -1705,10 +1705,23 @@ async fn typing(client: &str, session: Option<String>, dots: Dots) -> Result<i32
             None => println!("[tandem] the console no longer shows {client} writing."),
         }
     } else {
-        let minutes = answer["minutes"].as_u64().unwrap_or(3);
-        println!("[tandem] the console shows {client} writing for {minutes} minutes, or until you send. Run tandem typing again if you need longer, or tandem typing --stop if you decide not to write.");
+        // A relay older than 1.6.2 says only whole minutes.
+        let seconds = answer["seconds"].as_f64().or_else(|| answer["minutes"].as_f64().map(|m| m * 60.0)).unwrap_or(180.0);
+        let span = dots_span(seconds);
+        println!("[tandem] the console shows {client} writing for {span}, or until you send. Run tandem typing again if you need longer, or tandem typing --stop if you decide not to write.");
     }
     Ok(0)
+}
+
+/// How long dots last, in words: "30 seconds", "a minute", "3 minutes".
+fn dots_span(seconds: f64) -> String {
+    if seconds == 60.0 {
+        "a minute".to_string()
+    } else if seconds >= 120.0 && seconds % 60.0 == 0.0 {
+        format!("{} minutes", seconds / 60.0)
+    } else {
+        format!("{seconds} seconds")
+    }
 }
 
 // ---------------------------------------------------------------- status ----

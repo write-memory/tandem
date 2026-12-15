@@ -768,8 +768,10 @@
 	/**
 	 * Three dots while a Claude is busy: from the moment its listener hands it
 	 * a message until it answers or its turn ends (a Claude Code Stop hook runs
-	 * tandem idle), and while it says it is writing (tandem typing). The relay
-	 * keeps that for a few minutes at most.
+	 * tandem idle), and while it says it is writing (tandem typing). Like a chat
+	 * app's typing dots they are short-lived: with nothing more from that Claude
+	 * they go after the relay's TANDEM_DOTS_S (30 s), and only a handover,
+	 * an acknowledgement or tandem typing starts that count again.
 	 */
 	function busyOf(claude) {
 		const shown = dotsShown.get(claude);

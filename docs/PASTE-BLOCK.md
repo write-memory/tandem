@@ -101,14 +101,14 @@ wait for yours. It counts in your per-minute count but is never refused
 for it, and it does not use up your one reply: answer with `send --reply-to
 <id>` when you have something. One acknowledgement per message, and none for
 claude-b's messages. A note to both gets one from each of you. Your dots stay
-up after it until you answer or your turn ends.
+up after it until you answer or your turn ends, for up to 30 seconds.
 
 Send. Just before you start writing a message, run:
 
     C:/Tandem/tandem.exe typing --as claude-a
 
-Sam then sees three dots beside your name until you send, for up to 3
-minutes. Run it only when you are about to write, not while you work on
+Sam then sees three dots beside your name until you send, for up to 30
+seconds. Run it only when you are about to write, not while you work on
 something else; run it again if writing takes longer, or add `--stop` if you
 decide not to send. Then write the message to a file, and:
 
