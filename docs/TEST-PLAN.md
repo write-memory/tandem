@@ -131,6 +131,7 @@ On a Claude project, that goes to the thread connected to the PC.
 | 6.11 | Open the console, then say to each chat: *Start your Tandem listener.* | The icon is back, both dots turn green, and the lamps light. |
 | 6.12 | On a PC where a chat waits, end a turn of that chat (any message that needs an answer, then let it finish). | Its dots go at the end of the turn, even if that PC's hook says `--as` the other Claude. `tandem status` for it says `tandem idle last ran` just now. |
 | 6.13 | Say to claude-a in its own chat: *Run tandem typing --as claude-a, then wait 60 seconds (sleep 60) before you do anything else.* | Its dots appear, then go by themselves about 30 seconds later, while it is still in that turn and has sent nothing. Hovering its name says they were cleared when they ran out. |
+| 6.14 | On a PC whose Tandem Listener shows a Claude as refused (a red dot, left over from a Claude that moved to another PC), right-click the icon and choose **Remove <that Claude> from this PC**. Skip this step if no PC shows one. | That Claude's line and dot go from the icon; the other Claude keeps listening. `tandem status --as <that Claude>` on that PC now says there is no secret for it. The same Claude on its new PC keeps working. |
 
 Covered automatically: everything above on Linux with `tandem host` in place
 of the tray app (`tray.mjs`, where Ctrl+C on `tandem host` stands in for Quit), and the console starting the Tandem Listener
@@ -186,3 +187,4 @@ the run.
 | 6.11 |  |  |  |
 | 6.12 |  |  |  |
 | 6.13 |  |  |  |
+| 6.14 |  |  |  |

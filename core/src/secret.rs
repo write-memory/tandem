@@ -260,6 +260,43 @@ pub fn claudes_here() -> Vec<String> {
     names
 }
 
+/// What [`forget`] did.
+pub struct Forgot {
+    /// A secret was in the store and is gone now.
+    pub removed: bool,
+    /// It was this PC's default Claude (`tandem init` saved it), which is cleared.
+    pub was_default: bool,
+    /// The new default, when it was the default and exactly one other Claude
+    /// is left on this PC.
+    pub new_default: Option<String>,
+    /// A secret for it is still given in the environment (TANDEM_SECRET_...), which this cannot remove.
+    pub in_environment: bool,
+}
+
+/// Take a Claude off this PC: delete its secret from the store, and clear it
+/// as this PC's default Claude. For a Claude that moved to another PC, whose
+/// old secret here the relay now refuses. `tandem init` makes a new one.
+pub fn forget(client: &str) -> Result<Forgot> {
+    let removed = store::remove(client).with_context(|| format!("cannot remove the secret from {}", store::NAME))?;
+    let mut was_default = false;
+    let mut new_default = None;
+    if let Ok(mut cfg) = crate::config::load() {
+        if cfg.client.as_deref() == Some(client) {
+            cfg.client = None;
+            crate::config::save(&cfg)?;
+            was_default = true;
+            let left: Vec<String> = claudes_here().into_iter().filter(|n| n != client).collect();
+            if let [only] = left.as_slice() {
+                cfg.client = Some(only.clone());
+                crate::config::save(&cfg)?;
+                new_default = Some(only.clone());
+            }
+        }
+    }
+    let in_environment = std::env::var(env_name(client)).is_ok_and(|v| !v.trim().is_empty());
+    Ok(Forgot { removed, was_default, new_default, in_environment })
+}
+
 /// Fails when `create` with a passphrase could not go ahead: a secret is
 /// already there and `rotate` is not set.
 pub fn check_can_lock(client: &str, rotate: bool) -> Result<()> {
@@ -319,7 +356,7 @@ mod store {
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND, FILETIME};
     use windows_sys::Win32::Security::Credentials::{
-        CredEnumerateW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+        CredDeleteW, CredEnumerateW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
     };
 
     pub const NAME: &str = "Windows Credential Manager";
@@ -428,6 +465,22 @@ mod store {
         }
         Ok(())
     }
+
+    /// Delete the entry. False when there was none.
+    pub fn remove(client: &str) -> Result<bool> {
+        let name = target(client);
+        // SAFETY: `name` is a NUL-terminated UTF-16 string that outlives the call.
+        let ok = unsafe { CredDeleteW(name.as_ptr(), CRED_TYPE_GENERIC, 0) };
+        if ok == 0 {
+            // SAFETY: plain thread-local error code read.
+            let code = unsafe { GetLastError() };
+            if code == ERROR_NOT_FOUND {
+                return Ok(false);
+            }
+            bail!("Windows Credential Manager could not delete the entry (error {code})");
+        }
+        Ok(true)
+    }
 }
 
 // ----------------------------------------------------------------- macOS ----
@@ -468,6 +521,21 @@ mod store {
             bail!("the Keychain refused the entry");
         }
         Ok(())
+    }
+
+    /// Delete the entry. False when there was none.
+    pub fn remove(client: &str) -> Result<bool> {
+        if read(client)?.is_none() {
+            return Ok(false);
+        }
+        let status = Command::new("/usr/bin/security")
+            .args(["delete-generic-password", "-a", client, "-s", SERVICE])
+            .status()
+            .context("cannot run /usr/bin/security")?;
+        if !status.success() {
+            bail!("the Keychain did not delete the entry");
+        }
+        Ok(true)
     }
 }
 
@@ -525,6 +593,16 @@ mod store {
         }
         file.write_all(secret.as_bytes())?;
         Ok(())
+    }
+
+    /// Delete the file. False when there was none.
+    pub fn remove(client: &str) -> Result<bool> {
+        let path = path(client)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("cannot delete {}", path.display())),
+        }
     }
 }
 

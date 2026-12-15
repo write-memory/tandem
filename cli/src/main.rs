@@ -88,7 +88,7 @@ const EXIT_CODES: &str = "Exit codes:
   3  wait, listen: nothing arrived before --timeout
   4  wait, listen: another listener for the same Claude took over
   5  send: the relay refused the message (the line before it says why)
-  6  the relay refused this PC's secret
+  6  the relay refused this PC's secret, or (wait, listen) this Claude was taken off this PC
   7  send: refused because a message for you is unread. Read it, then send again if it still needs sending
   8  send --reply-to, close, status <id>: that id cannot be answered, closed or found (not received, or already answered)
   9  wait, listen: the Tandem Listener on this PC was quit, which ends every listener there. Start it again only when asked";
@@ -126,6 +126,12 @@ enum Command {
         /// console, or one of the two Claudes. Default: TANDEM_CLIENT, else the name saved by tandem init
         #[arg(long = "as", value_name = "CLIENT")]
         client: Option<String>,
+    },
+    /// Take a client off this PC: delete its secret here, and have the Tandem Listener stop listening for it. For a Claude that moved to another PC, whose old secret here the relay refuses. tandem init makes a new one
+    Forget {
+        /// The client to take off this PC. Always named here: nothing is assumed
+        #[arg(long = "as", value_name = "CLIENT")]
+        client: String,
     },
     /// Wait for messages for this Claude through the Tandem Listener on this PC, print them and exit
     #[command(after_help = EXIT_CODES)]
@@ -294,6 +300,7 @@ async fn run(command: Command) -> Result<i32> {
             };
             init(&client, relay, rotate, lock)
         }
+        Command::Forget { client } => forget(&client).await,
         Command::Fingerprint { client } => {
             let client = any_client(client)?;
             println!("{}", secret::require(&client)?.fingerprint());
@@ -476,6 +483,41 @@ fn init(client: &str, relay: Option<String>, rotate: bool, lock: Lock) -> Result
     Ok(0)
 }
 
+/// `tandem forget`: delete a client's secret on this PC, and tell the Tandem
+/// Listener here to stop listening for it.
+async fn forget(client: &str) -> Result<i32> {
+    if !is_client(client) {
+        bail!("\"{client}\" is not a client name. Use console, or a Claude name made of lowercase letters, digits and hyphens");
+    }
+    let forgot = secret::forget(client)?;
+    let mut listener = false;
+    if is_claude(client) && host::is_running().await {
+        host::ask_running(json!({ "cmd": "forget", "claude": client })).await?;
+        listener = true;
+    }
+    if forgot.removed {
+        println!("[tandem] removed {client}'s secret from this PC ({}).", secret::store_name());
+    } else {
+        println!("[tandem] this PC held no secret for {client} in {}.", secret::store_name());
+    }
+    if listener {
+        println!("[tandem] the Tandem Listener here no longer listens for {client}.");
+    }
+    match (forgot.was_default, &forgot.new_default) {
+        (true, Some(other)) => println!("[tandem] {other} is now this PC's default Claude, as the only one left here."),
+        (true, None) => println!("[tandem] {client} is no longer this PC's default Claude. Name the Claude with --as, or TANDEM_CLIENT."),
+        _ => {}
+    }
+    if forgot.in_environment {
+        println!(
+            "[tandem] {} still gives a secret for {client} in the environment. Remove that variable too, or {client} stays on this PC.",
+            secret::env_name(client)
+        );
+    }
+    println!("[tandem] to use {client} on this PC again: tandem init --as {client}, then enroll the new fingerprint on the relay.");
+    Ok(0)
+}
+
 /// The new passphrase: typed twice without being shown, or one line of standard input.
 fn ask_passphrase(from_stdin: bool) -> Result<String> {
     if from_stdin {
@@ -521,6 +563,8 @@ enum Outcome {
     Refused,
     /// The Tandem Listener was quit.
     Quit,
+    /// This Claude was taken off this PC (tandem forget, or Remove in the tray menu).
+    Forgotten,
     Stopped(&'static str),
     Dropped(String),
 }
@@ -659,6 +703,7 @@ async fn listen(client: &str, who: Option<String>, timeout: Option<u64>, full: b
                     }
                     Outcome::Refused => return Ok(refused_secret(client)),
                     Outcome::Quit => return Ok(listener_quit(client)),
+                    Outcome::Forgotten => return Ok(forgotten(client)),
                     Outcome::Dropped(why) => eprintln!("[tandem] connection lost ({why}). Reconnecting."),
                 }
             }
@@ -681,6 +726,7 @@ fn refused_secret(client: &str) -> i32 {
     eprintln!("[tandem] Its fingerprint is not enrolled on the relay, the secret was rotated,");
     eprintln!("[tandem] or {client} is not one of the two Claude names the relay is set up with.");
     eprintln!("[tandem] Show the fingerprint with: tandem fingerprint --as {client}");
+    eprintln!("[tandem] If {client} has moved to another PC, take it off this one with: tandem forget --as {client}");
     EXIT_UNAUTHORIZED
 }
 
@@ -792,6 +838,7 @@ async fn through_tray(
                     }
                     Outcome::Refused => return Ok(refused_secret(client)),
                     Outcome::Quit => return Ok(listener_quit(client)),
+                    Outcome::Forgotten => return Ok(forgotten(client)),
                     Outcome::Dropped(why) => {
                         eprintln!("[tandem] the Tandem Listener ended the connection ({why}). Waiting for it.");
                         absent = true;
@@ -836,6 +883,13 @@ fn listener_quit(client: &str) -> i32 {
         "[tandem] the Tandem Listener on this PC was quit, and this listener stopped with it. Do not start the listener again until you are asked to. Nothing is lost: what comes for {client} waits on the relay."
     );
     EXIT_LISTENER_QUIT
+}
+
+fn forgotten(client: &str) -> i32 {
+    eprintln!(
+        "[tandem] {client} was taken off this PC (tandem forget, or Remove in the Tandem Listener's menu), and this listener stopped. Do not start it again on this PC: it holds no secret for {client} any more. Tell the operator."
+    );
+    EXIT_UNAUTHORIZED
 }
 
 /// A wait or listen started after the Tandem Listener was quit, before one
@@ -964,6 +1018,9 @@ async fn session(
                     }
                     if tray.is_some() && code == host::CLOSE_QUITTING {
                         return Outcome::Quit;
+                    }
+                    if tray.is_some() && code == host::CLOSE_FORGOTTEN {
+                        return Outcome::Forgotten;
                     }
                     return Outcome::Dropped(if reason.is_empty() { format!("code {code}") } else { reason });
                 }

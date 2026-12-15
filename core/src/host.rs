@@ -31,7 +31,8 @@
 //!       own "ack" and "done" frames, which go on to the relay. The newest
 //!       wait for a Claude wins: an older one is closed with code 4001.
 //!   /control?token=T   {"cmd":"start"|"stop","claude":X} (all Claudes
-//!       without "claude"), {"cmd":"toggle"} and {"cmd":"state"}. Each is
+//!       without "claude"), {"cmd":"forget","claude":X} (take X off this PC:
+//!       its secret here is deleted), {"cmd":"toggle"} and {"cmd":"state"}. Each is
 //!       answered, and every later change pushed, as {"type":"state",...}.
 //!       Its "sessions" says which chat session waits, or last waited, for
 //!       each Claude, which `tandem idle` uses to tell which Claude it is.
@@ -68,6 +69,9 @@ pub const CLOSE_TAKEN_OVER: u16 = net::CLOSE_REPLACED;
 /// Tandem keeps running on the PC. A Tandem Listener that dies without
 /// quitting sends nothing, and its waits wait for it to come back.
 pub const CLOSE_QUITTING: u16 = 4005;
+/// This Claude was removed from this PC (`tandem forget`, or Remove in the
+/// tray menu): its secret here is gone, so a wait for it ends.
+pub const CLOSE_FORGOTTEN: u16 = 4006;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PING_EVERY: Duration = Duration::from_secs(25);
@@ -148,7 +152,7 @@ impl ClaudeView {
             ),
             Link::Listening => "listening, chat not waiting".into(),
             Link::Unreachable(_) => "relay not reachable, retrying".into(),
-            Link::Refused => "refused: secret not enrolled".into(),
+            Link::Refused => "refused: the relay does not know this PC's secret for it".into(),
             Link::Replaced => "stopped: another listener took over".into(),
             Link::Failed(why) => format!("cannot listen: {why}"),
         }
@@ -462,6 +466,24 @@ impl Host {
         }
         drop(st);
         self.bump();
+    }
+
+    /// Take a Claude off this PC (its menu's Remove, or `tandem forget`):
+    /// delete its secret here and stop listening for it, for a Claude that
+    /// moved to another PC and whose old secret here the relay refuses. A
+    /// chat still waiting for it here is told it was removed.
+    pub fn forget(&self, name: &str) -> Result<secret::Forgot> {
+        let forgot = secret::forget(name)?;
+        let mut st = self.lock();
+        if let Some(mut slot) = st.claudes.remove(name) {
+            if let Some(wait) = slot.wait.take() {
+                let _ = wait.tx.send(Out::Close(CLOSE_FORGOTTEN, "this Claude was removed from this PC"));
+            }
+            slot.halt(Link::Stopped);
+        }
+        drop(st);
+        self.bump();
+        Ok(forgot)
     }
 
     /// What a click on the tray icon does: stop everything when anything is
@@ -1020,6 +1042,11 @@ impl Host {
                             Some("start") => self.start(claude),
                             Some("stop") => self.stop(claude),
                             Some("toggle") => self.toggle(),
+                            Some("forget") => {
+                                if let Some(name) = claude {
+                                    let _ = self.forget(name);
+                                }
+                            }
                             _ => {}
                         }
                         if net::send_json(&mut socket, &self.state_json()).await.is_err() {

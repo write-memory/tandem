@@ -4,7 +4,8 @@
 //! through it with `tandem wait`.
 //!
 //! Click the icon to stop listening, and again to start. Right-click it to
-//! start or stop each Claude on its own, and to quit. Quit also ends every
+//! start or stop each Claude on its own, to remove one the relay refuses
+//! (left over from a Claude that moved to another PC), and to quit. Quit also ends every
 //! chat's `tandem wait` on this PC (exit code 9). Tandem Console starts it
 //! when the console opens, and it keeps running after the console closes.
 //! Starting it while it already runs makes the running one listen for every
@@ -16,7 +17,7 @@ mod paint;
 
 use paint::Dot;
 use std::sync::Mutex;
-use tandem_core::host::{self, ClaudeView, Host};
+use tandem_core::host::{self, ClaudeView, Host, Link};
 use tao::event::{Event, StartCause};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -80,6 +81,10 @@ fn shown(views: &[ClaudeView], note: Option<&str>) -> Shown {
             menu.push(info(format!("{}: {}", v.name, v.words())));
             let verb = if v.on { "Stop" } else { "Start" };
             menu.push((format!("one:{}", v.name), format!("{verb} {}", v.name), true));
+            if v.link == Link::Refused {
+                // Left over from a Claude that moved to another PC: offer to take it off this one.
+                menu.push((format!("forget:{}", v.name), format!("Remove {} from this PC (deletes its secret here)", v.name), true));
+            }
         }
         let any_on = views.iter().any(|v| v.on);
         menu.push(("all".into(), if any_on { "Stop all" } else { "Start all" }.into(), true));
@@ -237,7 +242,11 @@ fn main() {
                 }
                 ("all", Some(host)) => host.toggle(),
                 (id, Some(host)) => {
-                    if let Some(name) = id.strip_prefix("one:") {
+                    if let Some(name) = id.strip_prefix("forget:") {
+                        // Should the store refuse, the Claude and its Remove line stay,
+                        // and `tandem forget --as <name>` says why.
+                        let _ = host.forget(name);
+                    } else if let Some(name) = id.strip_prefix("one:") {
                         if host.view().iter().any(|v| v.name == name && v.on) {
                             host.stop(Some(name));
                         } else {
@@ -269,7 +278,6 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tandem_core::host::Link;
 
     fn view(name: &str, on: bool, link: Link, chat: bool) -> ClaudeView {
         ClaudeView { name: name.into(), on, link, chat, session: None, held: 0 }
@@ -288,6 +296,18 @@ mod tests {
         );
         assert_eq!(s.menu[2].0, "one:claude-a");
         assert!(!s.menu[1].2, "a state line cannot be clicked");
+    }
+
+    #[test]
+    fn a_refused_claude_can_be_removed_from_this_pc() {
+        let s = shown(&[view("claude-a", true, Link::Listening, true), view("claude-b", false, Link::Refused, false)], None);
+        assert_eq!(s.dots, [Dot::Waiting, Dot::Trouble]);
+        assert!(s.tooltip.chars().count() < TOOLTIP_MAX, "the whole tooltip shows: {:?}", s.tooltip);
+        assert!(s.tooltip.ends_with("\nclaude-b: refused: the relay does not know this PC's secret for it"));
+        let i = s.menu.iter().position(|l| l.0 == "forget:claude-b").expect("a Remove line");
+        assert_eq!(s.menu[i].1, "Remove claude-b from this PC (deletes its secret here)");
+        assert_eq!(s.menu[i - 1].0, "one:claude-b", "it follows that Claude's Start");
+        assert!(!s.menu.iter().any(|l| l.0 == "forget:claude-a"), "only a refused Claude can be removed from the menu");
     }
 
     #[test]
