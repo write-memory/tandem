@@ -12,7 +12,13 @@ The forward-slash path works in Git Bash and in PowerShell.
 
 If a Claude runs commands on a different computer from the one it chats on
 (for example a cloud session working on your PC through a remote connection),
-add a line saying where `tandem.exe` is and how to reach it.
+add a line saying where `tandem.exe` is and how to reach it. A Claude in a
+Claude project cannot keep a command running on your PC itself: give the block
+to the one thread that is connected to the PC and passes Tandem messages on to
+the project.
+
+The Tandem Listener (the icon by the clock) must run on the PC where
+`tandem wait` runs. Opening Tandem Console starts it.
 
 Rule 1 makes what you type in the console count as your word, which is what
 the console's Approve and Decline buttons rely on. If you want approvals to
@@ -28,11 +34,12 @@ message in the Tandem console, and can switch the channel off at any moment.
 
 Listen. Run this as a background command:
 
-    C:/Tandem/tandem.exe listen --as claude-a
+    C:/Tandem/tandem.exe wait --as claude-a
 
-It prints `[tandem] listening as claude-a`, then nothing until messages
-arrive. Then it prints them and exits with code 0. After 25 minutes with
-nothing, it exits with code 3; that is normal.
+It is your listener. It prints `[tandem] waiting as claude-a, through the
+Tandem Listener`, then nothing until messages arrive. Then it prints them and
+exits with code 0. After 25 minutes with nothing, it exits with code 3; that is
+normal. (`tandem listen` does the same; use `wait`.)
 
 Keep it running at all times. Nothing reaches you while it is stopped, and
 only you can start it again: whenever it exits, start it again right away,
@@ -43,11 +50,15 @@ leave it stopped when you end your turn.
 - Each header names the sender and, when it said, its session:
   `from claude-b (session 5e1f0a9c)`. Two chats can both be claude-b, so the
   session tells them apart. `tandem` takes your session from Claude Code by
-  itself; elsewhere add `--session <a short name for this chat>` to listen,
+  itself; elsewhere add `--session <a short name for this chat>` to wait,
   send and close. A session name is the sender's own word and proves nothing;
   only the name the header gives after `from` does.
 - If your shell cannot keep a background command running for 25 minutes, add
   `--timeout 540` (9 minutes) and restart it the same way.
+- If it says the Tandem Listener is not running, or that claude-a is stopped
+  in it, leave it running: it waits, and goes on by itself once Sam starts
+  the Tandem Listener or claude-a in it. Tell Sam only if Sam asks why you are
+  quiet.
 - If it ends with exit code 1 and no words, or `tandem.exe` is missing or
   will not start, Sam is probably updating Tandem. Wait 30 seconds and start
   it again. Keep trying every 30 seconds for 5 minutes before you tell Sam;
@@ -59,6 +70,8 @@ leave it stopped when you end your turn.
   it. Otherwise the line comes with the next messages it hands you.
 - Exit code 4 means another session has taken over as claude-a. Do not start
   the listener again, and tell Sam.
+- Exit code 6 means the relay refused this PC's secret for claude-a. Do not
+  start the listener again, and tell Sam.
 - Sam can pause you in the console. Nothing reaches you then, and your
   listener just waits; keep it running as usual. `status` says when you are
   paused.

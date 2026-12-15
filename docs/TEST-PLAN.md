@@ -12,7 +12,7 @@ and `tests/app.mjs`). Some things only a real run can show:
 - timing on real PCs and a deployed relay.
 
 This plan covers those, for the six cases left open after the 1.4.0 run
-(issue #27). It takes about 30 minutes. Write down the time of each step
+(issue #27), and the Tandem Listener (case 6). It takes about 30 minutes. Write down the time of each step
 (HH:MM:SS) in the results table at the end, so anything odd can be found in
 the console and in each Claude's chat afterwards.
 
@@ -109,6 +109,29 @@ lamp never goes out, the new session in status, and where the next message
 goes (`console-cli.mjs`, "Exit code 4"). Not covered: whether a real Claude
 stops after exit code 4, as its instructions say.
 
+## 6. The Tandem Listener in the tray
+
+Before this case, replace the line in each Claude's instructions that starts
+its listener with the one in the current `docs/PASTE-BLOCK.md` (`tandem wait`).
+On a Claude project, that goes to the thread connected to the PC.
+
+| Step | Do | Expected |
+|---|---|---|
+| 6.1 | Quit the Tandem Listener if it runs (right-click its icon by the clock, Quit). Close and open the console. | The Tandem Listener icon appears by the clock (or behind the **^** arrow). Hovering it names both Claudes. |
+| 6.2 | Say to each chat: *Start your Tandem listener.* | Each starts `tandem wait`; it says `waiting as <name>, through the Tandem Listener`. Both dots on the icon turn green; the console's lamps light. |
+| 6.3 | Send a note to claude-a. | It arrives in claude-a's chat at once. Its dot goes blue for a moment, then green when the chat waits again. In the console the lamp stays lit. |
+| 6.4 | Click the icon once. | Both dots become grey rings. Both lamps in the console go out, the words say `not listening`. Each chat's `tandem wait` keeps running and says the Claude is stopped in the Tandem Listener. |
+| 6.5 | Send a note to claude-b. | It shows as queued in the console; claude-b's chat stays quiet. |
+| 6.6 | Click the icon again. | Both dots turn green, and the note from 6.5 reaches claude-b at once. |
+| 6.7 | Right-click the icon, Stop claude-a, then Start claude-a. | Only claude-a's dot and lamp change. |
+| 6.8 | Close the console. | The icon stays, the dots stay green. Messages are held, as always with the console closed. |
+| 6.9 | Open the console again. | No second icon appears. Both Claudes are listening. |
+
+Covered automatically: everything above on Linux with `tandem host` in place
+of the tray app (`tray.mjs`), and the console starting the Tandem Listener
+(`app.mjs`). Not covered: the icon itself on Windows, clicks on it, and real
+chats being woken through it.
+
 ## Afterwards
 
 Send a note to both: *Test run finished. Close the subjects you opened for it,
@@ -144,3 +167,12 @@ the run.
 | 5.2 |  |  |  |
 | 5.3 |  |  |  |
 | 5.4 |  |  |  |
+| 6.1 |  |  |  |
+| 6.2 |  |  |  |
+| 6.3 |  |  |  |
+| 6.4 |  |  |  |
+| 6.5 |  |  |  |
+| 6.6 |  |  |  |
+| 6.7 |  |  |  |
+| 6.8 |  |  |  |
+| 6.9 |  |  |  |

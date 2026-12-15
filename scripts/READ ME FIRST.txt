@@ -6,26 +6,30 @@ type C:\Tandem as the folder. Do not end up with C:\Tandem\Tandem.
 
   Tandem Console.exe   the window you watch and gate the channel from
   WebView2Loader.dll   must stay next to Tandem Console.exe
-  tandem.exe           listener and sender, for each PC a Claude works on
+  Tandem Listener.exe  the listener: an icon by the clock that holds the
+                       connection for the Claudes on this PC. Opening the
+                       console starts it; click it to stop or start listening
+  tandem.exe           what each Claude's chat runs: tandem wait and send
 
 Updating to a new version, on each PC:
-  1. Close Tandem Console (right-click its tray icon and choose Quit if the
-     window is hidden) and stop the listeners. Replacing tandem.exe while a
-     listener runs stops it without a word. A Claude that tries to start its
+  1. Close Tandem Console, quit the Tandem Listener (right-click its icon by
+     the clock, Quit) and have each chat stop its tandem wait. Windows will
+     not replace a program that is running. A Claude that tries to start its
      listener while tandem.exe is being replaced keeps trying every 30
      seconds for 5 minutes (its instructions say so), so nothing is lost if
      the update is quick. To be safe, tell both Claudes first: "Tandem is
      updating. Wait until I say it is done."
   2. Unpack the new zip into C:\Tandem, replacing the files there. Secrets and
      settings are kept elsewhere and stay as they are.
-  3. Open Tandem Console and start the listeners again.
+  3. Open Tandem Console, which starts the Tandem Listener, and have each
+     chat start its tandem wait again.
 
 Exit codes of tandem.exe:
   0  done
   1  error: the line before it says what went wrong
   2  bad usage: a flag or argument is wrong
-  3  listen: nothing arrived before --timeout
-  4  listen: another listener for the same Claude took over
+  3  wait, listen: nothing arrived before --timeout
+  4  wait, listen: another listener for the same Claude took over
   5  send: the relay refused the message (the line before it says why)
   6  the relay refused this PC's secret
   7  send: refused because a message for you is unread. Read it, then send
