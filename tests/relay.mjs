@@ -1064,15 +1064,15 @@ await group("J. a Claude says it is writing", (() => {
 		return answer;
 	};
 	return [
-		["the console sees writing from the Claude's own word only, and it ends on send, on stop, or in a minute", async () => {
+		["the console sees writing from the Claude's own word only, and it ends on send, on stop, or in 30 seconds", async () => {
 			const con = await Client.connect("console", "");
 			const hello = await con.next("hello");
 			eq(hello.presence["claude-a"].writing_until, null, "nobody is writing at first");
-			eq(hello.limits.dots_s, 60, "the console is told how long dots last");
+			eq(hello.limits.dots_s, 30, "the console is told how long dots last");
 			const on = await writing("claude-a");
-			eq(on.seconds, 60, "it lasts a minute");
+			eq(on.seconds, 30, "it lasts 30 seconds");
 			eq(on.minutes, 1, "and says so in whole minutes to an older tandem");
-			assert(Math.abs(on.until - on.now - 60_000) < 50, "until is a minute from now");
+			assert(Math.abs(on.until - on.now - 30_000) < 50, "until is 30 seconds from now");
 			let st = await con.next("busy");
 			eq(st.presence["claude-a"].writing_until, on.until, "the console is told");
 			const since = st.presence["claude-a"].writing_since;
@@ -1114,7 +1114,7 @@ await group("J. a Claude says it is writing", (() => {
 					if (st.presence["claude-b"].writing_kind === "working") return st.presence["claude-b"];
 				}
 			})();
-			assert(Math.abs(working.writing_until - working.writing_since - 60_000) < 50, "for a minute at most");
+			assert(Math.abs(working.writing_until - working.writing_since - 30_000) < 50, "for 30 seconds at most");
 			const off = await writing("claude-b", true);
 			eq(off.until, null, "tandem idle ends it");
 			con.send({ type: "say", to: "claude-b", text: "J2 and this" });
@@ -1369,7 +1369,7 @@ await group("K. close notices", (() => {
 })(), { only: ONLY });
 
 {
-	// Dots that run out after 1.5 s instead of a minute (TANDEM_DOTS_S).
+	// Dots that run out after 1.5 s instead of 30 (TANDEM_DOTS_S).
 	await group("K. dots that run out", (() => {
 		return [
 			["dots that run out count as cleared when they ran out, for writing and for working", async () => {

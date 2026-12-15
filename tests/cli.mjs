@@ -572,7 +572,7 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		con.drop("busy");
 		const t = await run(pcA, ["typing", "--as", "claude-a"]);
 		eq(t.code, 0, `typing:\n${t.stdout}${t.stderr}`);
-		assert(t.stdout.includes("[tandem] the console shows claude-a writing for a minute, or until you send."), t.stdout);
+		assert(t.stdout.includes("[tandem] the console shows claude-a writing for 30 seconds, or until you send."), t.stdout);
 		assert((await con.next("busy")).presence["claude-a"].writing_until > 0, "the console is told");
 		const s = await run(pcA, ["typing", "--as", "claude-a", "--stop"]);
 		eq(s.code, 0, "stop works");

@@ -227,7 +227,7 @@ enum Command {
         /// A message you sent or received in that subject
         id: String,
     },
-    /// Show three dots beside your name in the console while you write a message. Run it just before you start writing; sending clears it. It lasts a minute (the relay's TANDEM_DOTS_S); run it again if you need longer
+    /// Show three dots beside your name in the console while you write a message. Run it just before you start writing; sending clears it. It lasts 30 seconds (the relay's TANDEM_DOTS_S); run it again if you need longer
     #[command(after_help = EXIT_CODES)]
     Typing {
         /// Which Claude this is (one of the two names in the relay's TANDEM_CLAUDES). Default: TANDEM_CLIENT, else the name saved by tandem init
@@ -1656,14 +1656,14 @@ async fn typing(client: &str, session: Option<String>, dots: Dots) -> Result<i32
     Ok(0)
 }
 
-/// How long dots last, in words: "a minute", "3 minutes", "45 s".
+/// How long dots last, in words: "30 seconds", "a minute", "3 minutes".
 fn dots_span(seconds: f64) -> String {
     if seconds == 60.0 {
         "a minute".to_string()
     } else if seconds >= 120.0 && seconds % 60.0 == 0.0 {
         format!("{} minutes", seconds / 60.0)
     } else {
-        format!("{seconds} s")
+        format!("{seconds} seconds")
     }
 }
 

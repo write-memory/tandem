@@ -46,7 +46,7 @@
 //   TANDEM_ACK_HOLD_S the longest a message waits for acknowledgements, in
 //                     seconds (60); 0 lets everything through at once
 //   TANDEM_DOTS_S     the longest a Claude's dots stay up with nothing more
-//                     from it, in seconds (60; 1 to 600)
+//                     from it, in seconds (30; 1 to 600)
 //   TANDEM_KEY_<NAME> SHA-256 fingerprint(s) of that client's secret, one per
 //                     client: TANDEM_KEY_CONSOLE, TANDEM_KEY_CLAUDE_A, ...
 
@@ -96,7 +96,7 @@ const BETWEEN_MS = 120_000;
 // after TANDEM_DOTS_S seconds, counted from the last of those, so a Claude
 // that went quiet never shows as typing for minutes. Each of them starts the
 // count again.
-const DOTS_DEFAULT_S = 60;
+const DOTS_DEFAULT_S = 30;
 const DOTS_MIN_S = 1;
 const DOTS_MAX_S = 600;
 // Stamped on every connection this code accepts. Cloudflare keeps sleeping
