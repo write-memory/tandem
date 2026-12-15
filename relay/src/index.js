@@ -277,7 +277,9 @@ export class TandemRoom extends DurableObject {
 					idle_at INTEGER
 				)
 			`);
-			// tell: 1 while the other Claude has not been told of a tandem close.
+			// tell: set while the other Claude has not confirmed hearing of a tandem
+			// close. 2 when the close ended a question between the two Claudes, so it
+			// goes on its own at once; 1 when it waits to go with the next message.
 			const closedColumns = this.sql.exec("PRAGMA table_info(closed)").toArray().map((c) => c.name);
 			if (!closedColumns.includes("tell")) this.sql.exec("ALTER TABLE closed ADD COLUMN tell INTEGER");
 			const listenerColumns = this.sql.exec("PRAGMA table_info(listeners)").toArray().map((c) => c.name);
@@ -962,17 +964,26 @@ export class TandemRoom extends DurableObject {
 			)
 			.toArray()
 			.filter((row) => !already.has(row.id));
-		if (!ready.length) return;
+		// Subjects the other Claude ended with tandem close that this listener
+		// has not confirmed hearing of. They are marked told only when it
+		// acknowledges them, so a dropped connection cannot lose one. A close that
+		// ended a question between the two goes on its own once the switch is on;
+		// the rest wait to go with a message, so nobody is woken for nothing.
+		const peer = this.peerOf(recipient);
+		const told = new Set(att.told || []);
+		const closes = this.sql
+			.exec("SELECT thread, at, tell FROM closed WHERE by = ? AND tell IN (1, 2) ORDER BY at", peer)
+			.toArray()
+			.filter((c) => !told.has(c.thread));
+		const alone = gate.open && closes.some((c) => c.tell === 2);
+		if (!ready.length && !alone) return;
 		// A frame may hold at most 1 MiB, so a message with an image goes alone,
 		// and the rest follow once it is acknowledged.
 		const firstImage = ready.findIndex((row) => row.image);
 		const batch = firstImage === -1 ? ready : firstImage === 0 ? ready.slice(0, 1) : ready.slice(0, firstImage);
 		att.inflight = [...already, ...batch.map((row) => row.id)];
+		att.told = [...told, ...closes.map((c) => c.thread)];
 		ws.serializeAttachment(att);
-		// Subjects the other Claude ended with tandem close since this one last heard.
-		const peer = this.peerOf(recipient);
-		const closes = this.sql.exec("SELECT thread, at FROM closed WHERE by = ? AND tell = 1 ORDER BY at", peer).toArray();
-		if (closes.length) this.sql.exec("UPDATE closed SET tell = 0 WHERE by = ? AND tell = 1", peer);
 		const closedByPeer = closes.map((c) => ({ thread: this.publicOf(c.thread), subject: this.row(c.thread)?.subject ?? null, by: peer, at: c.at }));
 		this.send(ws, { type: "deliver", operator: this.operatorName, messages: batch.map((row) => this.wireFor(row)), closed_by_peer: closedByPeer });
 	}
@@ -1226,10 +1237,26 @@ export class TandemRoom extends DurableObject {
 		const visible = row && (row.sender === att.client || (row.recipient === att.client && row.state === "delivered"));
 		if (!visible) return this.send(ws, { type: "refused", reason: "not_found", id });
 		const thread = row.thread || row.id;
+		const peer = this.peerOf(att.client);
+		// Read before the close, since nothing in a closed subject counts as open.
+		const urgent = this.questionBetween(thread, att.client, peer);
 		const fresh = this.close(thread, att.client);
-		if (fresh) this.sql.exec("UPDATE closed SET tell = 1 WHERE thread = ?", thread);
+		if (fresh) this.sql.exec("UPDATE closed SET tell = ? WHERE thread = ?", urgent ? 2 : 1, thread);
 		this.tellConsole({ type: "notice", kind: "closed", client: att.client, id: row.id, at: Date.now() });
-		this.send(ws, { type: "closed", id: publicId(row), thread: this.publicOf(thread), already: !fresh });
+		this.send(ws, { type: "closed", id: publicId(row), thread: this.publicOf(thread), already: !fresh, peer, tell: urgent ? "now" : "next" });
+		if (fresh && urgent) this.flush(peer);
+	}
+
+	/**
+	 * Whether a subject holds a question still open between the two Claudes:
+	 * one `peer` waits to have answered by `closer`, or one `peer` has read and
+	 * owes `closer` an answer to. Closing it changes what `peer` should do, so
+	 * it is told at once rather than with its next message.
+	 */
+	questionBetween(thread, closer, peer) {
+		const open = this.openFor(peer);
+		const key = this.publicOf(thread);
+		return open.on_you.some((m) => m.thread === key && m.from === closer) || open.on_them.some((m) => m.thread === key && m.to === closer);
 	}
 
 	claudeAck(ws, att, msg) {
@@ -1251,6 +1278,12 @@ export class TandemRoom extends DurableObject {
 		att.inflight = rest;
 		// Taken by this listener, and read by its Claude only once the listener exits.
 		att.taken = (att.taken || 0) + done.length;
+		// Closes it printed: the other Claude's tandem close is told, never again.
+		const heard = new Set(Array.isArray(msg.closes) ? msg.closes.slice(0, 200) : []);
+		const told = att.told || [];
+		const confirmed = told.filter((thread) => heard.has(this.publicOf(thread)));
+		att.told = told.filter((thread) => !confirmed.includes(thread));
+		for (const thread of confirmed) this.sql.exec("UPDATE closed SET tell = 0 WHERE thread = ?", thread);
 		ws.serializeAttachment(att);
 		for (const id of done) this.settled(this.row(id));
 		for (const id of done) this.tellConsole({ type: "update", message: this.wire(this.row(id)) });

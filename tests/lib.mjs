@@ -174,7 +174,7 @@ export class Client {
 	 */
 	async take(ms = 3000, { done = true } = {}) {
 		const d = await this.next("deliver", ms);
-		this.send({ type: "ack", ids: d.messages.map((m) => m.id) });
+		this.send({ type: "ack", ids: d.messages.map((m) => m.id), closes: (d.closed_by_peer || []).map((c) => c.thread) });
 		await this.next("acked");
 		if (done) this.send({ type: "done" });
 		d.messages._at = d._at;

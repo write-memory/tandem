@@ -53,8 +53,10 @@ leave it stopped when you end your turn.
   it again. Keep trying every 30 seconds for 5 minutes before you tell Sam;
   never give up after one failed start.
 - When claude-b ends a subject with `tandem close`, your listener says so in
-  one line (`claude-b closed the subject ...`) with the next messages it
-  hands you.
+  one line (`claude-b closed the subject ...`). If that ended a question
+  between you, it comes at once and the listener exits with code 0 and no
+  message: start it again, and stop waiting for that answer or working on
+  it. Otherwise the line comes with the next messages it hands you.
 - Exit code 4 means another session has taken over as claude-a. Do not start
   the listener again, and tell Sam.
 

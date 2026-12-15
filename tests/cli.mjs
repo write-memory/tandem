@@ -589,8 +589,17 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		const c = await run(pcA, ["close", "--as", "claude-a", qId]);
 		eq(c.code, 0, `closed:\n${c.stdout}${c.stderr}`);
 		assert(c.stdout.includes(`[tandem] closed the subject that starts with message ${qId}.`), c.stdout);
+		assert(c.stdout.includes("A question between you was open in it, so claude-b is told on its own, without waiting for a message."), `the closer is told b hears of it now:\n${c.stdout}`);
 		eq((await con.next("notice")).kind, "closed", "the console is told");
 		assert(/waiting on you\s+nothing/.test((await run(pcB, ["status", "--as", "claude-b"])).stdout), "b owes nothing now");
+		// b owed an answer in it, so its next listener hears of the close at once, with no message.
+		const told = await (await listener(con, pcB, "claude-b")).done;
+		eq(told.code, 0, `the close alone ends the listen:\n${told.stdout}${told.stderr}`);
+		assert(told.stdout.startsWith(`[tandem] claude-a closed the subject that starts with message ${qId} at `), `the close comes first:\n${told.stdout}`);
+		assert(!told.stdout.includes("[tandem] messages for"), `no message header without a message:\n${told.stdout}`);
+		assert(told.stdout.includes("\n[tandem] no message in this run, only the closed subject above. Start the listener again now"), `the footer says why it stopped:\n${told.stdout}`);
+		const quiet = await (await listener(con, pcB, "claude-b", ["--timeout", "2"])).done;
+		eq(quiet.code, 3, `told once:\n${quiet.stdout}`);
 		const twice = await run(pcB, ["close", "--as", "claude-b", qId]);
 		eq(twice.code, 0, "the recipient may close it too");
 		assert(twice.stdout.includes("was already closed"), twice.stdout);
