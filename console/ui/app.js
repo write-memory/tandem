@@ -116,11 +116,9 @@
 			case "hello":
 				return onHello(m);
 			case "state":
-				// Say why whenever the switch goes off, so it never just happens.
-				if (state.gate.open && !m.gate.open) {
-					const at = clock.format(new Date());
-					switchNote(state.turnedOff ? `You turned the switch off at ${at}.` : `The relay turned the switch off at ${at}.`);
-				}
+				// Say why whenever the switch goes off by itself, so it never just
+				// happens. Turning it off by hand needs no line: you saw it.
+				if (state.gate.open && !m.gate.open && !state.turnedOff) switchNote(`The relay turned the switch off at ${clock.format(new Date())}.`);
 				state.turnedOff = false;
 				state.gate = m.gate;
 				state.wantPaused = new Set(m.gate.paused || []);
@@ -263,7 +261,8 @@
 		// fresh never gets here with droppedOpenAt set, so it always starts off.
 		if (state.droppedOpenAt) {
 			const now = Date.now();
-			const away = now - state.droppedOpenAt;
+			const at = state.droppedOpenAt;
+			const away = now - at;
 			state.droppedOpenAt = 0;
 			clearTimeout(state.dropTimer);
 			if (state.lastDrop) state.lastDrop.back = now;
@@ -273,8 +272,12 @@
 				// the relay lamp at the top right says when it happened.
 				if (!m.gate.open) send({ type: "gate", open: true });
 			} else {
-				switchNote(`Reconnected at ${clock.format(new Date(now))}, ${minutes(away)} later. The switch stays off because the connection was down for more than a minute. Turn it on when you are ready.`);
+				// A long drop keeps the one line it already has, now with how long it lasted.
+				const text = `The switch went off at ${clock.format(new Date(at))} because the connection to the relay dropped for ${minutes(away)}. It stays off; turn it on when you are ready.`;
+				if (state.dropNote) rewriteNote(state.dropNote, text);
+				else switchNote(text);
 			}
+			state.dropNote = null;
 		}
 	}
 
@@ -283,15 +286,20 @@
 	const seconds = (ms) => `${Math.max(1, Math.round(ms / 1000))} s`;
 	const minutes = (ms) => (ms < 120_000 ? `${seconds(ms)}` : `${Math.round(ms / 60_000)} min`);
 
-	/** A line about the switch that stays in the log, even through reconnects. */
-	function switchNote(text) {
-		const n = { at: Date.now(), text };
+	/**
+	 * A line about the switch or a listener that stays in the log, even
+	 * through reconnects. These are amber: each one wants something from you.
+	 * The details go in its tooltip, so the line itself stays short.
+	 */
+	function switchNote(text, title = "") {
+		const n = { at: Date.now(), text, title, el: null };
 		state.switchNotes.push(n);
 		if (state.switchNotes.length > 50) state.switchNotes.shift();
 		const stick = nearEnd();
 		placeNote(n);
 		ui.empty.hidden = true;
 		if (stick) scrollToEnd();
+		return n;
 	}
 
 	/** Put a switch line among the messages by its time. */
@@ -299,9 +307,17 @@
 		const note = document.createElement("p");
 		note.className = "note switch-note";
 		note.textContent = n.text;
+		note.title = n.title || "";
+		n.el = note;
 		const later = [...ui.log.querySelectorAll(".msg")].find((row) => (state.messages.get(row.dataset.id)?.at ?? 0) + state.skew > n.at);
 		if (later) ui.log.insertBefore(note, later);
 		else ui.log.append(note);
+	}
+
+	/** Change what a switch line says, in its place, instead of adding another. */
+	function rewriteNote(n, text) {
+		n.text = text;
+		if (n.el) n.el.textContent = text;
 	}
 
 	function onUpdate(message) {
@@ -317,27 +333,76 @@
 		}
 	}
 
+	/**
+	 * What a Claude did that is not a message: a send the relay refused, or a
+	 * subject it closed. Amber when it may want something from you (the cap
+	 * is reached, or its messages are piling up), grey when it is only for the
+	 * record: the Claude was told, and nothing waits on you.
+	 */
 	function onNotice(m) {
-		const who = person(m.client);
-		const at = clock.format(new Date(m.at));
-		let text = `${who} tried to send at ${at} and was refused.`;
-		if (m.reason === "rate") text = `${who} reached the cap of ${m.limit} a minute at ${at}. That message was refused.`;
-		if (m.reason === "backlog") text = `${who} already has ${m.max} messages waiting. Another one was refused at ${at}.`;
-		if (m.reason === "too_long") text = `${who} sent a message longer than ${m.max} characters at ${at}. It was refused.`;
-		if (m.reason === "already_replied") text = `${who} tried to answer the same message twice at ${at}. The second reply was refused.`;
-		if (m.kind === "closed") {
-			const closed = state.messages.get(m.id);
-			text = closed ? `${who} closed the subject of the ${clock.format(new Date(closed.at))} message at ${at}.` : `${who} closed a subject at ${at}.`;
-		}
 		// Slips in how the command was typed, and a send that crossed a newer
 		// message for it (it reads that first, then sends again). The Claude is
 		// told; nothing for you to do.
 		if (["unread", "empty", "not_found", "bad_recipient", "ask_needs_operator", "close_needs_reply", "close_and_reply_wanted"].includes(m.reason)) return;
+		// Closing a subject that was already closed changes nothing.
+		if (m.kind === "closed" && m.already) return;
+		const kind = m.kind === "closed" ? "closed" : m.reason || "refused";
+		const item = { at: m.at, closed: kind === "closed" ? state.messages.get(m.id) : null };
+		const key = `${kind} ${m.client} ${m.limit ?? m.max ?? ""}`;
+		logLine(key, !["rate", "backlog"].includes(kind), item, (items) => noticeText(m, kind, items));
+	}
+
+	/** A notice's words. Several of the same kind in a row are counted in one line. */
+	function noticeText(m, kind, items) {
+		const who = person(m.client);
+		const n = items.length;
+		const first = clock.format(new Date(items[0].at));
+		const last = clock.format(new Date(items[n - 1].at));
+		const span = first === last ? `at ${first}` : `from ${first} to ${last}`;
+		if (kind === "closed") {
+			const one = items[0].closed;
+			if (n === 1) return { text: `${who} closed ${subjectWords(one)} at ${first}.`, title: `${one ? `Subject ${subjectId(one)}. ` : ""}Nothing in it waits for an answer any more.` };
+			return {
+				text: `${who} closed ${n} subjects ${span}.`,
+				title: items.map((i) => `${i.closed ? `${i.closed.subject ? `"${i.closed.subject}"` : `The ${clock.format(new Date(i.closed.at))} message's subject`} (${subjectId(i.closed)})` : "A subject no longer in the list"}, closed at ${clock.format(new Date(i.at))}`).join("\n"),
+			};
+		}
+		if (kind === "rate") return { text: `${who} reached the cap of ${m.limit} a minute at ${first}. ${n === 1 ? "That message was" : `${n} messages were`} refused${n === 1 ? "" : `, the last at ${last}`}.` };
+		if (kind === "backlog") return { text: `${who} already has ${m.max} messages waiting. ${n === 1 ? "Another one was" : `${n} more were`} refused ${span}.` };
+		if (kind === "too_long") return { text: n === 1 ? `${who} sent a message longer than ${m.max} characters at ${first}. It was refused.` : `${who} sent ${n} messages longer than ${m.max} characters ${span}. They were refused.` };
+		if (kind === "already_replied") return { text: n === 1 ? `${who} tried to answer the same message twice at ${first}. The second reply was refused.` : `${who} tried ${n} times to answer a message it had already answered, ${span}. Those replies were refused.` };
+		return { text: n === 1 ? `${who} tried to send at ${first} and was refused.` : `${who} tried to send ${n} times ${span} and was refused each time.` };
+	}
+
+	/** A closed subject by its name, or by the time of the message it was closed by. */
+	function subjectWords(m) {
+		if (!m) return "a subject";
+		return m.subject ? `the subject "${m.subject}"` : `the subject of the ${clock.format(new Date(m.at))} message`;
+	}
+
+	/**
+	 * A line in the log from the console itself. The same line again within a
+	 * minute, with nothing else in between, joins the one before it instead of
+	 * adding another: nine closes in a row are one line that counts them.
+	 */
+	const JOIN_MS = 60_000;
+	const joined = new WeakMap(); // line -> { key, items }
+	function logLine(key, quiet, item, render) {
 		const stick = nearEnd();
-		const note = document.createElement("p");
-		note.className = "note";
-		note.textContent = text;
-		ui.log.append(note);
+		const last = ui.log.lastElementChild;
+		const before = last && joined.get(last);
+		let line = before && before.key === key && item.at - before.items[before.items.length - 1].at <= JOIN_MS ? last : null;
+		if (!line) {
+			line = document.createElement("p");
+			line.className = quiet ? "note quiet" : "note";
+			joined.set(line, { key, items: [] });
+			ui.log.append(line);
+		}
+		const group = joined.get(line);
+		group.items.push(item);
+		const { text, title = "" } = render(group.items);
+		line.textContent = text;
+		line.title = title;
 		ui.empty.hidden = true;
 		if (stick) scrollToEnd();
 	}
@@ -419,10 +484,11 @@
 					// comes back on by itself. Only one that lasts says so in the log.
 					const at = Date.now();
 					state.droppedOpenAt = at;
+					state.dropNote = null;
 					clearTimeout(state.dropTimer);
 					state.dropTimer = setTimeout(() => {
 						if (state.online) return;
-						switchNote(`The switch went off at ${clock.format(new Date(at))} because the connection to the relay dropped, and the console has not reconnected for a minute. It stays off once it reconnects; turn it on when you are ready.`);
+						state.dropNote = switchNote(`The switch went off at ${clock.format(new Date(at))} because the connection to the relay dropped. It stays off when the console reconnects; turn it on when you are ready.`);
 					}, restoreWithinMs());
 				} else {
 					switchNote(`The switch went off at ${clock.format(new Date())} because the console stopped talking to the relay.`);
@@ -635,34 +701,38 @@
 	}
 
 	/**
-	 * Once per message: a message cleared to go has waited this long and its
-	 * Claude is not listening. Said once in the log, so it is not missed.
+	 * A Claude that is not listening, said once in the log so it is not
+	 * missed: once its listener has been stopped this long, or a message
+	 * cleared to go has waited this long for it. One line per stop of its
+	 * listener; more messages waiting on the same stop add no line, since the
+	 * strip at the top counts them. How the listener stopped is in the tooltip.
 	 */
 	const staleAfterMs = () => window.__tandemStaleMs ?? 10 * 60_000;
 	function warnStale() {
 		if (!state.online) return;
 		const now = Date.now();
-		// A Claude whose listener has been stopped this long, said once per stop:
-		// nothing reaches it until its chat starts the listener again.
+		const after = staleAfterMs();
 		for (const claude of [state.names.a, state.names.b]) {
 			const p = state.presence[claude];
-			if (!claude || !p || p.listening || !p.stopped_at) continue;
+			if (!claude || !p || p.listening) continue;
 			if (p.between_until && p.between_until + state.skew > now) continue;
-			const since = p.stopped_at + state.skew;
-			const key = `${claude}@${p.stopped_at}`;
-			if (now - since < staleAfterMs() || state.staleWarned.has(key)) continue;
+			const waited = (m) => now - (m.at + state.skew);
+			const waiting = [...state.messages.values()].filter((m) => m.to === claude && !state.staleWarned.has(m.id) && labelOf(m) === "queued" && waited(m) >= after);
+			const stoppedLong = !!p.stopped_at && now - (p.stopped_at + state.skew) >= after;
+			if (!stoppedLong && !waiting.length) continue;
+			for (const m of waiting) state.staleWarned.add(m.id);
+			const key = `${claude}@${p.stopped_at ?? "never"}`;
+			if (state.staleWarned.has(key)) continue;
 			state.staleWarned.add(key);
-			switchNote(`${claude} has not been listening since ${shortClock.format(new Date(since))}${stopHow(p)}. Nothing reaches it until its chat starts the listener again.`);
-		}
-		for (const m of state.messages.values()) {
-			if (state.staleWarned.has(m.id) || m.to === OPERATOR || labelOf(m) !== "queued") continue;
-			if (now - (m.at + state.skew) < staleAfterMs()) continue;
-			const p = state.presence[m.to];
-			const between = p?.between_until && p.between_until + state.skew > now;
-			if (!p || p.listening || between) continue;
-			state.staleWarned.add(m.id);
-			const last = p.stopped_at ? ` Its listener last ran until ${shortClock.format(new Date(p.stopped_at + state.skew))}${stopHow(p)}.` : "";
-			switchNote(`${person(m.to)} is not listening. The message ${person(m.from)} sent it at ${shortClock.format(new Date(m.at + state.skew))} has waited ${Math.round((now - m.at - state.skew) / 60_000)} min.${last}`);
+			const since = p.stopped_at ? ` since ${shortClock.format(new Date(p.stopped_at + state.skew))}` : "";
+			const oldest = waiting.sort((x, y) => x.at - y.at)[0];
+			const wait = !oldest
+				? ""
+				: waiting.length === 1
+					? ` The message ${person(oldest.from)} sent it at ${shortClock.format(new Date(oldest.at + state.skew))} has waited ${Math.round(waited(oldest) / 60_000)} min.`
+					: ` ${waiting.length} messages for it have waited, the first since ${shortClock.format(new Date(oldest.at + state.skew))}.`;
+			const how = p.stopped_at ? `Its listener stopped at ${clock.format(new Date(p.stopped_at + state.skew))}${stopHow(p)}.` : "";
+			switchNote(`${claude} has not been listening${since}.${wait} Nothing reaches it until its chat starts the listener again.`, how);
 		}
 	}
 
@@ -691,8 +761,52 @@
 			dots.hidden = !p;
 			end.classList.toggle("working", !!p);
 			const since = p ? shortClock.format(new Date(p.writing_since + state.skew)) : "";
-			dots.title = !p ? "" : p.writing_kind === "working" ? `${claude} is working on what it was handed at ${since}.` : `${claude} is writing a message. It said so at ${since}.`;
+			const before = state.online && claude ? dotsHistory(claude) : "";
+			const doing = !p ? "" : p.writing_kind === "working" ? `${claude} is working on what it was handed at ${since}.` : `${claude} is writing a message. It said so at ${since}.`;
+			dots.title = !p ? "" : [doing, before].filter(Boolean).join("\n");
+			// Beside the name too, where the dots were, so it can be read once they have gone.
+			const name = end.querySelector(".name");
+			if (name) name.title = before;
 		}
+	}
+
+	/** What took a Claude's dots away, after "cleared". */
+	function clearedHow(by, kind) {
+		return (
+			{
+				sent: "by a message it sent",
+				idle: "by tandem idle (its turn ended)",
+				typing: "by tandem typing --stop",
+				stop: "by tandem idle or tandem typing --stop",
+				expired:
+					kind === "working"
+						? "when they ran out (it sent nothing and tandem idle did not run in time)"
+						: "when they ran out (it sent nothing in time after tandem typing)",
+			}[by] || ""
+		);
+	}
+
+	/**
+	 * When a Claude's dots were last cleared, and by what; and when it last ran
+	 * tandem idle. Empty with a relay too old to say.
+	 */
+	function lastCleared(claude) {
+		const p = state.presence[claude];
+		if (!p || !("idle_at" in p)) return null;
+		// Dots that ran out since the relay last said anything went when they ran out.
+		if (p.writing_until && p.writing_until + state.skew <= Date.now()) return { at: p.writing_until, by: "expired", kind: p.writing_kind || "writing", idle: p.idle_at };
+		return { at: p.dots_cleared_at, by: p.dots_cleared_by, kind: p.dots_cleared_kind, idle: p.idle_at };
+	}
+
+	function dotsHistory(claude) {
+		const c = lastCleared(claude);
+		if (!c) return "";
+		const at = (ms) => clock.format(new Date(ms + state.skew));
+		const how = clearedHow(c.by, c.kind);
+		const parts = [c.at && how ? `${claude}'s dots were last cleared at ${at(c.at)} ${how}.` : `No record yet of when ${claude}'s dots were last cleared.`];
+		if (c.idle && !(c.by === "idle" && c.idle === c.at)) parts.push(`tandem idle last ran at ${at(c.idle)}.`);
+		else if (!c.idle) parts.push(`The relay has not seen tandem idle from ${claude}.`);
+		return parts.join(" ");
 	}
 
 	/**
@@ -707,7 +821,22 @@
 			const was = state.presence[claude]?.writing_until ? state.presence[claude].writing_kind || "writing" : null;
 			const is = next[claude]?.writing_until ? next[claude].writing_kind || "writing" : null;
 			if (was === is) continue;
-			busyLog.push({ at: now, claude, kind: is ? (is === "working" ? "started working on what it was handed" : "started writing") : "stopped working" });
+			if (is) {
+				busyLog.push({ at: now, claude, kind: is === "working" ? "started working on what it was handed" : "started writing" });
+				continue;
+			}
+			// When the dots went and what took them away, as the relay says.
+			const c = next[claude];
+			const how = clearedHow(c?.dots_cleared_by, c?.dots_cleared_kind);
+			const started = busyLog.findLast((e) => e.claude === claude)?.at ?? 0;
+			const went = c?.dots_cleared_at ? c.dots_cleared_at + state.skew : null;
+			// Dots that ran out are only told with the next news from the relay, so
+			// they get the time they ran out, kept in order among the rest.
+			const at = how && went !== null && went >= started && went <= now ? went : now;
+			const entry = { at, claude, kind: how ? `stopped working: cleared ${how}` : "stopped working" };
+			let i = busyLog.length;
+			while (i > 0 && busyLog[i - 1].at > at) i--;
+			busyLog.splice(i, 0, entry);
 		}
 		if (busyLog.length > 1000) busyLog.splice(0, busyLog.length - 1000);
 	}
@@ -792,7 +921,8 @@
 			for (const c of copies) {
 				const who = person(c.to);
 				if (isOperator(c.to)) continue;
-				facts.push(c.state === "delivered" && c.resolved_at ? `received by ${who} ${stamp(c.resolved_at)}` : `${who}: ${labelOf(c)}`);
+				const said = c.ack?.at ? `, which said "${c.ack.text}"` : "";
+				facts.push(c.state === "delivered" && c.resolved_at ? `received by ${who} ${stamp(c.resolved_at)}${said}` : `${who}: ${labelOf(c)}`);
 			}
 			if (m.image) facts.push(`image ${m.image.mime}, ${Math.round(m.image.bytes / 1024)} KB, sha256 ${m.image.sha256}`);
 			facts.push(`text sha256 ${await sha256(m.text)}`);
@@ -1068,6 +1198,25 @@
 		body.append(sizer, text);
 
 		row.append(meta, body);
+		if (mine && m.ack) {
+			// One line under your message for each Claude it went to, on that
+			// Claude's side: what it says the moment its listener takes it. The
+			// line is there from the start, so the row never grows.
+			const acks = document.createElement("footer");
+			acks.className = "acks";
+			for (const claude of m.also_to ? [state.names.a, state.names.b] : [m.to]) {
+				const ack = document.createElement("span");
+				ack.className = `ack ${claude === state.names.a ? "lane-a" : "lane-b"}`;
+				ack.dataset.claude = claude;
+				const who = document.createElement("b");
+				who.textContent = claude;
+				const said = document.createElement("span");
+				said.className = "said";
+				ack.append(who, said);
+				acks.append(ack);
+			}
+			row.append(acks);
+		}
 		ui.log.append(row);
 		state.rows.set(m.id, row);
 		ui.empty.hidden = true;
@@ -1123,6 +1272,20 @@
 							: "Waiting for your answer. Only you see this.",
 						expired: "Approve and Decline are no longer possible. You can still answer in words with Reply.",
 					}[label] || "";
+		for (const ack of row.querySelectorAll(".ack")) {
+			const claude = ack.dataset.claude;
+			const c = copies.find((copy) => copy.to === claude);
+			const said = c?.ack?.at ? c.ack.text : "";
+			const gone = c?.state === "discarded";
+			ack.classList.toggle("is-waiting", !said && !gone);
+			ack.classList.toggle("is-gone", gone);
+			ack.querySelector(".said").textContent = said || (gone ? "" : "has not picked it up yet");
+			ack.title = said
+				? `${claude} said this the moment its listener took your message, at ${clock.format(new Date(c.ack.at + state.skew))}. Its answer, if one is needed, comes as a message of its own.`
+				: gone
+					? ""
+					: `${claude}'s listener has not taken this message yet.`;
+		}
 		// Height comes from the text as first written, shown or not.
 		row.querySelector(".sizer").textContent = preview(m.original ?? m.text) || " ";
 		row.querySelector(".text").textContent = preview(m.text);
@@ -1590,7 +1753,11 @@
 			}
 			const note = document.createElement("p");
 			note.className = "img-note";
-			const where = m.image.stored ? "The relay keeps it until it is delivered." : "It has been delivered or discarded, and the relay has deleted it.";
+			// A note to both is one copy per Claude. The relay keeps the image until
+			// the last copy is delivered, and only that copy's update says it is gone.
+			const copies = m.group ? [...state.messages.values()].filter((c) => c.group === m.group) : [m];
+			const kept = copies.some((c) => c.image?.stored && c.state === "held");
+			const where = kept ? "The relay keeps it until it is delivered." : "It has been delivered or discarded, and the relay has deleted it.";
 			note.textContent = `Image, ${kb(m.image.bytes)}, sha256 ${m.image.sha256}. ${where}${url ? "" : " This window did not send it, so it cannot show it."}`;
 			ui.readerBody.append(note);
 		}

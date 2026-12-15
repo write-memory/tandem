@@ -113,6 +113,7 @@ await test("the cap: the stepper changes it, and a refused message shows as a no
 	eq(r.reason, "rate", "reason");
 	await page.waitForSelector(".note");
 	assert((await page.textContent(".note")).includes("claude-b reached the cap of 1 a minute"), "notice text");
+	eq(await page.locator(".note.quiet").count(), 0, "the cap is amber: you may want to raise it");
 	eq(await row(page, "T2 over the cap").count(), 0, "a refused message is not listed");
 	assert(await page.locator(".sub-b.full").count(), "meter shows the cap is reached");
 	eq(await page.textContent(".sub-b .count"), "sent 1 of 1 this minute", "meter text");
@@ -369,6 +370,51 @@ await test("Sam's own message goes through with the switch off, to one Claude or
 	eq(await height(), 56, "and shrinks back when emptied");
 });
 
+await test("each Claude your message went to says so under it the moment its listener takes it", async () => {
+	const said = (text) => row(page, text).locator(".ack .said");
+	// One Claude, away for now: its line waits on its side until it takes the message.
+	await listenerB.close();
+	await page.waitForSelector(".end-b:not(.listening)");
+	await page.click('#targets button[data-to="claude-b"]');
+	await page.fill("#draft", "can you close any idle threads? T14");
+	await page.click("#send");
+	await waitStatus(page, "idle threads? T14", "queued");
+	const ack = row(page, "idle threads? T14").locator(".ack");
+	eq(await ack.count(), 1, "one line, for the Claude it went to");
+	eq(await ack.getAttribute("data-claude"), "claude-b", "claude-b's");
+	assert(await ack.evaluate((a) => a.classList.contains("lane-b") && a.classList.contains("is-waiting")), "on claude-b's side, waiting");
+	eq(await said("idle threads? T14").textContent(), "has not picked it up yet", "until claude-b takes it");
+	listenerB = await Client.connect("claude-b", "listen");
+	const got = (await listenerB.take())[0];
+	await waitStatus(page, "idle threads? T14", "received");
+	await row(page, "idle threads? T14").locator(".ack:not(.is-waiting)").waitFor();
+	eq(await said("idle threads? T14").textContent(), got.ack.text, "the line the relay told claude-b it said");
+	assert(/^claude-b said this the moment its listener took your message, at \d\d:\d\d:\d\d\. /.test(await ack.getAttribute("title")), `hovering says when, and that it is not its answer: ${await ack.getAttribute("title")}`);
+
+	// Both: a line from each, each on its own side, in different words.
+	await page.click('#targets button[data-to="both"]');
+	await page.fill("#draft", "any idle threads able to be closed? T14");
+	await page.click("#send");
+	const ga = (await listenerA.take())[0];
+	const gb = (await listenerB.take())[0];
+	await waitStatus(page, "closed? T14", "received");
+	await page.waitForFunction(() => {
+		const r = [...document.querySelectorAll(".msg")].find((m) => m.querySelector(".text").textContent.includes("closed? T14"));
+		return r && r.querySelectorAll(".ack").length === 2 && !r.querySelector(".ack.is-waiting");
+	});
+	const both = await row(page, "closed? T14")
+		.locator(".ack")
+		.evaluateAll((list) => list.map((a) => ({ claude: a.dataset.claude, said: a.querySelector(".said").textContent, left: a.getBoundingClientRect().left })));
+	eq(both.map((x) => x.claude).join(","), "claude-a,claude-b", "claude-a first, then claude-b");
+	eq(both[0].said, ga.ack.text, "claude-a's words");
+	eq(both[1].said, gb.ack.text, "claude-b's words");
+	assert(both[0].said !== both[1].said, `not the same words from both: ${both[0].said}`);
+	assert(both[0].left < both[1].left, "each on its own side");
+	eq(await page.locator(".msg.lane-a .acks, .msg.lane-b .acks").count(), 0, "a Claude's own messages have no such line");
+	await shot(page, "acknowledgements");
+	await page.click('#targets button[data-to="claude-a"]');
+});
+
 await test("Discard all asks once, then clears everything that is waiting", async () => {
 	await say("claude-a", "T15 held one");
 	await say("claude-b", "T15 held two");
@@ -451,7 +497,7 @@ await test("a Claude's reply shows which message it answers", async () => {
 	await page.waitForFunction(() => [...document.querySelectorAll(".msg.flash .text")].some((t) => t.textContent === "T22 which shell do you use?"));
 	const twice = await say("claude-b", "T22 and PowerShell", { reply_to: first.id });
 	eq(twice.reason, "already_replied", "the relay refuses a second reply");
-	await page.waitForFunction(() => [...document.querySelectorAll(".note")].some((n) => n.textContent.includes("tried to answer the same message twice")));
+	await page.waitForFunction(() => [...document.querySelectorAll(".note.quiet")].some((n) => n.textContent.includes("tried to answer the same message twice")));
 	await page.click("#switch");
 	await page.waitForSelector('#switch[aria-checked="false"]');
 });
@@ -476,6 +522,41 @@ await test("a Claude's session, subject and reply wanted show on its row, and an
 	assert((await row(page, "T23 it loads").locator(".subj").textContent()).startsWith("deploy plan"), "and keeps the subject");
 	eq(await row(page, "T23 can you run").evaluate((r) => r.offsetHeight), before, "the row kept its height");
 	await shot(page, "ui-23-subjects");
+	await page.click("#switch");
+	await page.waitForSelector('#switch[aria-checked="false"]');
+});
+
+await test("subjects closed one after another are one grey line that counts them, and closing a closed one adds nothing", async () => {
+	await page.click("#switch");
+	await page.waitForSelector('#switch[aria-checked="true"]');
+	const qs = [];
+	for (const name of ["one", "two", "three"]) {
+		qs.push(await say("claude-a", `T23b question ${name}`, { reply_wanted: true, subject: `T23b ${name}` }));
+		await listenerB.take();
+	}
+	await waitStatus(page, "T23b question three", "received");
+	const notesBefore = await page.locator(".note").count();
+	const closer = await Client.connect("claude-b", "send");
+	await closer.next("hello");
+	const close = async (q) => {
+		closer.send({ type: "close", id: q.id });
+		await closer.next("closed");
+	};
+	await close(qs[0]);
+	await page.waitForFunction(() => [...document.querySelectorAll(".note.quiet")].some((n) => /^claude-b closed the subject "T23b one" at \d\d:\d\d:\d\d\.$/.test(n.textContent)));
+	await close(qs[1]);
+	await close(qs[2]);
+	await page.waitForFunction(() => [...document.querySelectorAll(".note.quiet")].some((n) => /^claude-b closed 3 subjects (at|from) /.test(n.textContent)));
+	eq(await page.locator(".note").count(), notesBefore + 1, "three closes in a row make one line");
+	const line = page.locator(".note.quiet", { hasText: "claude-b closed 3 subjects" });
+	const title = await line.getAttribute("title");
+	for (const name of ["one", "two", "three"]) assert(title.includes(`"T23b ${name}" (`), `the tooltip names "T23b ${name}" with its id: ${title}`);
+	eq(await line.evaluate((n) => getComputedStyle(n).color), "rgb(163, 173, 186)", "grey, not amber");
+	await close(qs[0]);
+	await sleep(400);
+	eq(await page.locator(".note").count(), notesBefore + 1, "closing a subject that is already closed adds no line");
+	assert(await line.textContent().then((t) => t.startsWith("claude-b closed 3 subjects")), "and is not counted");
+	await closer.close();
 	await page.click("#switch");
 	await page.waitForSelector('#switch[aria-checked="false"]');
 });
@@ -742,13 +823,15 @@ await test("a short drop puts the switch back on with no line in the log, only t
 	// Longer than the restore window, which this page shortens to 1 s.
 	await page.evaluate(() => (window.__tandemRestoreMs = 1000));
 	bridge.drop(2500);
-	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.includes("has not reconnected for a minute")), null, { timeout: 15000 });
-	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.includes("stays off")), null, { timeout: 15000 });
+	const wentOff = (t) => t.includes("because the connection to the relay dropped");
+	const offBefore = (await page.locator(".switch-note").allTextContents()).filter(wentOff).length;
+	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.includes("dropped. It stays off when the console reconnects")), null, { timeout: 15000 });
+	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => /dropped for \d+ s\. It stays off; turn it on when you are ready\.$/.test(n.textContent)), null, { timeout: 15000 });
 	await connected(page);
 	eq(await page.getAttribute("#switch", "aria-checked"), "false", "the switch stays off");
 	const lines = await page.locator(".switch-note").allTextContents();
-	eq(lines.filter((t) => /went off|stays off/.test(t)).length, 2, "the long drop has its two lines, and they stay in the log");
-	assert(lines.some((t) => t.startsWith("You turned the switch off")), "turning it off by hand is in the log too");
+	eq(lines.filter(wentOff).length - offBefore, 1, "the long drop has one line, which says how long it lasted once it is over, and it stays in the log");
+	eq(lines.filter((t) => t.startsWith("You turned the switch off")).length, 0, "turning the switch off by hand adds no line");
 	await page.evaluate(() => delete window.__tandemRestoreMs);
 	await page.click("#switch");
 	await page.waitForSelector(".channel.open");
@@ -772,10 +855,10 @@ await test("a pause holds through a short drop of the connection", async () => {
 });
 
 await test("three dots show while a Claude works on what it was handed or writes, and go when it answers or its turn ends", async () => {
-	const tell = async (stop = false) => {
+	const tell = async (stop = false, by = undefined) => {
 		const c = await Client.connect("claude-b", "send");
 		await c.next("hello");
-		c.send({ type: "writing", stop });
+		c.send({ type: "writing", stop, by });
 		const answer = await c.next("writing");
 		await c.close();
 		return answer;
@@ -803,6 +886,23 @@ await test("three dots show while a Claude works on what it was handed or writes
 	await page.waitForSelector(".end-b .typing:not([hidden])");
 	await tell(true);
 	await page.waitForSelector(".end-b .typing[hidden]", { state: "attached" });
+	// Once they have gone, the name beside them says when and by what.
+	const nameSays = (re) => page.waitForFunction((src) => new RegExp(src).test(document.querySelector(".end-b .name").title), re.source, { timeout: 3000 });
+	await nameSays(/^claude-b's dots were last cleared at \d\d:\d\d:\d\d by tandem idle or tandem typing --stop\. The relay has not seen tandem idle from claude-b\.$/);
+	await page.fill("#draft", "T29 and this needs nothing either");
+	await page.click("#send");
+	await listenerB.take();
+	await page.waitForSelector(".end-b .typing:not([hidden])");
+	await nameSays(/^claude-b's dots were last cleared at /);
+	assert((await page.getAttribute(".end-b .typing", "title")).includes("\nclaude-b's dots were last cleared at "), "the dots say what took the last ones away");
+	await tell(true, "idle");
+	await page.waitForSelector(".end-b .typing[hidden]", { state: "attached" });
+	await nameSays(/^claude-b's dots were last cleared at \d\d:\d\d:\d\d by tandem idle \(its turn ended\)\.$/);
+	await tell();
+	await page.waitForSelector(".end-b .typing:not([hidden])");
+	await say("claude-b", "T29 one more thing", { to: "Sam" });
+	await page.waitForSelector(".end-b .typing[hidden]", { state: "attached" });
+	await nameSays(/^claude-b's dots were last cleared at \d\d:\d\d:\d\d by a message it sent\. tandem idle last ran at \d\d:\d\d:\d\d\.$/);
 });
 
 await test("a message that waits on a Claude that is not listening is pointed out once, and its presence says since when", async () => {
@@ -819,11 +919,11 @@ await test("a message that waits on a Claude that is not listening is pointed ou
 	await page.evaluate(() => (window.__tandemStaleMs = 1500));
 	const r = await say("claude-a", "T27 waits for b");
 	eq(r.state, "queued", "cleared to go");
-	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.startsWith("claude-b is not listening. The message claude-a sent it")), null, { timeout: 10000 });
-	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.startsWith("claude-b has not been listening since")));
+	await page.waitForFunction(() => [...document.querySelectorAll(".switch-note")].some((n) => n.textContent.startsWith("claude-b has not been listening since")), null, { timeout: 10000 });
 	await sleep(2500);
-	eq(await page.locator(".switch-note", { hasText: "claude-b is not listening" }).count(), 1, "said once");
-	eq(await page.locator(".switch-note", { hasText: "claude-b has not been listening" }).count(), 1, "the stopped listener is said once too");
+	eq(await page.locator(".switch-note", { hasText: "claude-b has not been listening" }).count(), 1, "said once, for the stopped listener and the message waiting on it together");
+	eq(await page.locator(".switch-note", { hasText: "claude-b is not listening" }).count(), 0, "the waiting message adds no line of its own");
+	assert((await page.locator(".switch-note", { hasText: "claude-b has not been listening" }).getAttribute("title")).startsWith("Its listener stopped at "), "how it stopped is in the tooltip");
 	await page.evaluate(() => delete window.__tandemStaleMs);
 	listenerB = await Client.connect("claude-b", "listen");
 	eq((await listenerB.take())[0].text, "T27 waits for b", "delivered once b listens");
@@ -1037,8 +1137,10 @@ await test("Export saves the whole conversation, or one subject, with receipts a
 	assert(all.text.startsWith("# Tandem conversation: everything the relay keeps"), "a title");
 	assert(all.text.includes("T40 handed") && all.text.includes("T40 export me"), "every message");
 	assert(/received by claude-b \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(all.text), "when each Claude received it");
+	assert(/received by claude-b \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}, which said "[^"\n]+"/.test(all.text), "and what it said as it took your message");
 	assert(all.text.includes(`text sha256 ${sha("T40 export me")}`), "the same checksum the Claudes see");
 	assert(/claude-b started working on what it was handed/.test(all.text), "working moments this window saw");
+	assert(/claude-b stopped working: cleared by a message it sent/.test(all.text), `and what ended them:\n${all.text}`);
 	const pick = await page.evaluate(() => [...document.querySelectorAll("#export-what option")].find((o) => o.textContent.startsWith('Subject "export check"')).value);
 	await page.selectOption("#export-what", pick);
 	await page.click("#export-save");

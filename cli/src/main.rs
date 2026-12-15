@@ -248,8 +248,10 @@ async fn run(command: Command) -> Result<i32> {
             send(&claude(client)?, how, file, text).await
         }
         Command::Close { client, session, id } => close(&claude(client)?, session_name(session)?, &id).await,
-        Command::Typing { client, session, stop } => typing(&claude(client)?, session_name(session)?, stop).await,
-        Command::Idle { client, session } => typing(&claude(client)?, session_name(session)?, true).await,
+        Command::Typing { client, session, stop } => {
+            typing(&claude(client)?, session_name(session)?, if stop { Dots::Stop } else { Dots::Show }).await
+        }
+        Command::Idle { client, session } => typing(&claude(client)?, session_name(session)?, Dots::Idle).await,
         Command::Status { client, id: None } => status(&any_client(client)?).await,
         Command::Status { client, id: Some(id) } => receipt(&claude(client)?, &id).await,
     }
@@ -598,8 +600,17 @@ fn timed_out(client: &str, timeout: Option<u64>) -> i32 {
     EXIT_TIMEOUT
 }
 
-/// The last lines of a run that delivered something.
-fn footer(client: &str, printed: u64) {
+/// The last lines of a run that delivered something: messages, or only
+/// subjects the other Claude closed.
+fn footer(client: &str, printed: u64, closes: u64) {
+    if printed == 0 {
+        println!(
+            "\n[tandem] no message in this run, only {} above. Start the listener again now, before anything else, so nothing waits for you.",
+            if closes == 1 { "the closed subject" } else { "the closed subjects" }
+        );
+        let _ = std::io::stdout().flush();
+        return;
+    }
     println!(
         "\n[tandem] {} delivered in this run. Start the listener again now, before anything else, so nothing waits for you. To answer one: tandem typing --as {client} when you start writing, then tandem send --as {client} --reply-to <id> --file <path>  (one reply per message; add --reply-wanted if you need an answer back, or --close to end the subject).",
         plural(printed, "message", "messages")
@@ -615,6 +626,9 @@ async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>, f
     let until = deadline.unwrap_or(far);
     // Messages printed so far in this run.
     let mut printed = 0u64;
+    // Subjects the other Claude closed, printed so far in this run. A close
+    // that ended a question between the two Claudes comes even with no message.
+    let mut closes = 0u64;
     // Once something has arrived: exit when it has been quiet until `.0`, and at `.1` regardless.
     let mut settle: Option<(Instant, Instant)> = None;
 
@@ -625,22 +639,22 @@ async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>, f
         };
         tokio::select! {
             why = signals.recv() => {
-                if printed > 0 {
-                    footer(client, printed);
+                if printed + closes > 0 {
+                    footer(client, printed, closes);
                     let _ = net::send_json(socket, &json!({ "type": "done" })).await;
                 }
                 net::close(socket).await;
-                if printed > 0 {
+                if printed + closes > 0 {
                     return Outcome::Delivered;
                 }
                 return Outcome::Stopped(why);
             }
             _ = tokio::time::sleep_until(wake) => {
-                if printed == 0 {
+                if printed + closes == 0 {
                     net::close(socket).await;
                     return Outcome::TimedOut;
                 }
-                footer(client, printed);
+                footer(client, printed, closes);
                 // Tell the relay everything taken has been handed over, then leave.
                 let _ = net::send_json(socket, &json!({ "type": "done" })).await;
                 net::close(socket).await;
@@ -657,9 +671,9 @@ async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>, f
             incoming = net::next(socket) => match incoming {
                 Incoming::Pong | Incoming::Other => heard = Instant::now(),
                 Incoming::Closed { code, reason } => {
-                    if printed > 0 {
+                    if printed + closes > 0 {
                         // What arrived has been printed. Hand it over rather than reconnect.
-                        footer(client, printed);
+                        footer(client, printed, closes);
                         return Outcome::Delivered;
                     }
                     if code == net::CLOSE_REPLACED {
@@ -677,26 +691,35 @@ async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>, f
                         continue;
                     }
                     let messages = value["messages"].as_array().cloned().unwrap_or_default();
-                    if messages.is_empty() {
+                    let closed = value["closed_by_peer"].as_array().cloned().unwrap_or_default();
+                    if messages.is_empty() && closed.is_empty() {
                         continue;
                     }
                     // Acknowledge, then print at once. If the acknowledgement is lost the
                     // relay delivers the same ids again, which the instructions say to ignore.
+                    // The closes are acknowledged too, so the relay tells each one once.
                     let ids: Vec<Value> = messages.iter().map(|m| m["id"].clone()).collect();
-                    let _ = net::send_json(socket, &json!({ "type": "ack", "ids": ids })).await;
+                    let threads: Vec<Value> = closed.iter().map(|c| c["thread"].clone()).collect();
+                    let _ = net::send_json(socket, &json!({ "type": "ack", "ids": ids, "closes": threads })).await;
                     let operator = operator_in(&value);
-                    if printed == 0 {
+                    if printed == 0 && !messages.is_empty() {
                         println!(
-                            "[tandem] messages for {client}. Each header says who sent the message. The relay writes that line, and no message text can change it."
+                            "{}[tandem] messages for {client}. Each header says who sent the message. The relay writes that line, and no message text can change it.",
+                            if closes > 0 { "\n" } else { "" }
                         );
                     }
-                    for c in value["closed_by_peer"].as_array().cloned().unwrap_or_default() {
+                    for c in &closed {
                         let by = one_line(c["by"].as_str().unwrap_or("the other Claude"));
                         let what = match c["subject"].as_str() {
                             Some(subject) => format!("the subject {}", subject_line(subject, &c["thread"])),
                             None => format!("the subject that starts with message {}", one_line(c["thread"].as_str().unwrap_or("?"))),
                         };
-                        println!("\n[tandem] {by} closed {what} at {}. Nothing in it waits for an answer any more.", local_time(c["at"].as_i64().unwrap_or(0)));
+                        println!(
+                            "{}[tandem] {by} closed {what} at {}. Nothing in it waits for an answer any more.",
+                            if printed + closes > 0 || !messages.is_empty() { "\n" } else { "" },
+                            local_time(c["at"].as_i64().unwrap_or(0))
+                        );
+                        closes += 1;
                     }
                     print!("{}", render(&operator, &messages, full));
                     let _ = std::io::stdout().flush();
@@ -768,6 +791,15 @@ fn render(operator: &str, messages: &[Value], full: bool) -> String {
             stamps(m["at"].as_i64().unwrap_or(0)),
             if full { secret::fingerprint(m["text"].as_str().unwrap_or("")) } else { text_hash(m["text"].as_str().unwrap_or("")) }
         ));
+        // The relay picked a short acknowledgement for the operator's message,
+        // which the console shows from this Claude as the listener takes it.
+        if let Some(ack) = m["ack"]["text"].as_str().filter(|_| from_operator) {
+            let said: String = one_line(ack).chars().take(80).collect();
+            out.push_str(&format!(
+                "[tandem] {operator} already sees {} from you under this message, shown as your listener took it. No need to say you have it.\n",
+                quoted(&said)
+            ));
+        }
         // Every line of the body is prefixed, so the body cannot imitate a [tandem] line.
         for line in text.split('\n') {
             out.push_str("| ");
@@ -1086,13 +1118,31 @@ async fn close(client: &str, session: Option<String>, id: &str) -> Result<i32> {
     if answer["already"].as_bool().unwrap_or(false) {
         println!("[tandem] the subject that starts with message {thread} was already closed.");
     } else {
-        println!("[tandem] closed the subject that starts with message {thread}. Nothing in it waits for an answer any more.");
+        let peer = one_line(answer["peer"].as_str().unwrap_or("the other Claude"));
+        let told = match answer["tell"].as_str() {
+            Some("now") => format!(" A question between you was open in it, so {peer} is told on its own, without waiting for a message."),
+            Some("next") => format!(" {peer} is told with the next message it gets, so it is not woken for this alone."),
+            _ => String::new(),
+        };
+        println!("[tandem] closed the subject that starts with message {thread}. Nothing in it waits for an answer any more.{told}");
     }
     Ok(0)
 }
 
+/// What tandem typing and tandem idle ask of the console's three dots.
+#[derive(Clone, Copy, PartialEq)]
+enum Dots {
+    /// tandem typing: show them.
+    Show,
+    /// tandem typing --stop: take them away without sending.
+    Stop,
+    /// tandem idle: take them away, the turn has ended.
+    Idle,
+}
+
 /// tandem typing: tell the console this Claude is writing a message.
-async fn typing(client: &str, session: Option<String>, stop: bool) -> Result<i32> {
+async fn typing(client: &str, session: Option<String>, dots: Dots) -> Result<i32> {
+    let stop = dots != Dots::Show;
     let relay = config::relay(&config::load()?)?;
     let secret = secret::load(client)?;
     let mut socket = match net::connect_session(&relay, client, Some("send"), session.as_deref(), &secret).await {
@@ -1103,7 +1153,13 @@ async fn typing(client: &str, session: Option<String>, stop: bool) -> Result<i32
         }
         Err(e) => bail!("{e}"),
     };
-    net::send_json(&mut socket, &json!({ "type": "writing", "stop": stop }))
+    // `by` tells the relay which command took the dots away, for tandem status.
+    let message = match dots {
+        Dots::Show => json!({ "type": "writing", "stop": false }),
+        Dots::Stop => json!({ "type": "writing", "stop": true, "by": "typing" }),
+        Dots::Idle => json!({ "type": "writing", "stop": true, "by": "idle" }),
+    };
+    net::send_json(&mut socket, &message)
         .await
         .map_err(|why| anyhow::anyhow!("{why}"))?;
     let answer = tokio::time::timeout(Duration::from_secs(10), async {
@@ -1199,22 +1255,64 @@ fn stop_words(p: &Value) -> &'static str {
     }
 }
 
+/// A Claude's three dots in the console: shown or not, when they last went
+/// and what took them away, and when that Claude last ran tandem idle. `you`
+/// is true for this Claude's own, false for the other Claude's.
+fn dots_words(p: &Value, now: i64, you: bool) -> String {
+    let at = |ms: i64| if now > 0 { format!("{} ({})", local_time(ms), ago(now - ms)) } else { local_time(ms) };
+    let (subject, object) = if you { ("you", "your") } else { ("it", "its") };
+    let shown = match (p["writing_until"].as_i64(), p["writing_since"].as_i64()) {
+        (Some(until), since) if until > now => Some(format!(
+            "shown{} ({}), until {} at the latest",
+            since.map(|s| format!(" since {}", local_time(s))).unwrap_or_default(),
+            if p["writing_kind"] == "working" {
+                format!("working on what {subject} {} handed", if you { "were" } else { "was" })
+            } else {
+                "writing".to_string()
+            },
+            local_time(until)
+        )),
+        _ => None,
+    };
+    // An older relay does not say when the dots went.
+    if p.get("idle_at").is_none() {
+        return shown.unwrap_or_else(|| "none".to_string());
+    }
+    // What took them away, said after "cleared".
+    let cause = match (p["dots_cleared_by"].as_str(), p["dots_cleared_kind"].as_str()) {
+        (Some("sent"), _) => format!("by a message {subject} sent"),
+        (Some("idle"), _) => format!("by tandem idle ({object} turn ended)"),
+        (Some("typing"), _) => "by tandem typing --stop".to_string(),
+        (Some("stop"), _) => "by tandem idle or tandem typing --stop".to_string(),
+        (Some("expired"), Some("working")) => format!("when they ran out: {subject} sent nothing and tandem idle did not run in time"),
+        (Some("expired"), _) => format!("when they ran out: {subject} sent nothing in time after tandem typing"),
+        (Some(other), _) => format!("by {}", one_line(other)),
+        (None, _) => String::new(),
+    };
+    let cleared_at = p["dots_cleared_at"].as_i64();
+    let mut words = match (shown, cleared_at) {
+        (Some(shown), Some(when)) if !cause.is_empty() => format!("{shown}. Last cleared {} {cause}", at(when)),
+        (Some(shown), _) => shown,
+        (None, Some(when)) if !cause.is_empty() => format!("none since {}, cleared {cause}", at(when)),
+        (None, _) => "none".to_string(),
+    };
+    match p["idle_at"].as_i64() {
+        // Said already: tandem idle is what took them away.
+        Some(idle) if p["dots_cleared_by"] == "idle" && Some(idle) == cleared_at => {}
+        Some(idle) => words.push_str(&format!(". tandem idle last ran {}", at(idle))),
+        None => words.push_str(&format!(". The relay has not seen tandem idle from {}", if you { "you" } else { "it" })),
+    }
+    words
+}
+
 /// This Claude's own listener.
 fn own_listener(p: &Value, now: i64, operator: &str) -> String {
-    let dots = match (p["writing_until"].as_i64(), p["writing_kind"].as_str()) {
-        (Some(until), kind) if until > now => format!(
-            ". The console shows dots beside your name ({}) until {}",
-            if kind == Some("working") { "working on what you were handed" } else { "writing" },
-            local_time(until)
-        ),
-        _ => String::new(),
-    };
-    let paused = if p["paused"].as_bool().unwrap_or(false) {
-        format!(". {operator} has paused you in the Tandem console: nothing is delivered to you until {operator} resumes you. Keep your listener running as usual")
+    let words = own_listener_alone(p, now);
+    if p["paused"].as_bool().unwrap_or(false) {
+        format!("{words}. {operator} has paused you in the Tandem console: nothing is delivered to you until {operator} resumes you. Keep your listener running as usual")
     } else {
-        String::new()
-    };
-    own_listener_alone(p, now) + &dots + &paused
+        words
+    }
 }
 
 fn own_listener_alone(p: &Value, now: i64) -> String {
@@ -1286,6 +1384,14 @@ async fn status(client: &str) -> Result<i32> {
                     println!("other Claude {peer}, {}", presence_words(&hello["presence"][peer.as_str()], now, &operator));
                 } else {
                     println!("other Claude {peer}");
+                }
+            }
+            if hello["presence"].is_object() {
+                // The console's three dots beside each name, and what last took them away.
+                let now = hello["now"].as_i64().unwrap_or(0);
+                println!("dots         yours: {}", dots_words(&hello["presence"][client], now, true));
+                if let Some(peer) = hello["peer"].as_str() {
+                    println!("             {}: {}", one_line(peer), dots_words(&hello["presence"][peer], now, false));
                 }
             }
             if hello["operator"].is_string() {

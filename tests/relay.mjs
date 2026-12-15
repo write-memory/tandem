@@ -10,7 +10,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writ
 import http from "node:http";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { Client, NAMES, OPERATOR_NAME, PORT, RELAY_DIR, assert, closeAll, eq, gen, group, keyVarFor, relayWithoutStamp, report, say, secrets, sha, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
+import { Client, NAMES, OPERATOR_NAME, PORT, RELAY_DIR, assert, closeAll, eq, gen, group, keyVarFor, relayWithShortDots, relayWithoutStamp, report, say, secrets, sha, sleep, startRelay, stopRelay, timings } from "./lib.mjs";
 
 const SLOW = process.argv.includes("--slow");
 const ONLY = (process.argv.find((a) => a.startsWith("--only=")) || "").slice(7);
@@ -780,135 +780,102 @@ await group("I. images from the console", (() => {
 	];
 })(), { only: ONLY });
 
-await group("J. a Claude says it is writing", (() => {
-	const writing = async (who, stop = false) => {
-		const c = await Client.connect(who, "send");
-		await c.next("hello");
-		c.send({ type: "writing", stop });
-		const answer = await c.next("writing");
-		await c.close();
-		return answer;
+await group("K. each Claude acknowledges the operator's message as it takes it", (() => {
+	let con, a, b;
+	// The lines the relay picks from, read from its own source.
+	const source = readFileSync(path.join(RELAY_DIR, "src/index.js"), "utf8");
+	const lines = (kind) => JSON.parse(source.match(new RegExp(`^\\t${kind}: (\\[.*\\]),$`, "m"))[1]);
+	/** Say something to one Claude or both; return what the console was shown and what each Claude got. */
+	const sayAndTake = async (to, text, extra = {}) => {
+		con.send({ type: "say", to, text, ...extra });
+		const shown = [(await con.next("message")).message];
+		if (to === "both") shown.push((await con.next("message")).message);
+		const got = {};
+		if (to === "both" || to === "claude-a" || extra.reply_to) got.a = (await a.take())[0];
+		if (to === "both" || to === "claude-b") got.b = (await b.take())[0];
+		return { shown, got };
 	};
 	return [
-		["the console sees writing from the Claude's own word only, and it ends on send, on stop, or in 3 minutes", async () => {
-			const con = await Client.connect("console", "");
-			const hello = await con.next("hello");
-			eq(hello.presence["claude-a"].writing_until, null, "nobody is writing at first");
-			const on = await writing("claude-a");
-			eq(on.minutes, 3, "it lasts 3 minutes");
-			assert(Math.abs(on.until - on.now - 180_000) < 50, "until is 3 minutes from now");
-			let st = await con.next("busy");
-			eq(st.presence["claude-a"].writing_until, on.until, "the console is told");
-			const since = st.presence["claude-a"].writing_since;
-			assert(since <= on.now, "and since when");
-			eq(st.presence["claude-b"].writing_until, null, "only that Claude");
-			const again = await writing("claude-a");
-			st = await con.next("busy");
-			eq(st.presence["claude-a"].writing_since, since, "renewing keeps since");
-			assert(again.until >= on.until, "and moves until on");
-			con.drop("message");
-			const sent = await say("claude-a", "J1 written", { to: "Sam" });
-			eq(sent.type, "accepted", "sent: " + JSON.stringify(sent));
-			st = await con.next("busy");
-			eq(st.presence["claude-a"].writing_until, null, "sending ends it");
-			await writing("claude-a");
-			await con.next("busy");
-			const off = await writing("claude-a", true);
-			eq(off.until, null, "stop ends it");
-			st = await con.next("busy");
-			eq(st.presence["claude-a"].writing_until, null, "and the console is told");
-			await con.close();
-		}],
-		["a handover shows the Claude working until it answers or its turn ends", async () => {
-			const con = await Client.connect("console", "");
+		["the line is picked when the message is sent, shown once the listener takes it, and the Claude is told it", async () => {
+			con = await Client.connect("console", "");
 			await con.next("hello");
-			con.send({ type: "gate", open: true });
+			con.send({ type: "limit", per_minute: 60 });
 			await con.next("state");
-			const b = await Client.connect("claude-b", "listen");
+			b = await Client.connect("claude-b", "listen");
 			await b.next("hello");
-			con.drop("busy");
-			con.drop("message");
+			con.send({ type: "say", to: "claude-a", text: "can you close any idle threads?" });
+			const shown = (await con.next("message")).message;
+			assert(lines("request").includes(shown.ack?.text), `a line for a request: ${JSON.stringify(shown.ack)}`);
+			eq(shown.ack.at, null, "not shown yet: claude-a is not listening");
+			a = await Client.connect("claude-a", "listen");
+			await a.next("hello");
+			const got = (await a.take())[0];
+			eq(got.ack.text, shown.ack.text, "the Claude is told what it said");
+			let taken;
+			for (;;) {
+				taken = (await con.next("update")).message;
+				if (taken.id === shown.id && taken.state === "delivered") break;
+			}
+			eq(taken.ack.text, shown.ack.text, "the same line");
+			eq(taken.ack.at, taken.resolved_at, "shown the moment its listener took it");
+			await con.close();
+			con = await Client.connect("console", "");
+			const again = (await con.next("hello")).history.find((m) => m.id === shown.id);
+			eq(JSON.stringify(again.ack), JSON.stringify(taken.ack), "kept in the history");
+		}],
+		["a note to both gets a different line from each Claude, for its own part", async () => {
 			con.drop("update");
-			con.send({ type: "say", to: "claude-b", text: "J2 look at this" });
-			const got = await b.take();
-			eq(got[0].text, "J2 look at this", "delivered");
-			const working = await (async () => {
-				for (;;) {
-					const st = await con.next("busy");
-					if (st.presence["claude-b"].writing_kind === "working") return st.presence["claude-b"];
-				}
-			})();
-			assert(Math.abs(working.writing_until - working.writing_since - 300_000) < 50, "for 5 minutes at most");
-			const off = await writing("claude-b", true);
-			eq(off.until, null, "tandem idle ends it");
-			con.send({ type: "say", to: "claude-b", text: "J2 and this" });
-			await b.take();
-			for (;;) if ((await con.next("busy")).presence["claude-b"].writing_kind === "working") break;
+			const { shown, got } = await sayAndTake("both", "any idle threads able to be closed?");
+			const said = [got.a.ack.text, got.b.ack.text];
+			for (const line of said) assert(lines("question_both").includes(line), `a line for a question to both: ${line}`);
+			assert(said[0] !== said[1], `the two Claudes do not say the same thing: ${said.join(" / ")}`);
+			eq(shown.map((m) => m.ack.text).sort().join("|"), [...said].sort().join("|"), "the console has both");
+		}],
+		["the line fits the kind of message, and one Claude does not repeat a line within four messages", async () => {
+			con.drop("update");
+			const kinds = [
+				["thanks!", "thanks"],
+				["stop", "stop"],
+				["don't approve the ruleset change until 604 is in", "stop"],
+				["yes, go ahead", "approved"],
+				["no", "declined"],
+				["why is the build red?", "question"],
+				["merge 604 and rerun the suite", "request"],
+				["485 went into main during the hold", "note"],
+			];
+			for (const [text, kind] of kinds) {
+				const said = (await sayAndTake("claude-b", text)).got.b.ack.text;
+				assert(lines(kind).includes(said), `"${text}" is ${kind}: got "${said}"`);
+			}
+			const picture = (await sayAndTake("claude-b", "", { image: { mime: "image/png", data: PNG.toString("base64") } })).got.b.ack.text;
+			assert(lines("image").includes(picture), `a picture alone: ${picture}`);
+			const said = [];
+			for (let i = 0; i < 12; i++) said.push((await sayAndTake("claude-b", `check thing ${i}`)).got.b.ack.text);
+			for (let i = 1; i < said.length; i++) {
+				const lately = said.slice(Math.max(0, i - 4), i);
+				assert(!lately.includes(said[i]), `"${said[i]}" again within four messages: ${said.join(" / ")}`);
+			}
+			assert(new Set(said).size >= 5, `plenty of different lines: ${said.join(" / ")}`);
+		}],
+		["Approve and Decline get a line of their own, and a Claude's message has none", async () => {
+			con.drop("update");
 			con.drop("message");
-			const sent = await say("claude-b", "J2 done", { to: "Sam" });
-			eq(sent.type, "accepted", "sent");
-			for (;;) if ((await con.next("busy")).presence["claude-b"].writing_until === null) break;
-			await b.close();
-			await con.close();
-		}],
-		["stopping dots that were not there says so", async () => {
-			await writing("claude-a", true);
-			const off = await writing("claude-a", true);
-			eq(off.had, null, "there were none");
-			await writing("claude-a");
-			eq((await writing("claude-a", true)).had, "writing", "and when there were, which kind");
-		}],
-		["the other Claude can read an ask's state, and a subject has an id for both", async () => {
-			const lookup = async (client, id) => {
-				const s = await Client.connect(client, "send");
-				await s.next("hello");
-				s.send({ type: "lookup", id });
-				const r = await s.next("receipt");
-				await s.close();
-				return r;
-			};
-			const ask = await say("claude-a", "J3 may I merge?", { to: "Sam", ask: true, subject: "J3 merge" });
-			eq(ask.thread, ask.id, "a new subject's id is its first message's");
-			const r = await lookup("claude-b", ask.id);
-			eq(r.found, true, "claude-b can read claude-a's ask");
-			eq(r.text, undefined, "but never its text");
-			eq(r.thread, ask.id, "with its subject's id");
-			const note = await say("claude-a", "J3 just a note", { to: "Sam" });
-			eq((await lookup("claude-b", note.id)).found, false, "a plain note stays the sender's");
-		}],
-		["tandem close is told to the other Claude with its next delivery", async () => {
-			const con = await Client.connect("console", "");
-			await con.next("hello");
+			const ask = await say("claude-a", "K4 may I merge?", { to: "Sam", ask: true });
+			eq((await con.next("message")).message.ack, null, "a Claude's note to the operator has no line");
+			const yes = (await sayAndTake("claude-a", "Sounds fine.", { reply_to: ask.id, verdict: "approved" })).got.a.ack.text;
+			assert(lines("approved").includes(yes), `approved: ${yes}`);
+			const ask2 = await say("claude-a", "K4 may I deploy?", { to: "Sam", ask: true });
+			await con.next("message");
+			const no = (await sayAndTake("claude-a", "Not now.", { reply_to: ask2.id, verdict: "declined" })).got.a.ack.text;
+			assert(lines("declined").includes(no), `declined: ${no}`);
 			con.send({ type: "gate", open: true });
 			await con.next("state");
-			const b = await Client.connect("claude-b", "listen");
-			await b.next("hello");
-			const q = await say("claude-a", "J4 question", { reply_wanted: true, subject: "J4 subject" });
-			await b.take();
-			const s = await Client.connect("claude-a", "send");
-			await s.next("hello");
-			s.send({ type: "close", id: q.id });
-			await s.next("closed");
-			await s.close();
+			const peer = await say("claude-a", "K4 to the other Claude");
+			const toB = (await b.take())[0];
+			eq(toB.id, peer.id, "delivered");
+			eq(toB.ack, null, "a Claude's message to the other has no line");
+			await a.close();
 			await b.close();
-			con.send({ type: "say", to: "claude-b", text: "J4 next" });
-			const b2 = await Client.connect("claude-b", "listen");
-			const d = await b2.next("deliver");
-			eq(d.closed_by_peer.length, 1, "one close to tell: " + JSON.stringify(d.closed_by_peer));
-			eq(d.closed_by_peer[0].thread, q.id, "which subject");
-			eq(d.closed_by_peer[0].subject, "J4 subject", "and its name");
-			eq(d.closed_by_peer[0].by, "claude-a", "and who");
-			b2.send({ type: "ack", ids: d.messages.map((m) => m.id) });
-			await b2.next("acked");
-			b2.send({ type: "done" });
-			await b2.close();
-			con.send({ type: "say", to: "claude-b", text: "J4 after" });
-			const b3 = await Client.connect("claude-b", "listen");
-			const d2 = await b3.next("deliver");
-			eq(d2.closed_by_peer.length, 0, "told once");
-			b3.send({ type: "ack", ids: d2.messages.map((m) => m.id) });
-			await b3.next("acked");
-			await b3.close();
 			await con.close();
 		}],
 	];
@@ -992,6 +959,67 @@ await group("J. a Claude says it is writing", (() => {
 			await writing("claude-a");
 			eq((await writing("claude-a", true)).had, "writing", "and when there were, which kind");
 		}],
+		["the relay keeps when the dots were last cleared and by what: a send, tandem idle, typing --stop", async () => {
+			const stop = async (by) => {
+				const c = await Client.connect("claude-b", "send");
+				await c.next("hello");
+				c.send({ type: "writing", stop: true, ...(by ? { by } : {}) });
+				const answer = await c.next("writing");
+				await c.close();
+				return answer;
+			};
+			const con = await Client.connect("console", "");
+			const hello = await con.next("hello");
+			const first = hello.presence["claude-b"];
+			assert("dots_cleared_at" in first && "dots_cleared_by" in first && "idle_at" in first, "the console is told when the dots last went: " + JSON.stringify(first));
+			eq(hello.presence["claude-a"].idle_at, null, "no tandem idle seen yet");
+			con.drop("message");
+			con.drop("busy");
+			// Sending clears them.
+			await writing("claude-b");
+			await con.next("busy");
+			const sent = await say("claude-b", "J5 sent", { to: "Sam" });
+			let p = (await con.next("busy")).presence["claude-b"];
+			eq(p.dots_cleared_by, "sent", "a send cleared them");
+			eq(p.dots_cleared_kind, "writing", "which kind they were");
+			assert(p.dots_cleared_at > 0 && p.dots_cleared_at <= sent.now, "and when");
+			const sentAt = p.dots_cleared_at;
+			// tandem idle after a send clears nothing, but it is seen.
+			const late = await stop("idle");
+			eq(late.had, null, "nothing to clear");
+			p = (await con.next("busy")).presence["claude-b"];
+			eq(p.dots_cleared_by, "sent", "the send still cleared them last");
+			eq(p.dots_cleared_at, sentAt, "at the same time");
+			eq(p.idle_at, late.now, "tandem idle ran after it");
+			// tandem idle with dots up.
+			await writing("claude-b");
+			await con.next("busy");
+			const idle = await stop("idle");
+			p = (await con.next("busy")).presence["claude-b"];
+			eq(p.dots_cleared_by, "idle", "tandem idle cleared them");
+			eq(p.dots_cleared_at, idle.now, "when it ran");
+			eq(p.idle_at, idle.now, "and it is the last tandem idle");
+			// tandem typing --stop, and the same from an older tandem that does not say which.
+			await writing("claude-b");
+			await con.next("busy");
+			const typing = await stop("typing");
+			p = (await con.next("busy")).presence["claude-b"];
+			eq(p.dots_cleared_by, "typing", "tandem typing --stop cleared them");
+			eq(p.dots_cleared_at, typing.now, "then");
+			eq(p.idle_at, idle.now, "it is no tandem idle");
+			await writing("claude-b");
+			await con.next("busy");
+			await stop();
+			p = (await con.next("busy")).presence["claude-b"];
+			eq(p.dots_cleared_by, "stop", "an older tandem: idle or typing --stop");
+			// A Claude's own status sees the same, and the other Claude's is untouched.
+			const s = await Client.connect("claude-a", "send");
+			const sh = await s.next("hello");
+			await s.close();
+			eq(sh.presence["claude-b"].dots_cleared_by, "stop", "the other Claude sees it");
+			eq(sh.presence["claude-a"].dots_cleared_at, hello.presence["claude-a"].dots_cleared_at, "and claude-a's are untouched");
+			await con.close();
+		}],
 		["the other Claude can read an ask's state, and a subject has an id for both", async () => {
 			const lookup = async (client, id) => {
 				const s = await Client.connect(client, "send");
@@ -1010,39 +1038,197 @@ await group("J. a Claude says it is writing", (() => {
 			const note = await say("claude-a", "J3 just a note", { to: "Sam" });
 			eq((await lookup("claude-b", note.id)).found, false, "a plain note stays the sender's");
 		}],
-		["tandem close is told to the other Claude with its next delivery", async () => {
-			const con = await Client.connect("console", "");
+	];
+})(), { only: ONLY });
+
+await group("K. close notices", (() => {
+	let con;
+	const closeAs = async (who, id) => {
+		const s = await Client.connect(who, "send");
+		await s.next("hello");
+		s.send({ type: "close", id });
+		const answer = await s.next("closed");
+		await s.close();
+		return answer;
+	};
+	// What a real listener does with a delivery: acknowledge its messages and
+	// closes, then say it has handed them over.
+	const handOver = async (listener, d) => {
+		listener.send({ type: "ack", ids: d.messages.map((m) => m.id), closes: d.closed_by_peer.map((c) => c.thread) });
+		await listener.next("acked");
+		listener.send({ type: "done" });
+	};
+	return [
+		["a close that ends no question waits for the next delivery, and is told once", async () => {
+			con = await Client.connect("console", "");
 			await con.next("hello");
 			con.send({ type: "gate", open: true });
 			await con.next("state");
 			const b = await Client.connect("claude-b", "listen");
 			await b.next("hello");
-			const q = await say("claude-a", "J4 question", { reply_wanted: true, subject: "J4 subject" });
+			const note = await say("claude-a", "K1 just so you know", { subject: "K1 subject" });
 			await b.take();
-			const s = await Client.connect("claude-a", "send");
-			await s.next("hello");
-			s.send({ type: "close", id: q.id });
-			await s.next("closed");
-			await s.close();
-			con.send({ type: "say", to: "claude-b", text: "J4 next" });
+			con.drop("notice");
+			const answer = await closeAs("claude-a", note.id);
+			eq(answer.tell, "next", "the closer is told it waits for a message");
+			eq(answer.peer, "claude-b", "and who hears of it");
+			const told = await con.next("notice");
+			eq(told.kind, "closed", "the console is told of the close");
+			eq(told.already, false, "as a fresh close");
+			eq((await closeAs("claude-a", note.id)).already, true, "closing it again changes nothing");
+			eq((await con.next("notice")).already, true, "and the console is told so, so it can leave it out");
+			await b.none("deliver");
+			con.send({ type: "say", to: "claude-b", text: "K1 next" });
 			const d = await b.next("deliver");
+			eq(d.messages.length, 1, "it comes with the message");
 			eq(d.closed_by_peer.length, 1, "one close to tell: " + JSON.stringify(d.closed_by_peer));
-			eq(d.closed_by_peer[0].thread, q.id, "which subject");
-			eq(d.closed_by_peer[0].subject, "J4 subject", "and its name");
+			eq(d.closed_by_peer[0].thread, note.id, "which subject");
+			eq(d.closed_by_peer[0].subject, "K1 subject", "and its name");
 			eq(d.closed_by_peer[0].by, "claude-a", "and who");
-			b.send({ type: "ack", ids: d.messages.map((m) => m.id) });
-			await b.next("acked");
-			con.send({ type: "say", to: "claude-b", text: "J4 after" });
+			await handOver(b, d);
+			await b.close();
+			con.send({ type: "say", to: "claude-b", text: "K1 after" });
+			const b2 = await Client.connect("claude-b", "listen");
+			const d2 = await b2.next("deliver");
+			eq(d2.closed_by_peer.length, 0, "told once");
+			await handOver(b2, d2);
+			await b2.close();
+		}],
+		["a close that ends a question the listener owes reaches it on its own, at once", async () => {
+			const b = await Client.connect("claude-b", "listen");
+			await b.next("hello");
+			const q = await say("claude-a", "K2 can you check the build?", { reply_wanted: true, subject: "K2 subject" });
+			await b.take();
+			eq((await closeAs("claude-a", q.id)).tell, "now", "the closer is told it goes now");
+			const d = await b.next("deliver");
+			eq(d.messages.length, 0, "no message with it");
+			eq(d.closed_by_peer.length, 1, "the close alone");
+			eq(d.closed_by_peer[0].thread, q.id, "which subject");
+			eq(d.closed_by_peer[0].subject, "K2 subject", "and its name");
+			await handOver(b, d);
+			con.send({ type: "say", to: "claude-b", text: "K2 after" });
 			const d2 = await b.next("deliver");
 			eq(d2.closed_by_peer.length, 0, "told once");
-			b.send({ type: "ack", ids: d2.messages.map((m) => m.id) });
+			await handOver(b, d2);
 			await b.close();
+		}],
+		["closing a question the listener asked tells it at once too", async () => {
+			const a = await Client.connect("claude-a", "listen");
+			await a.next("hello");
+			const b = await Client.connect("claude-b", "listen");
+			await b.next("hello");
+			const q = await say("claude-b", "K3 shall I deploy?", { reply_wanted: true, subject: "K3 subject" });
+			await a.take();
+			eq((await closeAs("claude-a", q.id)).tell, "now", "claude-b waits on that answer");
+			const d = await b.next("deliver");
+			eq(d.messages.length, 0, "no message with it");
+			eq(d.closed_by_peer[0].thread, q.id, "which subject");
+			await handOver(b, d);
+			await a.close();
+			await b.close();
+		}],
+		["with the switch off, a close on its own waits until it is on", async () => {
+			const b = await Client.connect("claude-b", "listen");
+			await b.next("hello");
+			const q = await say("claude-a", "K4 is staging up?", { reply_wanted: true });
+			await b.take();
+			con.send({ type: "gate", open: false });
+			await con.next("state");
+			eq((await closeAs("claude-a", q.id)).tell, "now", "it would go on its own");
+			await b.none("deliver");
+			con.send({ type: "gate", open: true });
+			await con.next("state");
+			const d = await b.next("deliver");
+			eq(d.messages.length, 0, "no message with it");
+			eq(d.closed_by_peer[0].thread, q.id, "it goes once the switch is on");
+			await handOver(b, d);
+			await b.close();
+		}],
+		["a close the listener never confirmed is told again, and one made while no listener ran goes to the next", async () => {
+			const a = await Client.connect("claude-a", "listen");
+			await a.next("hello");
+			const q = await say("claude-b", "K5 may I rebase?", { reply_wanted: true });
+			await a.take();
+			eq((await closeAs("claude-a", q.id)).tell, "now", "claude-b waits on that answer");
+			// No listener for claude-b ran when it was closed: the next one hears of it at once.
+			const b = await Client.connect("claude-b", "listen");
+			await b.next("hello");
+			const d = await b.next("deliver");
+			eq(d.closed_by_peer[0].thread, q.id, "told on connecting");
+			// The connection drops before the listener confirms it.
+			await b.close();
+			const b2 = await Client.connect("claude-b", "listen");
+			await b2.next("hello");
+			const d2 = await b2.next("deliver");
+			eq(d2.closed_by_peer.length, 1, "told again, not lost");
+			eq(d2.closed_by_peer[0].thread, q.id, "the same subject");
+			await handOver(b2, d2);
+			await b2.close();
+			const b3 = await Client.connect("claude-b", "listen");
+			await b3.next("hello");
+			await b3.none("deliver");
+			await b3.close();
+			await a.close();
 			await con.close();
 		}],
 	];
 })(), { only: ONLY });
 
-await group("K. the operator pauses and resumes one Claude", (() => {
+{
+	// Dots that run out after 1.5 s instead of minutes.
+	const short = relayWithShortDots(1500);
+	await group("K. dots that run out", (() => {
+		return [
+			["dots that run out count as cleared when they ran out, for writing and for working", async () => {
+				const con = await Client.connect("console", "");
+				await con.next("hello");
+				con.send({ type: "gate", open: true });
+				await con.next("state");
+				const c = await Client.connect("claude-a", "send");
+				await c.next("hello");
+				c.send({ type: "writing", stop: false });
+				const on = await c.next("writing");
+				await c.close();
+				await sleep(1700);
+				const look = async (who = "claude-a") => {
+					const s = await Client.connect(who, "send");
+					const h = await s.next("hello");
+					await s.close();
+					return h.presence[who];
+				};
+				let p = await look();
+				eq(p.writing_until, null, "they are gone");
+				eq(p.dots_cleared_by, "expired", "they ran out");
+				eq(p.dots_cleared_kind, "writing", "while it was writing");
+				eq(p.dots_cleared_at, on.until, "when they ran out, not when someone looked");
+				// Starting them again keeps the record of the time they ran out until they go again.
+				const again = await Client.connect("claude-a", "send");
+				await again.next("hello");
+				again.send({ type: "writing", stop: false });
+				await again.next("writing");
+				await again.close();
+				p = await look();
+				assert(p.writing_until > Date.now() - 1000, "they are back");
+				eq(p.dots_cleared_by, "expired", "the last clear is still the time they ran out");
+				eq(p.dots_cleared_at, on.until, "at that time");
+				// A handover that gets no answer and no tandem idle.
+				const b = await Client.connect("claude-b", "listen");
+				await b.next("hello");
+				con.send({ type: "say", to: "claude-b", text: "K1 nothing to answer" });
+				await b.take();
+				await sleep(1700);
+				p = await look("claude-b");
+				eq(p.dots_cleared_by, "expired", "working dots run out too");
+				eq(p.dots_cleared_kind, "working", "and say which kind they were");
+				await b.close();
+				await con.close();
+			}],
+		];
+	})(), { only: ONLY, relay: { dir: short } });
+	rmSync(short, { recursive: true, force: true });
+}
+
+await group("P. the operator pauses and resumes one Claude", (() => {
 	let con, listenerA, listenerB;
 	let k1;
 	const lookup = async (client, id) => {

@@ -358,6 +358,7 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		assert(/\[tandem\] message [0-9a-f]{8} from Sam \(typed in the Tandem console\)\n/.test(r.stdout), "marked as Sam's");
 		assert(r.stdout.includes("| C12 a note from the console"), "text printed");
 		assert(!r.stdout.includes("also sent to"), "a note to one Claude is not marked as going to both");
+		assert(/\n\[tandem\] Sam already sees "[A-Z][^"\n]{1,79}" from you under this message, shown as your listener took it\. No need to say you have it\.\n\| C12/.test(r.stdout), `told what the console showed from it:\n${r.stdout}`);
 	}],
 	["a note to both Claudes says so to each of them", async () => {
 		const la = await listener(con, pcA, "claude-a");
@@ -556,6 +557,28 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		const idle = await run(pcA, ["idle", "--as", "claude-a"]);
 		assert(idle.stdout.includes("[tandem] the console showed no dots for claude-a. Nothing changed."), `idle with no dots says so:\n${idle.stdout}`);
 	}],
+	["status says when each Claude's dots were last cleared, and by what", async () => {
+		// Times are of today (17:04:51), or with the date just after midnight.
+		const T = "[0-9: -]+";
+		const status = async (pc, who) => (await run(pc, ["status", "--as", who])).stdout;
+		let st = await status(pcA, "claude-a");
+		assert(new RegExp(`\\ndots\\s+yours: none since ${T} \\([^)]*\\), cleared by tandem typing --stop\\. tandem idle last ran ${T} \\([^)]*\\)\\n`).test(st), `typing --stop cleared them, and a later tandem idle is seen though it cleared nothing:\n${st}`);
+		await run(pcA, ["typing", "--as", "claude-a"]);
+		st = await status(pcA, "claude-a");
+		assert(new RegExp(`\\ndots\\s+yours: shown since ${T} \\(writing\\), until ${T} at the latest\\. Last cleared ${T} \\([^)]*\\) by tandem typing --stop\\.`).test(st), `while they show, the last clear before them:\n${st}`);
+		const idle = await run(pcA, ["idle", "--as", "claude-a"]);
+		assert(idle.stdout.includes("[tandem] the console no longer shows claude-a writing."), idle.stdout);
+		st = await status(pcA, "claude-a");
+		assert(new RegExp(`\\ndots\\s+yours: none since ${T} \\([^)]*\\), cleared by tandem idle \\(your turn ended\\)\\n`).test(st), `tandem idle cleared them:\n${st}`);
+		const sb = await status(pcB, "claude-b");
+		assert(new RegExp(`\\n {13}claude-a: none since ${T} \\([^)]*\\), cleared by tandem idle \\(its turn ended\\)\\n`).test(sb), `the other Claude sees them too:\n${sb}`);
+		await run(pcA, ["typing", "--as", "claude-a"]);
+		eq((await run(pcA, ["send", "--as", "claude-a", "--to", "Sam", "C30b done, nothing to ask"])).code, 0, "sent");
+		st = await status(pcA, "claude-a");
+		assert(new RegExp(`\\ndots\\s+yours: none since ${T} \\([^)]*\\), cleared by a message you sent\\. tandem idle last ran ${T}`).test(st), `a send cleared them:\n${st}`);
+		con.drop("busy");
+		con.drop("message");
+	}],
 	["tandem close ends a subject without sending anything", async () => {
 		const idOf = (out) => (out.match(/\(id ([0-9a-f]{8})\)/) || [])[1];
 		const lb = await listener(con, pcB, "claude-b");
@@ -567,8 +590,17 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		const c = await run(pcA, ["close", "--as", "claude-a", qId]);
 		eq(c.code, 0, `closed:\n${c.stdout}${c.stderr}`);
 		assert(c.stdout.includes(`[tandem] closed the subject that starts with message ${qId}.`), c.stdout);
+		assert(c.stdout.includes("A question between you was open in it, so claude-b is told on its own, without waiting for a message."), `the closer is told b hears of it now:\n${c.stdout}`);
 		eq((await con.next("notice")).kind, "closed", "the console is told");
 		assert(/waiting on you\s+nothing/.test((await run(pcB, ["status", "--as", "claude-b"])).stdout), "b owes nothing now");
+		// b owed an answer in it, so its next listener hears of the close at once, with no message.
+		const told = await (await listener(con, pcB, "claude-b")).done;
+		eq(told.code, 0, `the close alone ends the listen:\n${told.stdout}${told.stderr}`);
+		assert(told.stdout.startsWith(`[tandem] claude-a closed the subject that starts with message ${qId} at `), `the close comes first:\n${told.stdout}`);
+		assert(!told.stdout.includes("[tandem] messages for"), `no message header without a message:\n${told.stdout}`);
+		assert(told.stdout.includes("\n[tandem] no message in this run, only the closed subject above. Start the listener again now"), `the footer says why it stopped:\n${told.stdout}`);
+		const quiet = await (await listener(con, pcB, "claude-b", ["--timeout", "2"])).done;
+		eq(quiet.code, 3, `told once:\n${quiet.stdout}`);
 		const twice = await run(pcB, ["close", "--as", "claude-b", qId]);
 		eq(twice.code, 0, "the recipient may close it too");
 		assert(twice.stdout.includes("was already closed"), twice.stdout);

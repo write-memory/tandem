@@ -86,6 +86,84 @@ const WORKING_MS = 5 * 60_000;
 const GENERATION = 3;
 const CLOSE_UPDATED = 4003;
 
+// ------------------------------------------------------ acknowledgements ----
+
+// When a Claude's listener takes a message the operator typed, the console
+// shows a short line from that Claude under it at once, so the operator never
+// wonders whether it arrived. The line is picked at random, when the message
+// is sent, from the lines that fit what kind of message it is. The Claude's
+// real answer, if one is needed, still comes as a message of its own.
+const ACK_LINES = {
+	approved: ["Thanks, going ahead.", "Got the go-ahead. Starting now.", "Approved, on it.", "Great, proceeding.", "Going ahead now.", "Thanks. Moving forward with it.", "Perfect, starting on it."],
+	declined: ["Understood. Not going ahead.", "Okay, leaving it there.", "Noted. I'll leave it.", "Fair enough, holding off.", "Understood, standing down on that.", "Right, I won't go ahead."],
+	stop: ["Understood, holding off.", "Holding here.", "Okay, I'll hold.", "Holding off now.", "Understood. Stopping there.", "Pausing now.", "Right, on hold."],
+	thanks: ["You're welcome.", "Happy to help.", "Anytime.", "Glad it helped.", "No problem.", "My pleasure."],
+	question: ["Looking into it.", "Checking now.", "Let me check.", "Good question. Checking.", "Finding out now.", "Digging in.", "One moment, looking.", "On it, checking."],
+	request: ["On it.", "Will do.", "On it now.", "Starting on it.", "Got it, working on it.", "Sure, on it.", "Right away.", "Picking it up now."],
+	image: ["Got the image. Looking now.", "Looking at the picture now.", "Thanks, checking the image.", "Image in. Taking a look.", "Opening the image now.", "Picture received. Having a look."],
+	note: ["Noted, thanks.", "Understood.", "Got it, thanks.", "Thanks, noted.", "Makes sense.", "Good to know.", "Thanks for the heads-up.", "Taking that on board."],
+	// A note to both: each Claude speaks for its own part.
+	question_both: ["Checking my side.", "Looking at my side now.", "Checking on my end.", "Looking into my part.", "Checking mine now.", "I'll check my end."],
+	request_both: ["Doing my part now.", "Starting on my part.", "Will do on my end.", "On it from my side.", "Taking my share now.", "My side's underway."],
+};
+// A Claude does not repeat any of the lines it said for the last this many of
+// the operator's messages, so the words keep changing.
+const ACK_FRESH = 4;
+const ACK_THANKS = /^(?:thanks|thank you|thx|ty|cheers|great|nice|perfect|awesome|excellent|brilliant|well done|good job|nice job|great job|good work|nice work|great work)\b/;
+const ACK_STOP = /^(?:stop|hold on|hold off|hold|wait|pause|cancel|abort|halt|don't|do not|never mind|nevermind|not yet)\b/;
+const ACK_YES = /^(?:yes|yep|yeah|yup|ok|okay|approved?|go ahead|go for it|sounds good|lgtm|do it|proceed|confirmed?|sure|agreed|ship it)\b/;
+const ACK_NO = /^(?:no|nope|declined?|rejected?|not now)\b/;
+const ACK_ASKED = /^(?:can|could|would|will) you\b|\bplease\b|^pls\b/;
+// Words that can come before what a message really starts with: "ok, now merge it".
+const ACK_LEAD = new Set("so and also now then next first ok okay great nice alright cool just hey hi hello".split(" "));
+const ACK_VERBS = new Set(
+	"add build bump check clean close commit compare confirm continue create delete deploy document draft explain finish fix get give go help install investigate keep let list look make merge move open plan prepare pull push put read rebase release remove rename rerun restart resume retry revert review run send set ship show start summarize tag take tell test try turn update upgrade use verify write".split(" "),
+);
+
+/**
+ * What kind of message the operator wrote, for its acknowledgement: approved,
+ * declined, stop, thanks, question, request, image or note, with _both on a
+ * question or request to both Claudes.
+ */
+function ackKind({ text, verdict, image, both }) {
+	if (verdict === "approved" || verdict === "declined") return verdict;
+	const words = String(text || "")
+		.toLowerCase()
+		.replace(/[‘’]/g, "'")
+		.replace(/[^a-z0-9'?-]+/g, " ")
+		.trim();
+	const list = words ? words.split(" ") : [];
+	const asked = words.includes("?");
+	// The message without its opening "ok", "so" or "hey".
+	const lead = list.findIndex((w) => !ACK_LEAD.has(w));
+	const rest = lead === -1 ? "" : list.slice(lead).join(" ");
+	const kind = (() => {
+		if (!list.length) return image ? "image" : "note";
+		if (!asked && list.length <= 4 && ACK_THANKS.test(words) && !list.some((w) => ACK_VERBS.has(w))) return "thanks";
+		if (/^(?:don't|do not) forget\b/.test(rest)) return "request";
+		if (ACK_STOP.test(rest)) return "stop";
+		if (ACK_ASKED.test(rest)) return "request";
+		if (asked) return "question";
+		if (list.length <= 6 && ACK_YES.test(words)) return "approved";
+		if (list.length <= 3 && ACK_NO.test(words) && !/^no (?:worries|rush|problem)/.test(words)) return "declined";
+		if (ACK_VERBS.has(rest.split(" ")[0])) return "request";
+		return "note";
+	})();
+	if (image && (kind === "request" || kind === "note")) return "image";
+	return both && (kind === "question" || kind === "request") ? `${kind}_both` : kind;
+}
+
+/**
+ * One line of that kind at random, other than the ones in `avoid`. If every
+ * line is in it, any line but the first one in `avoid`.
+ */
+function pickAck(kind, avoid = []) {
+	const lines = ACK_LINES[kind] || ACK_LINES.note;
+	const fresh = lines.filter((line) => !avoid.includes(line));
+	const pool = fresh.length ? fresh : lines.filter((line) => line !== avoid[0]);
+	return pool[Math.floor(Math.random() * pool.length)];
+}
+
 // ---------------------------------------------------------------- names ----
 
 /**
@@ -205,6 +283,8 @@ export class TandemRoom extends DurableObject {
 		// image: JSON {key, mime, bytes, sha256} of an image the operator sent with
 		// the message. The bytes are in the images table until every copy of the
 		// message is delivered or discarded, then they are deleted.
+		// ack: on a message from the operator, the line the console shows from
+		// its Claude once that Claude's listener has taken it (see ACK_LINES).
 		ctx.blockConcurrencyWhile(async () => {
 			this.sql.exec(`
 				CREATE TABLE IF NOT EXISTS messages (
@@ -271,7 +351,21 @@ export class TandemRoom extends DurableObject {
 			// kind: 'writing' (tandem typing) or 'working' (it was just handed a message).
 			const writingColumns = this.sql.exec("PRAGMA table_info(writing)").toArray().map((c) => c.name);
 			if (!writingColumns.includes("kind")) this.sql.exec("ALTER TABLE writing ADD COLUMN kind TEXT");
-			// tell: 1 while the other Claude has not been told of a tandem close.
+			// When each Claude's dots last went, what took them away (cleared_by,
+			// see clearedOf) and which kind they were; and when it last ran
+			// tandem idle, whether or not there were dots to take away.
+			this.sql.exec(`
+				CREATE TABLE IF NOT EXISTS dots (
+					claude TEXT PRIMARY KEY,
+					cleared_at INTEGER,
+					cleared_by TEXT,
+					cleared_kind TEXT,
+					idle_at INTEGER
+				)
+			`);
+			// tell: set while the other Claude has not confirmed hearing of a tandem
+			// close. 2 when the close ended a question between the two Claudes, so it
+			// goes on its own at once; 1 when it waits to go with the next message.
 			const closedColumns = this.sql.exec("PRAGMA table_info(closed)").toArray().map((c) => c.name);
 			if (!closedColumns.includes("tell")) this.sql.exec("ALTER TABLE closed ADD COLUMN tell INTEGER");
 			const listenerColumns = this.sql.exec("PRAGMA table_info(listeners)").toArray().map((c) => c.name);
@@ -292,6 +386,7 @@ export class TandemRoom extends DurableObject {
 				["sha256", "TEXT"],
 				["expires_at", "INTEGER"],
 				["image", "TEXT"],
+				["ack", "TEXT"],
 			]) {
 				if (!columns.includes(name)) this.sql.exec(`ALTER TABLE messages ADD COLUMN ${name} ${type}`);
 			}
@@ -537,7 +632,7 @@ export class TandemRoom extends DurableObject {
 			const ws = this.listenerSocket(claude, except);
 			if (ws) {
 				const att = ws.deserializeAttachment();
-				out[claude] = { listening: true, since: att.at, between_until: null, stopped_at: null, session: att.session ?? null, paused, ...this.writingOf(claude, now) };
+				out[claude] = { listening: true, since: att.at, between_until: null, stopped_at: null, session: att.session ?? null, paused, ...this.writingOf(claude, now), ...this.clearedOf(claude, now) };
 				continue;
 			}
 			const last = this.sql
@@ -558,6 +653,7 @@ export class TandemRoom extends DurableObject {
 				session: stop?.session ?? null,
 				paused,
 				...this.writingOf(claude, now),
+				...this.clearedOf(claude, now),
 			};
 		}
 		return out;
@@ -576,8 +672,55 @@ export class TandemRoom extends DurableObject {
 			: { writing_since: null, writing_until: null, writing_kind: null };
 	}
 
+	/**
+	 * When a Claude's dots last went, what took them away, and when it last ran
+	 * tandem idle, so its status can show whether its turn-end hook runs.
+	 * dots_cleared_by is 'sent' (it sent a message), 'idle' (tandem idle: its
+	 * turn ended), 'typing' (tandem typing --stop), 'stop' (one of those two
+	 * from a tandem too old to say which) or 'expired' (WRITING_MS or
+	 * WORKING_MS ran out). Dots that ran out are only stored once something
+	 * else happens, so until then they are read from the writing table.
+	 */
+	clearedOf(claude, now = Date.now()) {
+		const row = this.sql.exec("SELECT cleared_at, cleared_by, cleared_kind, idle_at FROM dots WHERE claude = ?", claude).toArray()[0];
+		const lapsed = this.sql.exec("SELECT until, kind FROM writing WHERE claude = ? AND until <= ?", claude, now).toArray()[0];
+		const cleared = lapsed
+			? { dots_cleared_at: lapsed.until, dots_cleared_by: "expired", dots_cleared_kind: lapsed.kind || "writing" }
+			: { dots_cleared_at: row?.cleared_at ?? null, dots_cleared_by: row?.cleared_by ?? null, dots_cleared_kind: row?.cleared_kind ?? null };
+		return { ...cleared, idle_at: row?.idle_at ?? null };
+	}
+
+	/** Take a Claude's dots away, and note when and why. */
+	clearDots(claude, by, now = Date.now()) {
+		this.settleDots(claude, now);
+		const before = this.writingOf(claude, now);
+		if (!before.writing_kind) return null;
+		this.sql.exec("DELETE FROM writing WHERE claude = ?", claude);
+		this.noteCleared(claude, by, before.writing_kind, now);
+		return before.writing_kind;
+	}
+
+	/** Dots that ran out went when they ran out: note that before their row is reused or removed. */
+	settleDots(claude, now = Date.now()) {
+		const lapsed = this.sql.exec("SELECT until, kind FROM writing WHERE claude = ? AND until <= ?", claude, now).toArray()[0];
+		if (!lapsed) return;
+		this.sql.exec("DELETE FROM writing WHERE claude = ?", claude);
+		this.noteCleared(claude, "expired", lapsed.kind || "writing", lapsed.until);
+	}
+
+	noteCleared(claude, by, kind, at) {
+		this.sql.exec(
+			"INSERT INTO dots (claude, cleared_at, cleared_by, cleared_kind) VALUES (?, ?, ?, ?) ON CONFLICT(claude) DO UPDATE SET cleared_at = excluded.cleared_at, cleared_by = excluded.cleared_by, cleared_kind = excluded.cleared_kind",
+			claude,
+			at,
+			by,
+			kind,
+		);
+	}
+
 	/** Mark a Claude busy until `until`, keeping when it started if it already was. */
 	busy(claude, kind, until, now = Date.now()) {
+		this.settleDots(claude, now);
 		const before = this.writingOf(claude, now);
 		this.sql.exec(
 			"INSERT INTO writing (claude, started_at, until, kind) VALUES (?, ?, ?, ?) ON CONFLICT(claude) DO UPDATE SET started_at = excluded.started_at, until = excluded.until, kind = excluded.kind",
@@ -675,6 +818,9 @@ export class TandemRoom extends DurableObject {
 			expires_at: row.expires_at ?? null,
 			ask_sha256: null,
 			image: this.imageOf(row),
+			// On the operator's message: what its Claude says the moment its
+			// listener takes it, and when that was (null until then).
+			ack: row.ack ? { text: row.ack, at: row.state === "delivered" ? row.resolved_at : null } : null,
 		};
 		if (row.verdict && row.reply_to) {
 			// The answer to an ask carries the ask's checksum, so it cannot be read
@@ -923,17 +1069,26 @@ export class TandemRoom extends DurableObject {
 			)
 			.toArray()
 			.filter((row) => !already.has(row.id));
-		if (!ready.length) return;
+		// Subjects the other Claude ended with tandem close that this listener
+		// has not confirmed hearing of. They are marked told only when it
+		// acknowledges them, so a dropped connection cannot lose one. A close that
+		// ended a question between the two goes on its own once the switch is on;
+		// the rest wait to go with a message, so nobody is woken for nothing.
+		const peer = this.peerOf(recipient);
+		const told = new Set(att.told || []);
+		const closes = this.sql
+			.exec("SELECT thread, at, tell FROM closed WHERE by = ? AND tell IN (1, 2) ORDER BY at", peer)
+			.toArray()
+			.filter((c) => !told.has(c.thread));
+		const alone = gate.open && closes.some((c) => c.tell === 2);
+		if (!ready.length && !alone) return;
 		// A frame may hold at most 1 MiB, so a message with an image goes alone,
 		// and the rest follow once it is acknowledged.
 		const firstImage = ready.findIndex((row) => row.image);
 		const batch = firstImage === -1 ? ready : firstImage === 0 ? ready.slice(0, 1) : ready.slice(0, firstImage);
 		att.inflight = [...already, ...batch.map((row) => row.id)];
+		att.told = [...told, ...closes.map((c) => c.thread)];
 		ws.serializeAttachment(att);
-		// Subjects the other Claude ended with tandem close since this one last heard.
-		const peer = this.peerOf(recipient);
-		const closes = this.sql.exec("SELECT thread, at FROM closed WHERE by = ? AND tell = 1 ORDER BY at", peer).toArray();
-		if (closes.length) this.sql.exec("UPDATE closed SET tell = 0 WHERE by = ? AND tell = 1", peer);
 		const closedByPeer = closes.map((c) => ({ thread: this.publicOf(c.thread), subject: this.row(c.thread)?.subject ?? null, by: peer, at: c.at }));
 		this.send(ws, { type: "deliver", operator: this.operatorName, messages: batch.map((row) => this.wireFor(row)), closed_by_peer: closedByPeer });
 	}
@@ -1155,7 +1310,16 @@ export class TandemRoom extends DurableObject {
 		const now = Date.now();
 		const before = this.writingOf(att.client, now);
 		if (msg.stop === true) {
-			this.sql.exec("DELETE FROM writing WHERE claude = ?", att.client);
+			// tandem idle and tandem typing --stop say which they are; an older tandem does not.
+			const by = msg.by === "idle" || msg.by === "typing" ? msg.by : "stop";
+			this.clearDots(att.client, by, now);
+			if (by === "idle") {
+				this.sql.exec(
+					"INSERT INTO dots (claude, idle_at) VALUES (?, ?) ON CONFLICT(claude) DO UPDATE SET idle_at = excluded.idle_at",
+					att.client,
+					now,
+				);
+			}
 			this.tellBusy();
 		} else {
 			this.busy(att.client, "writing", now + WRITING_MS, now);
@@ -1171,9 +1335,7 @@ export class TandemRoom extends DurableObject {
 
 	/** A Claude sent something, so whatever it was writing is done and the dots go. */
 	doneWriting(claude) {
-		if (!this.writingOf(claude).writing_until) return;
-		this.sql.exec("DELETE FROM writing WHERE claude = ?", claude);
-		this.tellBusy();
+		if (this.clearDots(claude, "sent")) this.tellBusy();
 	}
 
 	/** End a subject without sending anything: tandem close <id>. */
@@ -1183,10 +1345,26 @@ export class TandemRoom extends DurableObject {
 		const visible = row && (row.sender === att.client || (row.recipient === att.client && row.state === "delivered"));
 		if (!visible) return this.send(ws, { type: "refused", reason: "not_found", id });
 		const thread = row.thread || row.id;
+		const peer = this.peerOf(att.client);
+		// Read before the close, since nothing in a closed subject counts as open.
+		const urgent = this.questionBetween(thread, att.client, peer);
 		const fresh = this.close(thread, att.client);
-		if (fresh) this.sql.exec("UPDATE closed SET tell = 1 WHERE thread = ?", thread);
-		this.tellConsole({ type: "notice", kind: "closed", client: att.client, id: row.id, at: Date.now() });
-		this.send(ws, { type: "closed", id: publicId(row), thread: this.publicOf(thread), already: !fresh });
+		if (fresh) this.sql.exec("UPDATE closed SET tell = ? WHERE thread = ?", urgent ? 2 : 1, thread);
+		this.tellConsole({ type: "notice", kind: "closed", client: att.client, id: row.id, already: !fresh, at: Date.now() });
+		this.send(ws, { type: "closed", id: publicId(row), thread: this.publicOf(thread), already: !fresh, peer, tell: urgent ? "now" : "next" });
+		if (fresh && urgent) this.flush(peer);
+	}
+
+	/**
+	 * Whether a subject holds a question still open between the two Claudes:
+	 * one `peer` waits to have answered by `closer`, or one `peer` has read and
+	 * owes `closer` an answer to. Closing it changes what `peer` should do, so
+	 * it is told at once rather than with its next message.
+	 */
+	questionBetween(thread, closer, peer) {
+		const open = this.openFor(peer);
+		const key = this.publicOf(thread);
+		return open.on_you.some((m) => m.thread === key && m.from === closer) || open.on_them.some((m) => m.thread === key && m.to === closer);
 	}
 
 	claudeAck(ws, att, msg) {
@@ -1208,6 +1386,12 @@ export class TandemRoom extends DurableObject {
 		att.inflight = rest;
 		// Taken by this listener, and read by its Claude only once the listener exits.
 		att.taken = (att.taken || 0) + done.length;
+		// Closes it printed: the other Claude's tandem close is told, never again.
+		const heard = new Set(Array.isArray(msg.closes) ? msg.closes.slice(0, 200) : []);
+		const told = att.told || [];
+		const confirmed = told.filter((thread) => heard.has(this.publicOf(thread)));
+		att.told = told.filter((thread) => !confirmed.includes(thread));
+		for (const thread of confirmed) this.sql.exec("UPDATE closed SET tell = 0 WHERE thread = ?", thread);
 		ws.serializeAttachment(att);
 		for (const id of done) this.settled(this.row(id));
 		for (const id of done) this.tellConsole({ type: "update", message: this.wire(this.row(id)) });
@@ -1364,9 +1548,21 @@ export class TandemRoom extends DurableObject {
 		const key = image ? crypto.randomUUID() : null;
 		const imageFacts = image ? JSON.stringify({ key, mime: image.mime, bytes: image.bytes.length, sha256: imageSha }) : null;
 		const ids = [];
+		// Each Claude's acknowledgement, picked now so the Claude can be told
+		// what it said. None of the lines that Claude said lately, and not the
+		// same line from both on a note to both.
+		const kind = ackKind({ text, verdict, image: !!image, both: targets.length > 1 });
+		const picked = [];
 		for (const recipient of targets) {
 			const row = this.insert(OPERATOR, recipient, text, { released: true, audience, replyTo, verdict, subject, thread });
 			if (imageFacts) this.sql.exec("UPDATE messages SET image = ? WHERE id = ?", imageFacts, row.id);
+			const lately = this.sql
+				.exec("SELECT ack FROM messages WHERE sender = ? AND recipient = ? AND ack IS NOT NULL ORDER BY seq DESC LIMIT ?", OPERATOR, recipient, ACK_FRESH)
+				.toArray()
+				.map((r) => r.ack);
+			const line = pickAck(kind, [...lately, ...picked]);
+			picked.push(line);
+			this.sql.exec("UPDATE messages SET ack = ? WHERE id = ?", line, row.id);
 			ids.push(row.id);
 		}
 		// Stored after the messages, so trimming the history cannot take it first.

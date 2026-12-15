@@ -174,7 +174,7 @@ export class Client {
 	 */
 	async take(ms = 3000, { done = true } = {}) {
 		const d = await this.next("deliver", ms);
-		this.send({ type: "ack", ids: d.messages.map((m) => m.id) });
+		this.send({ type: "ack", ids: d.messages.map((m) => m.id), closes: (d.closed_by_peer || []).map((c) => c.thread) });
 		await this.next("acked");
 		if (done) this.send({ type: "done" });
 		d.messages._at = d._at;
@@ -211,13 +211,29 @@ export async function closeAll() {
  * across a code update.
  */
 export function relayWithoutStamp() {
-	const dir = mkdtempSync(path.join(tmpdir(), "tandem-earlier-"));
+	return relayCopy("tandem-earlier-", (source) => {
+		const parts = source.split("gen: GENERATION, ");
+		eq(parts.length, 3, "the relay stamps both kinds of connection");
+		return parts.join("");
+	});
+}
+
+/** A copy of the relay whose dots run out after `ms`, so a test can watch them run out. */
+export function relayWithShortDots(ms) {
+	return relayCopy("tandem-short-dots-", (source) => {
+		const out = source.replace("const WRITING_MS = 3 * 60_000;", `const WRITING_MS = ${ms};`).replace("const WORKING_MS = 5 * 60_000;", `const WORKING_MS = ${ms};`);
+		eq((out.match(new RegExp(`_MS = ${ms};`, "g")) || []).length, 2, "both kinds of dots are shortened");
+		return out;
+	});
+}
+
+/** A copy of the relay in a folder of its own, with its source changed by `edit`. Remove the folder when done. */
+function relayCopy(prefix, edit) {
+	const dir = mkdtempSync(path.join(tmpdir(), prefix));
 	mkdirSync(path.join(dir, "src"));
 	for (const file of ["package.json", "wrangler.jsonc"]) cpSync(path.join(RELAY_DIR, file), path.join(dir, file));
 	symlinkSync(path.join(RELAY_DIR, "node_modules"), path.join(dir, "node_modules"));
-	const parts = readFileSync(path.join(RELAY_DIR, "src/index.js"), "utf8").split("gen: GENERATION, ");
-	eq(parts.length, 3, "the relay stamps both kinds of connection");
-	writeFileSync(path.join(dir, "src/index.js"), parts.join(""));
+	writeFileSync(path.join(dir, "src/index.js"), edit(readFileSync(path.join(RELAY_DIR, "src/index.js"), "utf8")));
 	return dir;
 }
 
