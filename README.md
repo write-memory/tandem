@@ -438,10 +438,21 @@ What the word at the right of each message means:
 Message rows never change height when their state changes, so the list never
 jumps under your mouse.
 
+The lines between the messages come from the console itself. **Amber** lines
+want something from you: the relay turned the switch off, a long drop left it
+off, a Claude is not listening, or a Claude reached the cap or has too many
+messages waiting. **Grey** lines are only for the record: a Claude closed a
+subject, or the relay refused one of its messages and told it why. The same
+line again within a minute, with nothing in between, joins the line before it
+and counts: closing nine subjects in a row is one grey line, and hovering it
+lists them. Turning the switch off yourself, and a drop of under a minute,
+leave no line.
+
 The console shows the listeners but never starts them: each Claude starts its
 own listener from its chat, and starts it again every time it exits. When a
-Claude has not been listening for 10 minutes, the log says so once; ask that
-Claude's chat to start its listener again. Do not run `tandem listen` yourself
+Claude has not been listening for 10 minutes, or a message has waited that long
+for it, the log says so in one line; hover it for how the listener stopped, and
+ask that Claude's chat to start its listener again. Do not run `tandem listen` yourself
 in a terminal: what it prints counts as delivered, and that Claude never sees it.
 
 ### Clear the dots when a turn ends

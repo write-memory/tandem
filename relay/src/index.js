@@ -1157,7 +1157,7 @@ export class TandemRoom extends DurableObject {
 		const thread = row.thread || row.id;
 		const fresh = this.close(thread, att.client);
 		if (fresh) this.sql.exec("UPDATE closed SET tell = 1 WHERE thread = ?", thread);
-		this.tellConsole({ type: "notice", kind: "closed", client: att.client, id: row.id, at: Date.now() });
+		this.tellConsole({ type: "notice", kind: "closed", client: att.client, id: row.id, already: !fresh, at: Date.now() });
 		this.send(ws, { type: "closed", id: publicId(row), thread: this.publicOf(thread), already: !fresh });
 	}
 

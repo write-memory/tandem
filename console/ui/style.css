@@ -354,6 +354,12 @@ button:not(:disabled) { cursor: pointer; }
 	color: var(--hold);
 	text-align: center;
 }
+/* Only for the record: the Claude was told, and nothing waits on you. */
+.note.quiet {
+	border-color: var(--line);
+	font-weight: 450;
+	color: var(--smoke);
+}
 
 /* A message sits on its sender's side, in its sender's color. */
 .msg {

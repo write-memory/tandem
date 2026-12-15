@@ -886,8 +886,15 @@ await group("J. a Claude says it is writing", (() => {
 			await b.take();
 			const s = await Client.connect("claude-a", "send");
 			await s.next("hello");
+			con.drop("notice");
 			s.send({ type: "close", id: q.id });
 			await s.next("closed");
+			const told = await con.next("notice");
+			eq(told.kind, "closed", "the console is told of the close");
+			eq(told.already, false, "as a fresh close");
+			s.send({ type: "close", id: q.id });
+			eq((await s.next("closed")).already, true, "closing it again changes nothing");
+			eq((await con.next("notice")).already, true, "and the console is told so, so it can leave it out");
 			await s.close();
 			await b.close();
 			con.send({ type: "say", to: "claude-b", text: "J4 next" });
