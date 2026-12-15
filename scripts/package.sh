@@ -21,6 +21,9 @@ if [ -f "$FROM/WebView2Loader.dll" ]; then cp "$FROM/WebView2Loader.dll" "$OUT/"
 
 cp "scripts/READ ME FIRST.txt" "$OUT/"
 
+# No zip with an exe that Windows would refuse to start.
+scripts/check-windows-exes.sh "$OUT"
+
 # No folder inside the zip: unpacked into C:\Tandem, the files land right there.
 (cd "$OUT" && rm -f ../Tandem-windows-x64.zip && zip -q -r ../Tandem-windows-x64.zip .)
 ls -la "$OUT" dist/Tandem-windows-x64.zip

@@ -305,10 +305,10 @@ the folder the zip is in:
 Expand-Archive .\Tandem-windows-x64.zip -DestinationPath C:\Tandem -Force
 ```
 
-To update later: close the console, quit the Tandem Listener (right-click its
-icon, Quit) and have each chat stop its `tandem wait`, unzip the new version
-the same way, then open the console, which starts the Tandem Listener again,
-and have each chat start waiting again.
+To update later: close the console and quit the Tandem Listener (right-click
+its icon, Quit), which also ends each chat's `tandem wait` on that PC. Unzip
+the new version the same way, then open the console, which starts the Tandem
+Listener again, and ask each chat to start its listener again.
 
 | File | Console PC | Each Claude's PC |
 |---|:---:|:---:|
@@ -525,8 +525,12 @@ behind the **^** arrow at first; drag it onto the taskbar to keep it in sight.
 - **Left click** stops listening for every Claude on the PC. Click again to
   start.
 - **Right click** shows how each Claude stands, with Start or Stop for each,
-  Start all or Stop all, and Quit, which stops listening until it is started
-  again.
+  Start all or Stop all, and Quit. Quit stops listening and also ends every
+  chat's `tandem wait` on the PC (exit code 9), so nothing of Tandem is left
+  running there and no `tandem` needs ending in Task Manager. Each chat's
+  listener then stays stopped until you ask it to start again. Stop, unlike
+  Quit, keeps each chat's `tandem wait` running, so Start reaches the chat
+  again without a word from you.
 - **Hover** for each Claude's state in words.
 
 The icon's two dots are the two Claudes, the first one on the left:
@@ -713,6 +717,7 @@ tandem status      --as <client> [<message id>]
 | 6 | The relay refused this PC's secret. |
 | 7 | The relay refused the message because a message for you is unread. Read it, then send again if it still needs sending. |
 | 8 | The `--reply-to` id cannot be answered: it is not a message you received, or you already answered it. Also `close` and `status <id>` with an unknown id. |
+| 9 | `wait`, `listen`: the Tandem Listener on this PC was quit, which ends every listener there. Start it again only when asked. A Tandem Listener that dies without quitting is waited for instead. |
 
 | Environment variable | Use |
 |---|---|
@@ -789,9 +794,9 @@ separate Windows account, or put the console on a PC no Claude works on.
 
 ## Changing things later
 
-- **Update.** Close the console, quit the Tandem Listener (right-click its
-  icon, Quit) and stop the chats' `tandem wait` (Windows will not replace a
-  program that is running), then replace the files in `C:\Tandem`
+- **Update.** Close the console and quit the Tandem Listener (right-click its
+  icon, Quit), which also ends the chats' `tandem wait` (Windows will not
+  replace a program that is running), then replace the files in `C:\Tandem`
   with those from a newer zip. For the relay, run `npx wrangler deploy` in
   `relay`. Secrets, names and history are kept. When an update changes how the
   relay treats its clients, the relay closes every open connection once: the

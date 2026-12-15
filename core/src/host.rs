@@ -57,7 +57,10 @@ use tokio_tungstenite::MaybeTlsStream;
 
 /// A newer `tandem wait` for the same Claude took over (the same code the relay uses).
 pub const CLOSE_TAKEN_OVER: u16 = net::CLOSE_REPLACED;
-/// The Tandem Listener is closing.
+/// The Tandem Listener was quit. A `tandem wait` that gets this ends (exit
+/// code 9) instead of waiting for it to come back, so after Quit nothing of
+/// Tandem keeps running on the PC. A Tandem Listener that dies without
+/// quitting sends nothing, and its waits wait for it to come back.
 pub const CLOSE_QUITTING: u16 = 4005;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -456,8 +459,11 @@ impl Host {
         }
     }
 
-    /// Close every chat's wait and every relay connection, and remove `listener.json`.
+    /// Quit: end every chat's wait (they exit with code 9 rather than wait for
+    /// a Tandem Listener that was quit on purpose), close every relay
+    /// connection, and remove `listener.json`.
     pub async fn shutdown(&self) {
+        let mut waits: Vec<mpsc::UnboundedSender<Out>> = Vec::new();
         let tasks: Vec<JoinHandle<()>> = {
             let mut st = self.lock();
             st.closing = true;
@@ -465,7 +471,8 @@ impl Host {
                 .values_mut()
                 .filter_map(|slot| {
                     if let Some(wait) = slot.wait.take() {
-                        let _ = wait.tx.send(Out::Close(CLOSE_QUITTING, "the Tandem Listener is closing"));
+                        let _ = wait.tx.send(Out::Close(CLOSE_QUITTING, "the Tandem Listener was quit"));
+                        waits.push(wait.tx);
                     }
                     slot.halt(Link::Stopped);
                     slot.task.take()
@@ -473,7 +480,11 @@ impl Host {
                 .collect()
         };
         self.bump();
-        let _ = tokio::time::timeout(Duration::from_secs(3), futures_util::future::join_all(tasks)).await;
+        // Each wait's connection ends once its close frame is out; the process
+        // must not end before that, or the wait would only see a dropped
+        // connection and keep waiting.
+        let closed = futures_util::future::join_all(waits.iter().map(|tx| tx.closed()));
+        let _ = tokio::time::timeout(Duration::from_secs(3), futures_util::future::join(closed, futures_util::future::join_all(tasks))).await;
         if let Some(info) = read_info() {
             if info.port == self.inner.port {
                 let _ = std::fs::remove_file(info_path().unwrap_or_default());

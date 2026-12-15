@@ -20,3 +20,6 @@ cd "$(dirname "$0")/.."
 
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER:-x86_64-w64-mingw32-gcc}"
 cargo build --release --target x86_64-pc-windows-gnu -p tandem -p tandem-console -p tandem-listener
+
+# Fail here, not on the PC it is unzipped on, if an exe lacks the manifest it needs to start.
+scripts/check-windows-exes.sh target/x86_64-pc-windows-gnu/release
