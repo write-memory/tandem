@@ -215,7 +215,7 @@ try {
 		assert(s.stdout.startsWith(`[tandem] held (id ${held.id}). The channel is OFF.`), `the sender is told it is held:\n${s.stdout}`);
 		assert(s.stdout.includes("It is not lost. Do not resend."), "and not to send it again");
 		await waitStatus("H1 can you check", "held");
-		eq((await visibleActs("H1 can you check")).join(","), "Send,Edit,Discard", "buttons");
+		eq((await visibleActs("H1 can you check")).join(","), "Send,Edit,Discard,Copy", "buttons");
 		assert(await row("H1 can you check").evaluate((r) => r.classList.contains("lane-a")), "on claude-a's side");
 		eq(await heldText(), "1 held", "the strip counts it");
 		const receipt = await status("claude-a", held.id);
@@ -333,7 +333,7 @@ try {
 			assert(/Sam can approve or decline it until [^(]+ \(60 minutes from now\)/.test(s.stdout), `until when:\n${s.stdout}`);
 			await waitStatus(`${tag} may I restart`, "asks you");
 			assert(await row(`${tag} may I restart`).evaluate((r, cls) => r.classList.contains(cls) && r.classList.contains("is-ask"), `lane-${side(asker)}`), `on ${asker}'s side, marked as an ask`);
-			eq((await visibleActs(`${tag} may I restart`)).join(","), "Approve,Decline,Reply", "buttons");
+			eq((await visibleActs(`${tag} may I restart`)).join(","), "Approve,Decline,Reply,Copy", "buttons");
 			eq(await heldText(), "1 ask for you", "the strip counts it");
 			const waiting = await status(asker);
 			assert(new RegExp(`waiting on them\\s+${id} to Sam, an ask, sent [^\\n]*, expires [^\\n]*, subject: "${tag} restart"`).test(waiting.stdout), `waiting on Sam in ${asker}'s status:\n${waiting.stdout}`);
@@ -354,7 +354,7 @@ try {
 			assert(r.stdout.includes(`from Sam (typed in the Tandem console), answer to your ask ${id} (ask text sha256 ${hash}): ${verdict}\n`), `the verdict names the ask and its checksum:\n${r.stdout}`);
 			assert(r.stdout.includes(`| ${answer === "approve" ? "Approved." : "Declined."}\n`), "the answer's words");
 			await waitStatus(`${tag} may I restart`, verdict);
-			eq((await visibleActs(`${tag} may I restart`)).join(","), "Reply", "only Reply is left");
+			eq((await visibleActs(`${tag} may I restart`)).join(","), "Reply,Copy", "only Reply and Copy are left");
 			eq(await heldText(), "Nothing is held", "nothing waits for Sam");
 			for (const who of [asker, other]) {
 				const after = await status(who, id);
@@ -497,14 +497,14 @@ try {
 		const id = idOf(s.stdout);
 		assert(/Sam can approve or decline it until [^(]+ \(60 seconds from now\); after that only an answer in words is possible\./.test(s.stdout), `until when:\n${s.stdout}`);
 		await waitStatus("E1 may I rotate", "asks you");
-		eq((await visibleActs("E1 may I rotate")).join(","), "Approve,Decline,Reply", "open: Approve and Decline");
+		eq((await visibleActs("E1 may I rotate")).join(","), "Approve,Decline,Reply,Copy", "open: Approve and Decline");
 		assert((await row("E1 may I rotate").locator(".status").getAttribute("title")).startsWith("Waiting for your answer until "), "the tooltip says until when");
 		for (const who of ["claude-a", "claude-b"]) {
 			assert(/\nstate\s+ask for Sam: not answered yet\. It can be approved or declined until /.test((await status(who, id)).stdout), `${who} sees it open`);
 		}
 
 		await waitStatus("E1 may I rotate", "expired", 75_000);
-		eq((await visibleActs("E1 may I rotate")).join(","), "Reply", "expired: only Reply");
+		eq((await visibleActs("E1 may I rotate")).join(","), "Reply,Copy", "expired: only Reply and Copy");
 		eq(await heldText(), "Nothing is held", "an expired ask is not counted as waiting");
 		await sleep(500);
 		assert(la.running(), "the expiry wakes nobody: the asker's listener is still waiting");
