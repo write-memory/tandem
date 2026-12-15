@@ -237,6 +237,29 @@ pub fn load(client: &str) -> Result<String> {
     }
 }
 
+/// The Claudes this PC holds a secret for, from the environment and the store,
+/// plus the one `tandem init` saved as this PC's default. Sorted, no repeats.
+/// The Tandem Listener listens for each of them.
+pub fn claudes_here() -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (key, value) in std::env::vars() {
+        if let Some(rest) = key.strip_prefix("TANDEM_SECRET_") {
+            if !value.trim().is_empty() {
+                names.push(rest.to_ascii_lowercase().replace('_', "-"));
+            }
+        }
+    }
+    names.extend(store::list());
+    if let Ok(cfg) = crate::config::load() {
+        names.extend(cfg.client);
+    }
+    names.retain(|n| crate::is_claude(n));
+    names.sort();
+    names.dedup();
+    names.retain(|n| matches!(stored(n), Ok(Some(Stored::Plain(_)))));
+    names
+}
+
 /// Fails when `create` with a passphrase could not go ahead: a secret is
 /// already there and `rotate` is not set.
 pub fn check_can_lock(client: &str, rotate: bool) -> Result<()> {
@@ -296,7 +319,7 @@ mod store {
     use std::ptr::null_mut;
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND, FILETIME};
     use windows_sys::Win32::Security::Credentials::{
-        CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+        CredEnumerateW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
     };
 
     pub const NAME: &str = "Windows Credential Manager";
@@ -339,6 +362,41 @@ mod store {
             Ok(secret) if !secret.is_empty() => Ok(Some(secret)),
             _ => bail!("the Tandem entry in Windows Credential Manager is not a Tandem secret. Run tandem init with --rotate"),
         }
+    }
+
+    /// The clients with a Tandem entry. Empty when the store cannot be read.
+    pub fn list() -> Vec<String> {
+        let filter = wide("Tandem/*");
+        let mut count: u32 = 0;
+        let mut found: *mut *mut CREDENTIALW = null_mut();
+        // SAFETY: `filter` is a NUL-terminated UTF-16 string that outlives the call; on success
+        // `found` is an array of `count` credential pointers owned by the system, released with
+        // CredFree below.
+        let ok = unsafe { CredEnumerateW(filter.as_ptr(), 0, &mut count, &mut found) };
+        if ok == 0 || found.is_null() {
+            return Vec::new();
+        }
+        let mut names = Vec::new();
+        // SAFETY: `found` holds `count` valid pointers, each to a CREDENTIALW whose TargetName
+        // is a NUL-terminated UTF-16 string.
+        unsafe {
+            for i in 0..count as usize {
+                let cred = &**found.add(i);
+                if cred.Type != CRED_TYPE_GENERIC || cred.TargetName.is_null() {
+                    continue;
+                }
+                let mut len = 0usize;
+                while *cred.TargetName.add(len) != 0 {
+                    len += 1;
+                }
+                let target = String::from_utf16_lossy(std::slice::from_raw_parts(cred.TargetName, len));
+                if let Some(client) = target.strip_prefix("Tandem/") {
+                    names.push(client.to_string());
+                }
+            }
+            CredFree(found as *const core::ffi::c_void);
+        }
+        names
     }
 
     pub fn write(client: &str, secret: &str) -> Result<()> {
@@ -394,6 +452,13 @@ mod store {
         Ok(if secret.is_empty() { None } else { Some(secret) })
     }
 
+    /// The Keychain cannot be listed without asking: the Tandem Listener goes by
+    /// the environment and the saved default, and learns of others when their
+    /// chat waits.
+    pub fn list() -> Vec<String> {
+        Vec::new()
+    }
+
     pub fn write(client: &str, secret: &str) -> Result<()> {
         let status = Command::new("/usr/bin/security")
             .args(["add-generic-password", "-U", "-a", client, "-s", SERVICE, "-w", secret])
@@ -429,6 +494,16 @@ mod store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
         }
+    }
+
+    /// The clients with a secret file.
+    pub fn list() -> Vec<String> {
+        let Ok(dir) = crate::config::dir() else { return Vec::new() };
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+        entries
+            .filter_map(|e| e.ok()?.file_name().into_string().ok())
+            .filter_map(|name| name.strip_prefix("secret-").map(str::to_string))
+            .collect()
     }
 
     pub fn write(client: &str, secret: &str) -> Result<()> {
