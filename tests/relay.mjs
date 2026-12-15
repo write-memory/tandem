@@ -881,6 +881,179 @@ await group("K. a Claude acknowledges the operator's message itself", (() => {
 	];
 })(), { only: ONLY });
 
+await group("R. acknowledgements first: nothing gets ahead of an acknowledgement the operator is owed", (() => {
+	let con, a, b;
+	const same = (actual, expected, what) => eq(JSON.stringify(actual), JSON.stringify(expected), what);
+	const ack = (claude, id, text) => say(claude, text, { reply_to: id, ack: true });
+	/** The next console "waiting" list. */
+	const waiting = async () => (await con.next("waiting")).waiting;
+	return [
+		["the console learns how long a message may wait: 60 s unless the relay is told otherwise", async () => {
+			con = await Client.connect("console", "");
+			const hello = await con.next("hello");
+			same(hello.limits.ack_hold_s, 60, "60 s");
+			same(hello.waiting, [], "and nothing waits");
+			con.send({ type: "limit", per_minute: 60 });
+			await con.next("state");
+			con.send({ type: "gate", open: true });
+			await con.next("state");
+			a = await Client.connect("claude-a", "listen");
+			await a.next("hello");
+			b = await Client.connect("claude-b", "listen");
+			await b.next("hello");
+		}],
+		["a message for a Claude that owes an acknowledgement waits until it is sent, then goes in right after it", async () => {
+			con.send({ type: "say", to: "both", text: "R2 pitch first, claude-a" });
+			await con.next("message");
+			await con.next("message");
+			const forA = (await a.take())[0];
+			const forB = (await b.take())[0];
+			same((await ack("claude-a", forA.id, "Pitching first.")).waits_for, undefined, "claude-a's acknowledgement goes in at once");
+			same((await con.next("message")).message.text, "Pitching first.", "and the console shows it");
+			const pitch = await say("claude-a", "R2 my pitch");
+			same(pitch.type, "accepted", "the pitch is accepted");
+			same(pitch.waits_for.map((w) => w.claude), ["claude-b"], "but waits for claude-b's acknowledgement");
+			same(pitch.waits_for[0].id, forB.id, "of the operator's message, by the id claude-b knows it by");
+			assert(pitch.waits_until > Date.now() + 50_000, "for at most a minute");
+			const list = await waiting();
+			same(list.length, 1, "the console is told that one message waits");
+			same([list[0].from, list[0].to, list[0].for], ["claude-a", "claude-b", ["claude-b"]], "from whom, to whom, and for whose acknowledgement");
+			await con.none("message", 300);
+			await b.none("deliver", 1);
+			const late = await ack("claude-b", forB.id, "Waiting for claude-a's pitch.");
+			same(late.waits_for, undefined, "claude-b's acknowledgement goes in at once");
+			const first = (await con.next("message")).message;
+			const second = (await con.next("message")).message;
+			same([first.text, second.text], ["Waiting for claude-a's pitch.", "R2 my pitch"], "the acknowledgement first, then the pitch");
+			assert(second.seq > first.seq, "in that order for good");
+			assert(second.sent_at && second.sent_at <= first.at && second.at >= first.at, "the pitch keeps when it was sent and shows when it went in");
+			same(await waiting(), [], "nothing waits any more");
+			same((await b.take())[0].text, "R2 my pitch", "and claude-b gets the pitch after it acknowledged");
+		}],
+		["an acknowledgement of a later message waits behind the acknowledgement of an earlier one", async () => {
+			con.drop("waiting");
+			con.send({ type: "say", to: "claude-b", text: "R3 approved" });
+			await con.next("message");
+			const forB = (await b.take())[0];
+			con.send({ type: "say", to: "claude-a", text: "R3 declined" });
+			await con.next("message");
+			const forA = (await a.take())[0];
+			const early = await ack("claude-a", forA.id, "Fair, the other one wins.");
+			same(early.ack, true, "claude-a's acknowledgement is accepted");
+			same(early.waits_for.map((w) => w.claude), ["claude-b"], "and waits for claude-b's of the earlier message");
+			await con.none("message", 300);
+			same((await ack("claude-b", forB.id, "Approval received.")).waits_for, undefined, "claude-b's goes in at once");
+			const order = [(await con.next("message")).message, (await con.next("message")).message];
+			same(order.map((m) => m.text), ["Approval received.", "Fair, the other one wins."], "in the order the operator sent the messages");
+			same(order.map((m) => m.is_ack), [true, true], "both as acknowledgements");
+		}],
+		["answers and notes to the operator wait too, keep their order, and an answer counts as an acknowledgement", async () => {
+			con.drop("waiting");
+			con.send({ type: "say", to: "both", text: "R4 status?" });
+			await con.next("message");
+			await con.next("message");
+			const forA = (await a.take())[0];
+			const forB = (await b.take())[0];
+			await ack("claude-a", forA.id, "Checking.");
+			same((await con.next("message")).message.text, "Checking.", "claude-a's acknowledgement shows");
+			const answer = await say("claude-a", "R4 all green.", { reply_to: forA.id });
+			same(answer.waits_for.map((w) => w.claude), ["claude-b"], "claude-a's answer waits for claude-b");
+			const note = await say("claude-a", "R4 and one more thing.", { to: "Sam" });
+			same(note.waits_for.map((w) => w.claude), ["claude-b"], "so does its note to the operator");
+			same((await say("claude-a", "R4 again", { reply_to: forA.id })).reason, "already_replied", "a waiting answer is still its one answer");
+			await con.none("message", 300);
+			same((await say("claude-b", "R4 all green here too.", { reply_to: forB.id })).waits_for, undefined, "claude-b answers without acknowledging, and that goes in at once");
+			const order = [(await con.next("message")).message, (await con.next("message")).message, (await con.next("message")).message];
+			same(order.map((m) => m.text), ["R4 all green here too.", "R4 all green.", "R4 and one more thing."], "then what waited, in the order it was sent");
+		}],
+		["the operator's own messages never wait, and nothing waits for a Claude that does not have the message yet", async () => {
+			con.drop("waiting");
+			con.send({ type: "pause", claude: "claude-b", paused: true });
+			await con.next("state");
+			con.send({ type: "say", to: "both", text: "R5 to both" });
+			await con.next("message");
+			await con.next("message");
+			const forA = (await a.take())[0];
+			await b.none("deliver", 300);
+			same((await say("claude-a", "R5 a note before my acknowledgement", { to: "Sam" })).waits_for.map((w) => w.claude), ["claude-a"], "a Claude's own message waits for its own acknowledgement");
+			con.send({ type: "say", to: "claude-a", text: "R5 never mind the note" });
+			same((await con.next("message")).message.text, "R5 never mind the note", "the operator's message goes in at once");
+			await ack("claude-a", forA.id, "Have it.");
+			const order = [(await con.next("message")).message, (await con.next("message")).message];
+			same(order.map((m) => m.text), ["Have it.", "R5 a note before my acknowledgement"], "the acknowledgement, then the note");
+			const never = (await a.take())[0];
+			same((await ack("claude-a", never.id, "Leaving the note as it is.")).waits_for, undefined, "acknowledged too");
+			await con.next("message");
+			const after = await say("claude-a", "R5 claude-b is paused, so it owes nothing yet", { to: "Sam" });
+			same(after.waits_for, undefined, "claude-b, paused, has not been handed the message, so nothing waits for it");
+			await con.next("message");
+		}],
+		["a waiting message is in no history, its receipt says it waits, and a console that opens learns what waits", async () => {
+			con.send({ type: "pause", claude: "claude-b", paused: false });
+			await con.next("state");
+			const forB = (await b.take()).find((m) => m.text === "R5 to both");
+			const held = await say("claude-a", "R6 waits");
+			assert(held.waits_for, "it waits for claude-b");
+			const s = await Client.connect("claude-a", "send");
+			await s.next("hello");
+			s.send({ type: "lookup", id: held.id });
+			const receipt = await s.next("receipt");
+			same(receipt.state, "waiting", "the receipt says it waits");
+			same(receipt.waits_for, [{ claude: "claude-b" }], "for claude-b");
+			same(receipt.waits_until, held.waits_until, "and until when at the latest");
+			await s.close();
+			await con.close();
+			con = await Client.connect("console", "");
+			const hello = await con.next("hello");
+			same(hello.history.some((m) => m.text === "R6 waits"), false, "not in the history yet");
+			same(hello.waiting.map((w) => [w.from, w.for]), [["claude-a", ["claude-b"]]], "but the console knows it waits");
+			con.send({ type: "gate", open: true });
+			await con.next("state");
+			await ack("claude-b", forB.id, "Back, and on it.");
+			const order = [(await con.next("message")).message, (await con.next("message")).message];
+			same(order.map((m) => m.text), ["Back, and on it.", "R6 waits"], "then it goes in");
+			same((await b.take())[0].text, "R6 waits", "and is delivered");
+			await a.close();
+			await b.close();
+			await con.close();
+		}],
+	];
+})(), { only: ONLY, relay: { vars: { TANDEM_ACK_HOLD_S: null } } });
+
+await group("R. acknowledgements first: a wait runs out", (() => {
+	let con, a, b;
+	const same = (actual, expected, what) => eq(JSON.stringify(actual), JSON.stringify(expected), what);
+	return [
+		["a message waits no longer than the relay's limit, and the console is told once that the acknowledgement did not come", async () => {
+			con = await Client.connect("console", "");
+			same((await con.next("hello")).limits.ack_hold_s, 2, "a 2 s limit for this test");
+			con.send({ type: "gate", open: true });
+			await con.next("state");
+			a = await Client.connect("claude-a", "listen");
+			await a.next("hello");
+			b = await Client.connect("claude-b", "listen");
+			await b.next("hello");
+			con.send({ type: "say", to: "claude-b", text: "RR1 for claude-b" });
+			const sam = (await con.next("message")).message;
+			await b.take();
+			const t0 = Date.now();
+			const note = await say("claude-a", "RR1 a note", { to: "Sam" });
+			assert(note.waits_for, "it waits for claude-b");
+			const late = await con.next("ack_late", 4000);
+			same([late.claude, late.id, late.count, late.hold_s], ["claude-b", sam.id, 1, 2], "claude-b did not acknowledge in time, and one message waited for it");
+			const shown = (await con.next("message")).message;
+			same(shown.text, "RR1 a note", "then the note goes in without it");
+			assert(Date.now() - t0 < 3500, "about when the limit ran out");
+			same((await say("claude-a", "RR1 another note", { to: "Sam" })).waits_for, undefined, "nothing waits for it any more");
+			await con.next("message");
+			await con.none("ack_late", 300);
+			await a.close();
+			await b.close();
+			await con.close();
+		}],
+	];
+})(), { only: ONLY, relay: { vars: { TANDEM_ACK_HOLD_S: "2" } } });
+
 await group("J. a Claude says it is writing", (() => {
 	const writing = async (who, stop = false) => {
 		const c = await Client.connect(who, "send");

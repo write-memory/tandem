@@ -43,6 +43,10 @@ export async function startRelay({ keep = false, vars = {}, dir = RELAY_DIR } = 
 		[keyVarFor("console")]: key("console"),
 		[keyVarFor(NAMES[0])]: key(NAMES[0]),
 		[keyVarFor(NAMES[1])]: key(NAMES[1]),
+		// Acknowledgements first is off here: most tests check other rules, and
+		// their Claudes never acknowledge the operator's messages. The tests of
+		// it turn it on (null leaves the setting out: the relay's 60 s).
+		TANDEM_ACK_HOLD_S: "0",
 		...vars,
 	};
 	// The settings and fingerprints are handed to the local relay on its command
