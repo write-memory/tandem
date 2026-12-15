@@ -710,6 +710,7 @@ node relay.mjs       # the relay protocol; add --slow for heartbeats, rate windo
 node cli.mjs         # tandem listen, send and status, with two stand-in Claudes
 node console.mjs     # the console page in Chrome, including "no row ever changes height"
 node app.mjs         # the built console program itself (Linux: WebKitWebDriver and Xvfb)
+node console-cli.mjs # the console page and tandem together, as in a real run (about 2 minutes)
 ```
 
 Each starts its own local relay with `wrangler dev`, so nothing touches a
@@ -717,6 +718,10 @@ deployed one. `cli.mjs` also runs the Windows `tandem.exe` under Wine:
 `TANDEM_WINE=1 TANDEM_BIN=path/to/tandem.exe node cli.mjs`.
 `node screenshots.mjs` remakes the pictures in this README. It plays the
 example conversation in real time, which takes about eight minutes.
+
+What only a run on real PCs with real Claude sessions can show, such as the
+Windows clipboard or a Claude stopping after exit code 4, is in
+[docs/TEST-PLAN.md](docs/TEST-PLAN.md).
 
 ### Third-party pieces in the console
 

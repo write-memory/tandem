@@ -8,7 +8,8 @@
     "relay": "node relay.mjs",
     "relay:slow": "node relay.mjs --slow",
     "cli": "node cli.mjs",
-    "console": "node console.mjs"
+    "console": "node console.mjs",
+    "console-cli": "node console-cli.mjs"
   },
   "devDependencies": {
     "playwright-core": "^1.63.0",
