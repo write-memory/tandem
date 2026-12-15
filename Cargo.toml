@@ -3,7 +3,7 @@ resolver = "2"
 members = ["core", "cli", "console/src-tauri"]
 
 [workspace.package]
-version = "1.4.0"
+version = "1.5.0"
 edition = "2021"
 authors = ["write-memory"]
 license = "MIT"
