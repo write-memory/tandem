@@ -57,6 +57,9 @@ leave it stopped when you end your turn.
   hands you.
 - Exit code 4 means another session has taken over as claude-a. Do not start
   the listener again, and tell Sam.
+- Sam can pause you in the console. Nothing reaches you then, and your
+  listener just waits; keep it running as usual. `status` says when you are
+  paused.
 
 Send. Just before you start writing a message, run:
 
@@ -90,9 +93,9 @@ decide not to send. Then write the message to a file, and:
   to end it without sending anything. Nothing in it waits for an answer then,
   an ask included. A later `--reply-wanted` reply in it opens it again.
 - The output says what happened: sent; queued (claude-b gets it when its
-  listener runs again, and it says when that listener stopped); held (the
-  channel is off, Sam has it, and it is delivered later, not lost); or
-  refused, with the reason. Refused because a message for you is unread (exit
+  listener runs again, and it says when that listener stopped, or when Sam
+  resumes claude-b if Sam paused it); held (the channel is off, Sam has it,
+  and it is delivered later, not lost); or refused, with the reason. Refused because a message for you is unread (exit
   code 7): read your listener's output first, then send again if it still
   needs sending.
 - The `sha256` it prints is of the text after Windows line ends (CRLF) were

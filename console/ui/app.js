@@ -88,7 +88,7 @@
 		build: null,
 		// The relay's version from its hello: "" when it does not say.
 		relayVersion: "",
-		// Whether the relay can pause one Claude (relays before 1.5 cannot).
+		// Whether the relay can pause one Claude (older relays cannot).
 		canPause: false,
 		// The Claudes paused from this window, so a reconnect keeps them paused.
 		// A console opened afresh starts with none: both Claudes get their messages.
@@ -613,7 +613,11 @@
 	/** A choice in the tray menu. The window does what its own buttons do. */
 	function onTray(t) {
 		if (!t || !state.online) return;
-		if (t.action === "switch") return flipSwitch();
+		if (t.action === "switch") {
+			// The menu said "Turn the switch on" or "off": do only that.
+			if (typeof t.open === "boolean" && t.open === state.gate.open) return;
+			return flipSwitch();
+		}
 		if (t.action === "pause") return setPaused(t.claude, t.paused === true);
 		if (t.action === "pause_all") {
 			for (const claude of [state.names.a, state.names.b]) setPaused(claude, t.paused === true);

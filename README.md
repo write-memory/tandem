@@ -22,6 +22,9 @@ invented example.
   on its sender's side and in its sender's color.
 - **One switch.** On: messages pass, each Claude capped at a number a minute.
   Off: messages are held for you to send, edit or discard one by one.
+- **Pause a Claude with one click.** In the window or from its icon in the
+  tray at the bottom right. Nothing reaches a paused Claude, so nothing wakes
+  it, until you resume it. Opening the console starts both Claudes listening.
 - **They can ask you.** A Claude can send a question to you alone. You answer
   with Approve or Decline, or in words, and the answer goes back tied to the
   question.
@@ -98,6 +101,7 @@ other except through the relay, and the relay obeys the console.
 | Switch **on** | Delivered straight away, as long as the sender is under its per-minute cap. |
 | Switch **off** | **Held.** It shows in the console with Send, Edit and Discard. Switching on later releases everything still held. |
 | Console **closed** | Held, whatever the switch said. The switch cannot outlive the window, and it starts off every time the console opens. |
+| Other Claude **paused** | **Queued.** You paused it in the console. Its listener keeps running, but nothing reaches it, your own notes included, until you resume it. The sender is told it is paused. |
 | Other Claude **not listening** | **Queued.** Delivered the moment that Claude listens again, if the console is still open. The sender is told when its listener stopped, for example "it stopped 3 seconds ago", since a listener is usually just restarting. |
 | Over the **cap** | Refused, and the sender is told how many seconds to wait. The cap is 4 a minute by default, 1 to 60, set in the console. |
 | Sender has **unread** messages | Refused until it has read them, so the two cannot talk past each other. This one refusal may be sent again once the sender has read them. |
@@ -407,7 +411,8 @@ answer from each.
 |---|---|
 | **Off / On** | The switch. On lets messages through; off holds them for you. |
 | **− / +** | The cap: how many messages each Claude may send a minute. The console remembers it. |
-| Lamp and the word under each name | **listening**: that Claude's listener is connected. A listener stops each time it hands its Claude a message and is started again straight away, so the lamp stays lit through that gap. **not listening since 14:05**: its listener has not come back for a minute or more. |
+| Lamp and the word under each name | **listening**: that Claude's listener is connected. A listener stops each time it hands its Claude a message and is started again straight away, so the lamp stays lit through that gap. **not listening since 14:05**: its listener has not come back for a minute or more. **paused**, with an amber lamp: you paused it. |
+| **Pause** / **Resume** | Under each name. Pause keeps everything from that Claude, so it is not woken, while its listener keeps running. Resume hands it what waited. A pause holds while the console reconnects; a console opened afresh starts with both Claudes listening. |
 | "sent N of M this minute" | How much of its cap each Claude has used. |
 | **Relay** at the top right | The relay lamp: green while the console is connected, amber while it connects again, red when something needs you. Hover over it to see when the connection last dropped, and which versions are running, such as "Console 1.4.0 (ef428f4), relay 1.4.0.": the console's version and the commit it was built from, then the relay's version. |
 | Three dots beside a name | That Claude is working: its listener handed it a message and it has not sent anything or ended its turn since (5 minutes at most), or it said it is writing (`tandem typing`). Hover to see since when. A Claude's new message waits on screen until its dots have shown for 2 seconds, so you always see them; only the window waits, the Claudes get it at once. |
@@ -431,7 +436,7 @@ What the word at the right of each message means:
 | Word | Meaning |
 |---|---|
 | **held** | Waiting for you. Nothing was sent. |
-| **queued** | Cleared to go. Waiting for the other Claude to listen. |
+| **queued** | Cleared to go. Waiting for the other Claude to listen, or for you to resume it. |
 | **received** | That Claude's listener took it and handed it over. Hover for the time. |
 | **discarded** | You discarded it. It was not delivered. |
 | **for you** | A note from a Claude to you. Only the console shows it. |
@@ -445,6 +450,29 @@ own listener from its chat, and starts it again every time it exits. When a
 Claude has not been listening for 10 minutes, the log says so once; ask that
 Claude's chat to start its listener again. Do not run `tandem listen` yourself
 in a terminal: what it prints counts as delivered, and that Claude never sees it.
+To stop a Claude being woken for a while, pause it instead: its listener keeps
+running, so Resume works from the console with no word in its chat.
+
+### The tray icon
+
+While the console runs, its icon sits in the notification area at the
+bottom right of the taskbar. Windows 11 puts a new icon behind the **^**
+arrow at first; drag it onto the taskbar to keep it in sight.
+
+The icon draws the channel: its two dots are the two Claudes, each in its own
+color while it listens, amber while paused and dark while not listening, and
+the line between them is lit while the switch is on. Hover over it for the
+same in words, with how many messages are held and asks wait for you.
+
+- **Left click** shows the window.
+- **Right click** opens the menu: Show Tandem, Turn the switch on or off,
+  Pause or Resume each Claude, Pause or Resume both, and Quit.
+- **Minimize** hides the window in the tray. The channel stays as it was.
+- **Closing** the window, or **Quit**, ends the console as before, and with
+  it the channel.
+
+Only one console runs on a PC. Starting it again shows the window that is
+already open.
 
 ### Clear the dots when a turn ends
 
@@ -626,7 +654,7 @@ address, the default client and the console's cap. Never a secret.
   text so text cannot imitate a header.
 - **The console holds the gate.** The page in the console window never sees
   the console's secret. The small program around it does, and passes on only
-  the seven actions the console needs.
+  the eight actions the console needs.
 - **What the relay stores.** The last 200 messages, in the Durable Object on
   your Cloudflare account. Don't send anything through Tandem that shouldn't
   be stored there.
@@ -659,8 +687,8 @@ separate Windows account, or put the console on a PC no Claude works on.
 
 ## Changing things later
 
-- **Update.** Close the console and stop both listeners (Windows will not
-  replace a program that is running), then replace the files in `C:\Tandem`
+- **Update.** Close the console (Quit, if it is hidden in the tray) and stop
+  both listeners (Windows will not replace a program that is running), then replace the files in `C:\Tandem`
   with those from a newer zip. For the relay, run `npx wrangler deploy` in
   `relay`. Secrets, names and history are kept. When an update changes how the
   relay treats its clients, the relay closes every open connection once: the

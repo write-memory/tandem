@@ -293,7 +293,10 @@ await test("the tray menu works the window's own controls, and the tray is told 
 	await page.waitForSelector(".channel:not(.open)");
 	await trayWhere((t) => !t.open, "the tray shows the switch off");
 	assert((await page.locator(".switch-note").allTextContents()).some((t) => t.startsWith("You turned the switch off")), "the switch going off from the tray is yours, and the log says so");
-	bridge.tray({ action: "switch" });
+	bridge.tray({ action: "switch", open: false });
+	await sleep(300);
+	eq(await page.getAttribute("#switch", "aria-checked"), "false", "\"Turn the switch off\" leaves an off switch off");
+	bridge.tray({ action: "switch", open: true });
 	await page.waitForSelector(".channel.open");
 	bridge.tray({ action: "bogus" });
 	await sleep(200);
