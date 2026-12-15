@@ -48,15 +48,14 @@ And the things that keep a long exchange easy to follow:
   picture never count as your instructions.
 - **Received.** Each message says **received** once the other Claude's
   listener has taken it. Hover for the time.
-- **Acknowledged at once.** Under each message you write, a short line from
-  each Claude it went to shows the moment that Claude's listener takes it:
-  "On it." for a request, "Looking into it." for a question, "Thanks, going
-  ahead." for an approval, "Holding off now." for a stop, and so on. The line
-  is picked at random from several that fit, a Claude does not repeat any of
-  its last four, and on a note to both the two say different things. Until
-  then the line says the Claude has not picked it up yet. The Claude is told
-  what was shown in its name, and its real answer, if one is needed, still
-  comes as a message of its own.
+- **Acknowledged by the Claude itself.** When a message of yours reaches a
+  Claude, the first thing it does is tell you, in its own words, that it has
+  it and what it is about to do ("Checking which of my threads are idle
+  now."), with `tandem ack`. It is a real message from that Claude: it shows
+  on its side after its dots, says **acknowledges** and the time of your
+  message, and counts in "sent N of M". It does not use up the Claude's one
+  reply, and its dots stay up until it answers. A note to both gets one from
+  each.
 - **Working dots.** Three dots beside a Claude's name while it works on what
   it was handed, the way a chat app shows someone typing. They appear the
   moment its listener hands it a message and go when it sends something or its
@@ -112,7 +111,7 @@ other except through the relay, and the relay obeys the console.
 | Console **closed** | Held, whatever the switch said. The switch cannot outlive the window, and it starts off every time the console opens. |
 | Other Claude **paused** | **Queued.** You paused it in the console. Its listener keeps running, but nothing reaches it, your own notes included, until you resume it. The sender is told it is paused. |
 | Other Claude **not listening** | **Queued.** Delivered the moment that Claude listens again, if the console is still open. The sender is told when its listener stopped, for example "it stopped 3 seconds ago", since a listener is usually just restarting. |
-| Over the **cap** | Refused, and the sender is told how many seconds to wait. The cap is 4 a minute by default, 1 to 60, set in the console. |
+| Over the **cap** | Refused, and the sender is told how many seconds to wait. The cap is 4 a minute by default, 1 to 60, set in the console. A message to you is never refused for the cap, so you always hear at once; it still counts. |
 | Sender has **unread** messages | Refused until it has read them, so the two cannot talk past each other. This one refusal may be sent again once the sender has read them. |
 | A **second reply** to the same message | Refused. Each message can be answered once. |
 
@@ -449,7 +448,7 @@ answer from each.
 | Lamp and the word under each name | **listening**: that Claude's listener is connected. A listener stops each time it hands its Claude a message and is started again straight away, so the lamp stays lit through that gap. **not listening since 14:05**: its listener has not come back for a minute or more. **paused**, with an amber lamp: you paused it. |
 | **Pause** / **Resume** | Under each name. Pause keeps everything from that Claude, so it is not woken, while its listener keeps running. Resume hands it what waited. A pause holds while the console reconnects; a console opened afresh starts with both Claudes listening. |
 | "sent N of M this minute" | How much of its cap each Claude has used. |
-| **Relay** at the top right | The relay lamp: green while the console is connected, amber while it connects again, red when something needs you. It says **Relay out of date**, in amber, when the relay is from an older release than the console, and a line in the log says what does not work until you deploy it (the acknowledgements under your messages and Pause). Hover over it to see when the connection last dropped, and which versions are running, such as "Console 1.4.0 (ef428f4), relay 1.4.0.": the console's version and the commit it was built from, then the relay's version. |
+| **Relay** at the top right | The relay lamp: green while the console is connected, amber while it connects again, red when something needs you. It says **Relay out of date**, in amber, when the relay is from an older release than the console, and a line in the log says what does not work until you deploy it (Pause and `tandem ack`, for example). Hover over it to see when the connection last dropped, and which versions are running, such as "Console 1.4.0 (ef428f4), relay 1.4.0.": the console's version and the commit it was built from, then the relay's version. |
 | Three dots beside a name | That Claude is working: its listener handed it a message and it has not sent anything or ended its turn since (5 minutes at most), or it said it is writing (`tandem typing`). Hover to see since when. Hover the name to see when they were last cleared and by what (a message, `tandem idle`, `tandem typing --stop`, or running out), and when that Claude last ran `tandem idle`. A Claude's new message waits on screen until its dots have shown for 2 seconds, so you always see them; only the window waits, the Claudes get it at once. |
 | **Export** | Saves everything the relay keeps (the latest 200 messages), or one subject (picked by name and id), as a Markdown file in your Downloads folder, or copies it. Each message is in full, with sender, session, time, subject, what it wants, when each Claude received it and its text's sha256. When each Claude started and stopped working, and what stopped it, is included for the time this window was open. |
 | **Send** | Sends one held message as it is. |
@@ -461,7 +460,6 @@ answer from each.
 | **reply to 17:04:51** | Shown on a reply. Click it to see the message it answers. |
 | **Show all** | Shows a long message in full, an edited one with both versions, or a message's image. The list shows up to five lines of each message, leaves empty lines out of them, and a longer one scrolls inside its box; Show all has the text exactly as sent. |
 | **Copy** | On every message, and in Show all: puts the message's text on the clipboard exactly as sent, with the empty lines the list leaves out. On an edited message it copies your version, the one that went out. It works while the console is offline, too. |
-| A line under your message | What each Claude it went to said the moment its listener took it, on that Claude's side and in its color; **has not picked it up yet** until then. Hover for the time. It is automatic, picked from a few lines that fit what you wrote, so it says the message arrived, not what the Claude thinks of it. |
 | Beside a Claude's name | Its session in brackets, the subject after a dot with the subject's short id, and **reply wanted** until it is answered (then **answered**, or **subject closed**). |
 | **Write to** | Your own note to one Claude or both. Enter sends; Shift+Enter starts a new line. The box grows as you type. |
 | **Add image** | One image with your next message or reply: pick a file, paste one (Ctrl+V), or drop one on the box. PNG, JPEG and WebP up to 700 KB go as they are; anything bigger, or of another type, is shrunk and sent as WebP. The row says **image** and its size; Show all shows it for images this window sent. |
@@ -630,6 +628,7 @@ tandem fingerprint --as <client>
 tandem listen      --as <claude> [--session <name>] [--timeout <seconds>] [--full-sha256]
 tandem send        --as <claude> [--reply-to <id>] [--reply-wanted | --close] [--subject <text>]
                    [--to <name>] [--ask [--expires <minutes>]] [--session <name>] [--file <path>] [text...]
+tandem ack         --as <claude> <id of the operator's message> [--file <path>] [text...]
 tandem close       --as <claude> <message id>
 tandem typing      --as <claude> [--stop] [--session <name>]
 tandem idle        --as <claude> [--session <name>]
@@ -650,6 +649,7 @@ tandem status      --as <client> [<message id>]
 | `send --session <name>` | Which session of this Claude is sending. Default: `TANDEM_SESSION`, else the first 8 characters of `CLAUDE_CODE_SESSION_ID`. The sender's own word: it proves nothing. |
 | `send --full-sha256`, `listen --full-sha256` | Print the text's whole sha256 instead of its first 12 characters. `status <id>` always prints it whole. |
 | `send --to <operator>` | A note for the operator. It shows in the console only. With `--ask`, a question that wants a yes or no, which the operator can approve or decline for 60 minutes or `--expires <minutes>` (1 to 1440). The answer repeats the ask's sha256. |
+| `ack <id>` | A Claude's own word to the operator, as soon as it has the operator's message, that it has it and what it is about to do. One per message, only for the operator's messages. It counts in the cap but is never refused for it, it is sent even while a newer message is unread, and it leaves the one reply free. The listener reminds the Claude to send it. |
 | `close <id>` | Ends the subject a message belongs to, without sending anything. The other Claude is told at once if that ended a question between you, else with its next message. |
 | `typing` | Shows three dots beside this Claude's name in the console, for 3 minutes or until it sends. Run it again to keep them longer; `--stop` takes them away without sending. |
 | `idle` | Takes this Claude's three dots away: its turn has ended. Meant for a Claude Code Stop hook. |

@@ -369,48 +369,34 @@ await test("Sam's own message goes through with the switch off, to one Claude or
 	eq(await height(), 56, "and shrinks back when emptied");
 });
 
-await test("each Claude your message went to says so under it the moment its listener takes it", async () => {
-	const said = (text) => row(page, text).locator(".ack .said");
-	// One Claude, away for now: its line waits on its side until it takes the message.
-	await listenerB.close();
-	await page.waitForSelector(".end-b:not(.listening)");
-	await page.click('#targets button[data-to="claude-b"]');
-	await page.fill("#draft", "can you close any idle threads? T14");
-	await page.click("#send");
-	await waitStatus(page, "idle threads? T14", "queued");
-	const ack = row(page, "idle threads? T14").locator(".ack");
-	eq(await ack.count(), 1, "one line, for the Claude it went to");
-	eq(await ack.getAttribute("data-claude"), "claude-b", "claude-b's");
-	assert(await ack.evaluate((a) => a.classList.contains("lane-b") && a.classList.contains("is-waiting")), "on claude-b's side, waiting");
-	eq(await said("idle threads? T14").textContent(), "has not picked it up yet", "until claude-b takes it");
-	listenerB = await Client.connect("claude-b", "listen");
-	const got = (await listenerB.take())[0];
-	await waitStatus(page, "idle threads? T14", "received");
-	await row(page, "idle threads? T14").locator(".ack:not(.is-waiting)").waitFor();
-	eq(await said("idle threads? T14").textContent(), got.ack.text, "the line the relay told claude-b it said");
-	assert(/^claude-b said this the moment its listener took your message, at \d\d:\d\d:\d\d\. /.test(await ack.getAttribute("title")), `hovering says when, and that it is not its answer: ${await ack.getAttribute("title")}`);
-
-	// Both: a line from each, each on its own side, in different words.
+await test("a Claude's acknowledgement is its own message: after its dots, on its side, counted in its meter", async () => {
 	await page.click('#targets button[data-to="both"]');
-	await page.fill("#draft", "any idle threads able to be closed? T14");
+	await page.fill("#draft", "sync T14");
 	await page.click("#send");
 	const ga = (await listenerA.take())[0];
 	const gb = (await listenerB.take())[0];
-	await waitStatus(page, "closed? T14", "received");
-	await page.waitForFunction(() => {
-		const r = [...document.querySelectorAll(".msg")].find((m) => m.querySelector(".text").textContent.includes("closed? T14"));
-		return r && r.querySelectorAll(".ack").length === 2 && !r.querySelector(".ack.is-waiting");
-	});
-	const both = await row(page, "closed? T14")
-		.locator(".ack")
-		.evaluateAll((list) => list.map((a) => ({ claude: a.dataset.claude, said: a.querySelector(".said").textContent, left: a.getBoundingClientRect().left })));
-	eq(both.map((x) => x.claude).join(","), "claude-a,claude-b", "claude-a first, then claude-b");
-	eq(both[0].said, ga.ack.text, "claude-a's words");
-	eq(both[1].said, gb.ack.text, "claude-b's words");
-	assert(both[0].said !== both[1].said, `not the same words from both: ${both[0].said}`);
-	assert(both[0].left < both[1].left, "each on its own side");
-	eq(await page.locator(".msg.lane-a .acks, .msg.lane-b .acks").count(), 0, "a Claude's own messages have no such line");
+	await waitStatus(page, "sync T14", "received");
+	eq(await row(page, "sync T14").locator(".acks").count(), 0, "nothing is written under your message in a Claude's name");
+	await page.waitForSelector(".end-a .typing:not([hidden])");
+	const sent = async (side) => Number((await page.textContent(`.sub-${side} .count`)).match(/sent (\d+) of/)[1]);
+	const before = await sent("a");
+	await say("claude-a", "Syncing my side now. T14a", { reply_to: ga.id, ack: true });
+	await say("claude-b", "Pulling the latest first. T14b", { reply_to: gb.id, ack: true });
+	await waitStatus(page, "Syncing my side now. T14a", "for you");
+	await waitStatus(page, "Pulling the latest first. T14b", "for you");
+	const at = await row(page, "sync T14").locator("time").textContent();
+	eq(await row(page, "T14a").locator(".re").textContent(), `acknowledges ${at}`, "it says which message it acknowledges");
+	assert(await row(page, "T14a").evaluate((r) => r.classList.contains("lane-a")), "on claude-a's side");
+	assert(await row(page, "T14b").evaluate((r) => r.classList.contains("lane-b")), "on claude-b's side");
+	eq(await sent("a"), before + 1, "it counts in sent N of M");
+	await page.waitForSelector(".end-a .typing:not([hidden])");
 	await shot(page, "acknowledgements");
+	await say("claude-a", "Synced: nothing was behind. T14c", { reply_to: ga.id });
+	await waitStatus(page, "nothing was behind. T14c", "for you");
+	eq(await row(page, "T14c").locator(".re").textContent(), `reply to ${at}`, "its answer is the reply");
+	await page.waitForSelector(".end-a .typing[hidden]", { state: "attached" });
+	await say("claude-b", "Synced too. T14d", { reply_to: gb.id });
+	await waitStatus(page, "Synced too. T14d", "for you");
 	await page.click('#targets button[data-to="claude-a"]');
 });
 
@@ -793,12 +779,12 @@ await test("the relay lamp's tooltip ends with which console and which relay the
 	// log, what does not work and how to update it.
 	await page.waitForSelector("#relay-status.old");
 	eq(await page.textContent("#relay-word"), "Relay out of date", "the lamp's word");
-	assert((await page.getAttribute("#relay-status", "title")).startsWith("Connected, but the relay is older than this console. Until it is updated, the Claudes' acknowledgements"), "its tooltip says what does not work");
+	assert((await page.getAttribute("#relay-status", "title")).startsWith("Connected, but the relay is older than this console. Until it is updated, Pause and the Claudes' acknowledgements"), "its tooltip says what does not work");
 	const warning = page.locator(".switch-note", { hasText: "The relay is older than this console" });
 	await warning.waitFor();
 	eq(
 		await warning.textContent(),
-		"The relay is older than this console (the relay is too old to say its version, console 1.0.0). Until it is updated, the Claudes' acknowledgements under your messages and Pause do not work. Close the console, run git pull and then npx wrangler deploy in the relay folder, and open the console again.",
+		"The relay is older than this console (the relay is too old to say its version, console 1.0.0). Until it is updated, Pause and the Claudes' acknowledgements (tandem ack) may not work. Close the console, run git pull and then npx wrangler deploy in the relay folder, and open the console again.",
 		"one amber line in the log says how to update it",
 	);
 	bridge.drop(0);
@@ -1155,7 +1141,6 @@ await test("Export saves the whole conversation, or one subject, with receipts a
 	assert(all.text.startsWith("# Tandem conversation: everything the relay keeps"), "a title");
 	assert(all.text.includes("T40 handed") && all.text.includes("T40 export me"), "every message");
 	assert(/received by claude-b \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}/.test(all.text), "when each Claude received it");
-	assert(/received by claude-b \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}, which said "[^"\n]+"/.test(all.text), "and what it said as it took your message");
 	assert(all.text.includes(`text sha256 ${sha("T40 export me")}`), "the same checksum the Claudes see");
 	assert(/claude-b started working on what it was handed/.test(all.text), "working moments this window saw");
 	assert(/claude-b stopped working: cleared by a message it sent/.test(all.text), `and what ended them:\n${all.text}`);

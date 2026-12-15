@@ -469,7 +469,7 @@
 	}
 
 	const UPDATE_RELAY =
-		"Until it is updated, the Claudes' acknowledgements under your messages and Pause do not work. Close the console, run git pull and then npx wrangler deploy in the relay folder, and open the console again.";
+		"Until it is updated, Pause and the Claudes' acknowledgements (tandem ack) may not work. Close the console, run git pull and then npx wrangler deploy in the relay folder, and open the console again.";
 
 	/** "1.5.0" as [1, 5, 0], to compare releases. */
 	const release = (v) => String(v || "").split(".").map((n) => parseInt(n, 10) || 0);
@@ -943,7 +943,7 @@
 			const facts = [];
 			if (m.reply_to) {
 				const r = byId.get(m.reply_to);
-				facts.push(`reply to ${m.reply_to}${r ? ` (${person(r.from)}, ${stamp(r.at)})` : ""}`);
+				facts.push(`${m.is_ack ? "acknowledges" : "reply to"} ${m.reply_to}${r ? ` (${person(r.from)}, ${stamp(r.at)})` : ""}`);
 			}
 			if (m.ask) facts.push(`an ask${m.answer?.verdict ? `, ${m.answer.verdict}` : ""}${m.expires_at ? `, open until ${stamp(m.expires_at)}` : ""}`);
 			else if (m.reply_wanted) facts.push("reply wanted");
@@ -953,8 +953,7 @@
 			for (const c of copies) {
 				const who = person(c.to);
 				if (isOperator(c.to)) continue;
-				const said = c.ack?.at ? `, which said "${c.ack.text}"` : "";
-				facts.push(c.state === "delivered" && c.resolved_at ? `received by ${who} ${stamp(c.resolved_at)}${said}` : `${who}: ${labelOf(c)}`);
+				facts.push(c.state === "delivered" && c.resolved_at ? `received by ${who} ${stamp(c.resolved_at)}` : `${who}: ${labelOf(c)}`);
 			}
 			if (m.image) facts.push(`image ${m.image.mime}, ${Math.round(m.image.bytes / 1024)} KB, sha256 ${m.image.sha256}`);
 			facts.push(`text sha256 ${await sha256(m.text)}`);
@@ -1080,7 +1079,7 @@
 
 	/** Whether a message was answered by the one it went to. */
 	const answered = (m) => {
-		for (const other of state.messages.values()) if (other.reply_to === m.id && other.from === m.to && other.state !== "discarded") return true;
+		for (const other of state.messages.values()) if (other.reply_to === m.id && other.from === m.to && other.state !== "discarded" && !other.is_ack) return true;
 		return false;
 	};
 
@@ -1174,7 +1173,9 @@
 			re.type = "button";
 			re.className = "re";
 			re.dataset.ref = m.reply_to;
-			re.textContent = original ? `reply to ${clock.format(new Date(original.at))}` : "reply";
+			// An acknowledgement says so, so it is not taken for the answer.
+			re.dataset.word = m.is_ack ? "acknowledges" : "reply to";
+			re.textContent = original ? `${re.dataset.word} ${clock.format(new Date(original.at))}` : m.is_ack ? "acknowledges" : "reply";
 			re.title = original ? original.text.split("\n")[0].slice(0, 200) : "The message it answers is no longer in the list.";
 			re.disabled = !original;
 			from.append(re);
@@ -1230,31 +1231,12 @@
 		body.append(sizer, text);
 
 		row.append(meta, body);
-		if (mine && m.ack) {
-			// One line under your message for each Claude it went to, on that
-			// Claude's side: what it says the moment its listener takes it. The
-			// line is there from the start, so the row never grows.
-			const acks = document.createElement("footer");
-			acks.className = "acks";
-			for (const claude of m.also_to ? [state.names.a, state.names.b] : [m.to]) {
-				const ack = document.createElement("span");
-				ack.className = `ack ${claude === state.names.a ? "lane-a" : "lane-b"}`;
-				ack.dataset.claude = claude;
-				const who = document.createElement("b");
-				who.textContent = claude;
-				const said = document.createElement("span");
-				said.className = "said";
-				ack.append(who, said);
-				acks.append(ack);
-			}
-			row.append(acks);
-		}
 		ui.log.append(row);
 		state.rows.set(m.id, row);
 		ui.empty.hidden = true;
 		// A reply that showed first names this message now that it is here.
 		for (const re of ui.log.querySelectorAll(`.re[data-ref="${CSS.escape(m.id)}"]:disabled`)) {
-			re.textContent = `reply to ${clock.format(new Date(m.at))}`;
+			re.textContent = `${re.dataset.word || "reply to"} ${clock.format(new Date(m.at))}`;
 			re.title = m.text.split("\n")[0].slice(0, 200);
 			re.disabled = false;
 		}
@@ -1304,20 +1286,6 @@
 							: "Waiting for your answer. Only you see this.",
 						expired: "Approve and Decline are no longer possible. You can still answer in words with Reply.",
 					}[label] || "";
-		for (const ack of row.querySelectorAll(".ack")) {
-			const claude = ack.dataset.claude;
-			const c = copies.find((copy) => copy.to === claude);
-			const said = c?.ack?.at ? c.ack.text : "";
-			const gone = c?.state === "discarded";
-			ack.classList.toggle("is-waiting", !said && !gone);
-			ack.classList.toggle("is-gone", gone);
-			ack.querySelector(".said").textContent = said || (gone ? "" : "has not picked it up yet");
-			ack.title = said
-				? `${claude} said this the moment its listener took your message, at ${clock.format(new Date(c.ack.at + state.skew))}. Its answer, if one is needed, comes as a message of its own.`
-				: gone
-					? ""
-					: `${claude}'s listener has not taken this message yet.`;
-		}
 		// Height comes from the text as first written, shown or not.
 		row.querySelector(".sizer").textContent = preview(m.original ?? m.text) || " ";
 		row.querySelector(".text").textContent = preview(m.text);

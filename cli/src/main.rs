@@ -159,6 +159,23 @@ enum Command {
         /// The message
         text: Vec<String>,
     },
+    /// Tell the operator, in a few words of your own, that you have their message and what you are about to do. Send it right after starting your listener again, before you start on the work. It is a real message, counted against your cap, and it does not use up your one reply
+    #[command(after_help = EXIT_CODES)]
+    Ack {
+        /// Which Claude this is (one of the two names in the relay's TANDEM_CLAUDES). Default: TANDEM_CLIENT, else the name saved by tandem init
+        #[arg(long = "as", value_name = "CLIENT")]
+        client: Option<String>,
+        /// Which session of this Claude this is (see send --session). Default: TANDEM_SESSION, else the start of CLAUDE_CODE_SESSION_ID
+        #[arg(long, value_name = "NAME")]
+        session: Option<String>,
+        /// Read the words from this UTF-8 file instead of the arguments
+        #[arg(long, value_name = "PATH")]
+        file: Option<PathBuf>,
+        /// The id of the operator's message you are acknowledging
+        id: String,
+        /// A few words of your own: that you have it, and what you are about to do
+        text: Vec<String>,
+    },
     /// End the subject a message belongs to, without sending anything. A question asked in it later with --reply-wanted opens it again
     #[command(after_help = EXIT_CODES)]
     Close {
@@ -244,7 +261,22 @@ async fn run(command: Command) -> Result<i32> {
             listen(&claude(client)?, session_name(session)?, (timeout > 0).then_some(timeout), full_sha256).await
         }
         Command::Send { client, reply_to, to, ask, expires, reply_wanted, close, subject, session, file, full_sha256, text } => {
-            let how = Outgoing { reply_to, to, ask, expires, reply_wanted, close, subject, session: session_name(session)?, full_sha256 };
+            let how = Outgoing { reply_to, to, ask, expires, reply_wanted, close, subject, session: session_name(session)?, full_sha256, ack: false };
+            send(&claude(client)?, how, file, text).await
+        }
+        Command::Ack { client, session, file, id, text } => {
+            let how = Outgoing {
+                reply_to: Some(id),
+                to: None,
+                ask: false,
+                expires: None,
+                reply_wanted: false,
+                close: false,
+                subject: None,
+                session: session_name(session)?,
+                full_sha256: false,
+                ack: true,
+            };
             send(&claude(client)?, how, file, text).await
         }
         Command::Close { client, session, id } => close(&claude(client)?, session_name(session)?, &id).await,
@@ -721,7 +753,7 @@ async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>, f
                         );
                         closes += 1;
                     }
-                    print!("{}", render(&operator, &messages, full));
+                    print!("{}", render(client, &operator, &messages, full));
                     let _ = std::io::stdout().flush();
                     printed += messages.len() as u64;
                     let now = Instant::now();
@@ -734,7 +766,7 @@ async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>, f
 }
 
 /// What the Claude session reads for each message.
-fn render(operator: &str, messages: &[Value], full: bool) -> String {
+fn render(client: &str, operator: &str, messages: &[Value], full: bool) -> String {
     let mut out = String::new();
     for m in messages {
         let id = one_line(m["id"].as_str().unwrap_or("?"));
@@ -791,13 +823,11 @@ fn render(operator: &str, messages: &[Value], full: bool) -> String {
             stamps(m["at"].as_i64().unwrap_or(0)),
             if full { secret::fingerprint(m["text"].as_str().unwrap_or("")) } else { text_hash(m["text"].as_str().unwrap_or("")) }
         ));
-        // The relay picked a short acknowledgement for the operator's message,
-        // which the console shows from this Claude as the listener takes it.
-        if let Some(ack) = m["ack"]["text"].as_str().filter(|_| from_operator) {
-            let said: String = one_line(ack).chars().take(80).collect();
+        // The operator waits to hear that the message arrived: the Claude says so
+        // itself, in its own words, before it starts on the work.
+        if from_operator {
             out.push_str(&format!(
-                "[tandem] {operator} already sees {} from you under this message, shown as your listener took it. No need to say you have it.\n",
-                quoted(&said)
+                "[tandem] {operator} is waiting to hear that you have this. Right after starting your listener again, before anything else: tandem ack --as {client} {id} \"<a few words of your own: that you have it, and what you are about to do>\". Then do it, and answer with tandem send --as {client} --reply-to {id}.\n"
             ));
         }
         // Every line of the body is prefixed, so the body cannot imitate a [tandem] line.
@@ -859,6 +889,8 @@ struct Outgoing {
     subject: Option<String>,
     session: Option<String>,
     full_sha256: bool,
+    /// tandem ack: an acknowledgement of the operator's message in reply_to.
+    ack: bool,
 }
 
 async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<String>) -> Result<i32> {
@@ -881,6 +913,9 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
     // than its last line end: a file of the text plus one LF hashes the same
     // way most tools are used to.
     let changed = from_file && raw != text && raw != format!("{text}\n");
+    if text.is_empty() && how.ack {
+        bail!("say it in a few words of your own. Usage: tandem ack --as {client} <id> \"<that you have it, and what you are about to do>\"");
+    }
     if text.is_empty() {
         bail!("nothing to send. Usage: tandem send --as {client} --file <path>");
     }
@@ -922,6 +957,9 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
     if how.close {
         message["close"] = json!(true);
     }
+    if how.ack {
+        message["ack"] = json!(true);
+    }
     if let Some(subject) = &how.subject {
         message["subject"] = json!(one_line(subject).trim());
     }
@@ -954,7 +992,17 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
         let peer = one_line(reply["to"].as_str().unwrap_or("the other Claude"));
         let closed = reply["channel"] == "no_console";
         let now = reply["now"].as_i64().unwrap_or(0);
-        let line = if to_operator {
+        let original = one_line(reply["reply_to"].as_str().unwrap_or("?"));
+        let line = if to_operator && how.ack && reply["ack"].as_bool() == Some(true) {
+            format!(
+                "acknowledged {operator}'s message {original} (id {id}). It shows in the Tandem console now. Your one reply to it is still free: answer with tandem send --as {client} --reply-to {original} when you have something."
+            )
+        } else if to_operator && how.ack {
+            // A relay from before tandem ack takes it as an ordinary reply.
+            format!(
+                "sent to {operator} as your reply to {original} (id {id}), not as an acknowledgement: the relay is too old for tandem ack. Tell {operator} the relay needs deploying, and send anything more with --to {operator}."
+            )
+        } else if to_operator {
             let kind = if reply["ask"].as_bool().unwrap_or(false) {
                 let until = match reply["expires_at"].as_i64() {
                     Some(at) => format!(
@@ -1001,7 +1049,7 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
             }
         };
         println!("[tandem] {line}");
-        if let Some(original) = reply["reply_to"].as_str() {
+        if let Some(original) = reply["reply_to"].as_str().filter(|_| !how.ack) {
             let ends = if reply["closes"].as_bool().unwrap_or(false) { ". The subject is closed" } else { "" };
             println!("[tandem] in reply to {}{ends}", one_line(original));
         }
@@ -1052,6 +1100,15 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
         }
         Some("close_needs_reply") => "refused: --close ends the subject of a message you answer. Add --reply-to <id>.".to_string(),
         Some("close_and_reply_wanted") => "refused: a message cannot both want a reply and close its subject.".to_string(),
+        Some("already_acked") => format!(
+            "refused: you already acknowledged {} (as {}). Once per message: answer it with tandem send --as {client} --reply-to {} when you have something.",
+            one_line(reply["id"].as_str().unwrap_or("?")),
+            one_line(reply["ack"].as_str().unwrap_or("?")),
+            one_line(reply["id"].as_str().unwrap_or("?"))
+        ),
+        Some("ack_needs_operator_message") => format!(
+            "refused: tandem ack is only for a message from {operator}. Answer the other Claude with tandem send --reply-to <id>."
+        ),
         Some("already_replied") => format!(
             "refused: you already replied to {} (your reply is {}). One reply per message.",
             one_line(reply["id"].as_str().unwrap_or("?")),
@@ -1073,7 +1130,7 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
     println!("[tandem] {line} The message was not sent.");
     Ok(match reason {
         "unread" => EXIT_UNREAD,
-        "not_found" | "already_replied" => EXIT_BAD_REPLY,
+        "not_found" | "already_replied" | "already_acked" | "ack_needs_operator_message" => EXIT_BAD_REPLY,
         _ => EXIT_REFUSED,
     })
 }

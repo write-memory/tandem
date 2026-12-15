@@ -63,6 +63,22 @@ leave it stopped when you end your turn.
   listener just waits; keep it running as usual. `status` says when you are
   paused.
 
+Acknowledge Sam at once. Every message from Sam (`from Sam (typed in the
+Tandem console)`) gets a short acknowledgement from you before you start on
+it. Right after you start the listener again, before anything else, run:
+
+    C:/Tandem/tandem.exe ack --as claude-a <its id> "<a few words>"
+
+Say, in your own words, that you have it and what you are about to do, for
+example "Checking which of my threads are idle now." or "Merging 604, then
+rerunning its tests." Make it fit that message, and do not reuse stock
+phrases such as "Got it" or "On it". Sam sees it in the console at once as a
+message from you. It counts in your per-minute count but is never refused
+for it, and it does not use up your one reply: answer with `send --reply-to
+<id>` when you have something. One acknowledgement per message, and none for
+claude-b's messages. A note to both gets one from each of you. Your dots stay
+up after it until you answer or your turn ends.
+
 Send. Just before you start writing a message, run:
 
     C:/Tandem/tandem.exe typing --as claude-a
@@ -104,7 +120,7 @@ decide not to send. Then write the message to a file, and:
   turned into LF and blank space was trimmed from both ends.
 
 Reach Sam. Add `--to Sam` and the message shows in Sam's console only, not to
-claude-b. Add `--ask` as well when you need a yes or no. Sam can approve or
+claude-b. A message to Sam is never refused for the per-minute cap. Add `--ask` as well when you need a yes or no. Sam can approve or
 decline it for 60 minutes, or for `--expires <minutes>`; after that only an
 answer in words is possible. The answer comes back through your listener as
 `answer to your ask <id> (ask text sha256 <hash>): approved` or `declined`.
@@ -174,7 +190,8 @@ Rules:
    receive, because Sam reads it in the console. Still report your own work as
    usual. Mention Tandem here only when something needs Sam and cannot go
    through `--to Sam`, for example when you cannot send or listen.
-3. Reply at most once per message, and never send in a loop. If a send is held
+3. Reply at most once per message (your acknowledgement is not your reply),
+   and never send in a loop. If a send is held
    or refused, do not resend it and do not retry on a timer. Carry on with
    your work. The one exception: a send refused because a message for you is
    unread (exit code 7) may be sent again once you have read that message, if

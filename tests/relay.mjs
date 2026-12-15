@@ -780,101 +780,88 @@ await group("I. images from the console", (() => {
 	];
 })(), { only: ONLY });
 
-await group("K. each Claude acknowledges the operator's message as it takes it", (() => {
+await group("K. a Claude acknowledges the operator's message itself", (() => {
 	let con, a, b;
-	// The lines the relay picks from, read from its own source.
-	const source = readFileSync(path.join(RELAY_DIR, "src/index.js"), "utf8");
-	const lines = (kind) => JSON.parse(source.match(new RegExp(`^\\t${kind}: (\\[.*\\]),$`, "m"))[1]);
-	/** Say something to one Claude or both; return what the console was shown and what each Claude got. */
-	const sayAndTake = async (to, text, extra = {}) => {
-		con.send({ type: "say", to, text, ...extra });
-		const shown = [(await con.next("message")).message];
-		if (to === "both") shown.push((await con.next("message")).message);
-		const got = {};
-		if (to === "both" || to === "claude-a" || extra.reply_to) got.a = (await a.take())[0];
-		if (to === "both" || to === "claude-b") got.b = (await b.take())[0];
-		return { shown, got };
-	};
+	const ack = (claude, id, text, extra = {}) => say(claude, text, { reply_to: id, ack: true, ...extra });
 	return [
-		["the line is picked when the message is sent, shown once the listener takes it, and the Claude is told it", async () => {
+		["an acknowledgement is the Claude's own message to the operator, and leaves its reply free", async () => {
 			con = await Client.connect("console", "");
 			await con.next("hello");
 			con.send({ type: "limit", per_minute: 60 });
 			await con.next("state");
+			a = await Client.connect("claude-a", "listen");
+			await a.next("hello");
 			b = await Client.connect("claude-b", "listen");
 			await b.next("hello");
 			con.send({ type: "say", to: "claude-a", text: "can you close any idle threads?" });
-			const shown = (await con.next("message")).message;
-			assert(lines("request").includes(shown.ack?.text), `a line for a request: ${JSON.stringify(shown.ack)}`);
-			eq(shown.ack.at, null, "not shown yet: claude-a is not listening");
-			a = await Client.connect("claude-a", "listen");
-			await a.next("hello");
+			const sam = (await con.next("message")).message;
+			assert(!("ack" in sam), "the relay writes nothing in a Claude's name");
 			const got = (await a.take())[0];
-			eq(got.ack.text, shown.ack.text, "the Claude is told what it said");
-			let taken;
-			for (;;) {
-				taken = (await con.next("update")).message;
-				if (taken.id === shown.id && taken.state === "delivered") break;
-			}
-			eq(taken.ack.text, shown.ack.text, "the same line");
-			eq(taken.ack.at, taken.resolved_at, "shown the moment its listener took it");
-			await con.close();
-			con = await Client.connect("console", "");
-			const again = (await con.next("hello")).history.find((m) => m.id === shown.id);
-			eq(JSON.stringify(again.ack), JSON.stringify(taken.ack), "kept in the history");
-		}],
-		["a note to both gets a different line from each Claude, for its own part", async () => {
-			con.drop("update");
-			const { shown, got } = await sayAndTake("both", "any idle threads able to be closed?");
-			const said = [got.a.ack.text, got.b.ack.text];
-			for (const line of said) assert(lines("question_both").includes(line), `a line for a question to both: ${line}`);
-			assert(said[0] !== said[1], `the two Claudes do not say the same thing: ${said.join(" / ")}`);
-			eq(shown.map((m) => m.ack.text).sort().join("|"), [...said].sort().join("|"), "the console has both");
-		}],
-		["the line fits the kind of message, and one Claude does not repeat a line within four messages", async () => {
-			con.drop("update");
-			const kinds = [
-				["thanks!", "thanks"],
-				["stop", "stop"],
-				["don't approve the ruleset change until 604 is in", "stop"],
-				["yes, go ahead", "approved"],
-				["no", "declined"],
-				["why is the build red?", "question"],
-				["merge 604 and rerun the suite", "request"],
-				["sync", "request"],
-				["485 went into main during the hold", "note"],
-			];
-			for (const [text, kind] of kinds) {
-				const said = (await sayAndTake("claude-b", text)).got.b.ack.text;
-				assert(lines(kind).includes(said), `"${text}" is ${kind}: got "${said}"`);
-			}
-			const picture = (await sayAndTake("claude-b", "", { image: { mime: "image/png", data: PNG.toString("base64") } })).got.b.ack.text;
-			assert(lines("image").includes(picture), `a picture alone: ${picture}`);
-			const said = [];
-			for (let i = 0; i < 12; i++) said.push((await sayAndTake("claude-b", `check thing ${i}`)).got.b.ack.text);
-			for (let i = 1; i < said.length; i++) {
-				const lately = said.slice(Math.max(0, i - 4), i);
-				assert(!lately.includes(said[i]), `"${said[i]}" again within four messages: ${said.join(" / ")}`);
-			}
-			assert(new Set(said).size >= 5, `plenty of different lines: ${said.join(" / ")}`);
-		}],
-		["Approve and Decline get a line of their own, and a Claude's message has none", async () => {
-			con.drop("update");
+			assert(!("ack" in got), "and tells the Claude nothing it did not say");
 			con.drop("message");
-			const ask = await say("claude-a", "K4 may I merge?", { to: "Sam", ask: true });
-			eq((await con.next("message")).message.ack, null, "a Claude's note to the operator has no line");
-			const yes = (await sayAndTake("claude-a", "Sounds fine.", { reply_to: ask.id, verdict: "approved" })).got.a.ack.text;
-			assert(lines("approved").includes(yes), `approved: ${yes}`);
-			const ask2 = await say("claude-a", "K4 may I deploy?", { to: "Sam", ask: true });
-			await con.next("message");
-			const no = (await sayAndTake("claude-a", "Not now.", { reply_to: ask2.id, verdict: "declined" })).got.a.ack.text;
-			assert(lines("declined").includes(no), `declined: ${no}`);
+			const r = await ack("claude-a", got.id, "Checking which threads are idle now.");
+			eq(r.type, "accepted", "accepted");
+			eq(r.ack, true, "as an acknowledgement");
+			eq(r.to, "operator", "for the operator");
+			eq(r.reply_to, got.id, "of that message");
+			const shown = (await con.next("message")).message;
+			eq(shown.from, "claude-a", "the console shows it from claude-a");
+			eq(shown.to, "operator", "to the operator");
+			eq(shown.is_ack, true, "as an acknowledgement");
+			eq(shown.reply_to, sam.id, "tied to the operator's message");
+			eq(shown.text, "Checking which threads are idle now.", "in the Claude's own words");
+			await b.none("deliver", 300);
+			const reply = await say("claude-a", "Closed three idle threads.", { reply_to: got.id });
+			eq(reply.type, "accepted", "the one reply is still free");
+			eq(reply.ack, false, "and the reply is not an acknowledgement");
+			eq((await con.next("message")).message.is_ack, false, "the console sees the difference");
+			const again = await ack("claude-a", got.id, "On it again.");
+			eq(again.reason, "already_acked", "one acknowledgement per message");
+		}],
+		["only the operator's messages are acknowledged, and an acknowledgement is only that", async () => {
 			con.send({ type: "gate", open: true });
 			await con.next("state");
-			const peer = await say("claude-a", "K4 to the other Claude");
-			const toB = (await b.take())[0];
-			eq(toB.id, peer.id, "delivered");
-			eq(toB.ack, null, "a Claude's message to the other has no line");
+			await say("claude-b", "K2 from claude-b");
+			const peer = (await a.take())[0];
+			eq((await ack("claude-a", peer.id, "on it")).reason, "ack_needs_operator_message", "not the other Claude's message");
+			eq((await say("claude-a", "no id", { ack: true })).reason, "ack_needs_operator_message", "it names the message it acknowledges");
+			con.send({ type: "say", to: "claude-a", text: "K2 check the build" });
+			const sam = (await a.take())[0];
+			eq((await ack("claude-a", sam.id, "on it", { reply_wanted: true })).reason, "ack_alone", "it wants no answer");
+			eq((await ack("claude-a", sam.id, "on it", { close: true })).reason, "ack_alone", "and closes nothing");
+			eq((await ack("claude-a", "deadbeef", "on it")).reason, "not_found", "an unknown id");
+			eq((await ack("claude-a", sam.id, "Checking the build now.")).type, "accepted", "the right one goes");
+		}],
+		["it counts in the cap but is never held back by it, and the Claude's dots stay up until it answers", async () => {
+			con.send({ type: "limit", per_minute: 2 });
+			await con.next("state");
+			con.send({ type: "say", to: "claude-b", text: "K3 one" });
+			const one = (await b.take())[0];
+			con.send({ type: "say", to: "claude-b", text: "K3 two" });
+			const two = (await b.take())[0];
+			for (;;) if ((await con.next("busy")).presence["claude-b"].writing_kind === "working") break;
+			con.drop("busy");
+			// claude-b sent K2 a moment ago, so one acknowledgement brings it to its cap of 2.
+			eq((await ack("claude-b", one.id, "Looking at one now.")).type, "accepted", "acknowledged");
+			const after = (await con.next("busy")).presence["claude-b"];
+			eq(after.writing_kind, "working", "its dots stay up after an acknowledgement");
+			eq((await ack("claude-b", two.id, "And two.")).type, "accepted", "at the cap, an acknowledgement still goes to the operator at once");
+			eq((con.drop("busy"), (await say("claude-b", "One is done.", { reply_to: one.id })).type), "accepted", "and so does its answer");
+			for (;;) if ((await con.next("busy")).presence["claude-b"].writing_until === null) break;
+			eq((await say("claude-b", "K3 a note over the cap", { to: "Sam" })).type, "accepted", "and anything else for the operator");
+			const toPeer = await say("claude-b", "K3 to the other Claude");
+			eq(toPeer.reason, "rate", "they all count: the cap holds back the next message to the other Claude");
+			con.send({ type: "limit", per_minute: 60 });
+			await con.next("state");
+		}],
+		["an acknowledgement does not wait for unread messages; anything else still does", async () => {
+			con.send({ type: "say", to: "claude-a", text: "K4 look at this" });
+			const sam = (await a.take())[0];
+			// Something for claude-a arrives before it acknowledges, and its listener has not handed it over yet.
+			con.send({ type: "say", to: "claude-a", text: "K4 and this" });
+			await a.next("deliver");
+			eq((await ack("claude-a", sam.id, "Looking at it now.")).type, "accepted", "the acknowledgement goes");
+			eq((await say("claude-a", "K4 a note", { to: "Sam" })).reason, "unread", "a note waits until it has read the new message");
 			await a.close();
 			await b.close();
 			await con.close();
