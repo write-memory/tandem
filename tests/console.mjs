@@ -60,6 +60,14 @@ const waitStatus = (page, text, status) =>
 	page.waitForFunction(([t, s]) => [...document.querySelectorAll(".msg")].some((r) => r.querySelector(".text").textContent.includes(t) && r.querySelector(".status").textContent === s), [text, status]);
 const visibleActs = (page, text) =>
 	row(page, text).evaluate((r) => [...r.querySelectorAll(".acts button")].filter((b) => getComputedStyle(b).display !== "none").map((b) => b.textContent));
+/** Wait until what the page last told the tray icon matches. */
+async function trayWhere(pred, what) {
+	for (let i = 0; i < 50; i++) {
+		if (bridge.state.tray && pred(bridge.state.tray)) return;
+		await sleep(100);
+	}
+	throw new Error(`tray: ${what}; it was told ${JSON.stringify(bridge.state.tray)}`);
+}
 const shot = async (page, name) => OUT && (await sleep(300), await page.screenshot({ path: path.join(OUT, `${name}.png`) }));
 
 let page = await openPage();
@@ -240,6 +248,56 @@ await test("switch on, other Claude away: queued, then delivered when it listens
 	listenerB = await Client.connect("claude-b", "listen");
 	eq((await listenerB.take())[0].text, "T10 while claude-b is away", "delivered on reconnect");
 	await waitStatus(page, "T10 while", "received");
+});
+
+await test("Pause keeps everything from one Claude while its listener runs, and Resume delivers what waited", async () => {
+	eq(await page.getAttribute("#switch", "aria-checked"), "true", "the switch is on");
+	eq(await page.textContent(".sub-b .pause"), "Pause", "each Claude has a Pause button");
+	await page.click(".sub-b .pause");
+	await page.waitForSelector(".sub-b.paused");
+	eq(await page.locator(".end-b.paused").count(), 1, "its lamp turns amber");
+	eq(await page.textContent(".sub-b .presence"), "paused", "its word says paused");
+	eq(await page.textContent(".sub-b .pause"), "Resume", "the button now resumes it");
+	eq(await page.locator(".sub-a.paused").count(), 0, "the other Claude is not paused");
+	assert((await page.locator(".switch-note").allTextContents()).some((t) => /^You paused claude-b at \d\d:\d\d:\d\d\. Nothing reaches it until you resume it\.$/.test(t)), "the log says when");
+	await trayWhere((t) => JSON.stringify(t.claudes.map((c) => [c.name, c.paused])) === JSON.stringify([["claude-a", false], ["claude-b", true]]), "the tray icon is told claude-b is paused");
+	const r = await say("claude-a", "T12p for a paused claude-b");
+	eq(r.peer_paused, true, "the sender is told it is paused");
+	await waitStatus(page, "T12p for a paused", "queued");
+	await page.waitForFunction(() => document.getElementById("held-text").textContent.includes("1 waiting for a Claude you paused"));
+	await listenerB.none("deliver", 500);
+	await shot(page, "ui-03b-paused");
+	await page.click(".sub-b .pause");
+	eq((await listenerB.take())[0].text, "T12p for a paused claude-b", "delivered once resumed");
+	await waitStatus(page, "T12p for a paused", "received");
+	await page.waitForSelector(".sub-b:not(.paused)");
+	eq(await page.textContent(".sub-b .presence"), "listening", "listening again");
+	assert((await page.locator(".switch-note").allTextContents()).some((t) => /^You resumed claude-b at \d\d:\d\d:\d\d\.$/.test(t)), "the log says when it was resumed");
+});
+
+await test("the tray menu works the window's own controls, and the tray is told the switch and both lamps", async () => {
+	await trayWhere((t) => t.online && t.open && t.can_pause, "online, the switch on, and pausing offered");
+	await trayWhere((t) => JSON.stringify(t.claudes.map((c) => [c.name, c.listening, c.paused])) === JSON.stringify([["claude-a", true, false], ["claude-b", true, false]]), "both lamps lit");
+	bridge.tray({ action: "pause", claude: "claude-a", paused: true });
+	await page.waitForSelector(".sub-a.paused");
+	bridge.tray({ action: "pause", claude: "claude-a", paused: true });
+	await sleep(300);
+	eq((await page.locator(".switch-note").allTextContents()).filter((t) => t.startsWith("You paused claude-a")).length, 1, "pausing what is already paused does nothing");
+	bridge.tray({ action: "pause_all", paused: true });
+	await page.waitForSelector(".sub-b.paused");
+	eq(await page.locator(".sub.paused").count(), 2, "Pause both");
+	await trayWhere((t) => t.claudes.every((c) => c.paused), "the tray shows both paused");
+	bridge.tray({ action: "pause_all", paused: false });
+	await page.waitForFunction(() => document.querySelectorAll(".sub.paused").length === 0);
+	bridge.tray({ action: "switch" });
+	await page.waitForSelector(".channel:not(.open)");
+	await trayWhere((t) => !t.open, "the tray shows the switch off");
+	assert((await page.locator(".switch-note").allTextContents()).some((t) => t.startsWith("You turned the switch off")), "the switch going off from the tray is yours, and the log says so");
+	bridge.tray({ action: "switch" });
+	await page.waitForSelector(".channel.open");
+	bridge.tray({ action: "bogus" });
+	await sleep(200);
+	eq(await page.locator(".sub.paused").count(), 0, "an unknown choice does nothing");
 });
 
 await test("switch off again: the next message is held", async () => {
@@ -697,6 +755,19 @@ await test("a short drop puts the switch back on with no line in the log, only t
 	eq(await page.getAttribute("#switch", "aria-checked"), "true", "a Space typed after clicking the switch does not flip it");
 });
 
+await test("a pause holds through a short drop of the connection", async () => {
+	await page.click(".sub-b .pause");
+	await page.waitForSelector(".sub-b.paused");
+	bridge.drop(0);
+	await page.waitForSelector("#relay-status.wait");
+	await connected(page);
+	await page.waitForSelector(".sub-b.paused");
+	await say("claude-a", "T26p while claude-b stays paused");
+	await listenerB.none("deliver", 500);
+	await page.click(".sub-b .pause");
+	eq((await listenerB.take())[0].text, "T26p while claude-b stays paused", "delivered once resumed");
+});
+
 await test("three dots show while a Claude works on what it was handed or writes, and go when it answers or its turn ends", async () => {
 	const tell = async (stop = false) => {
 		const c = await Client.connect("claude-b", "send");
@@ -795,9 +866,11 @@ await test("an image goes with a message: added, shrunk to fit, shown on the row
 	await page.click("#reader-close");
 });
 
-await test("closing the window stops forwarding; reopening shows the history with the switch off", async () => {
+await test("closing the window stops forwarding; reopening shows the history with the switch off and nobody paused", async () => {
 	await page.click("#switch");
 	await page.waitForSelector(".channel.open");
+	await page.click(".sub-a .pause");
+	await page.waitForSelector(".sub-a.paused");
 	const heights = await page.evaluate(() => window.__heights);
 	await page.close();
 	await sleep(300);
@@ -818,6 +891,8 @@ await test("closing the window stops forwarding; reopening shows the history wit
 	await connected(page);
 	await row(page, "T19 sent after").waitFor();
 	eq(await page.getAttribute("#switch", "aria-checked"), "false", "switch is off again");
+	await page.waitForSelector(".sub-a .pause:not([hidden])");
+	eq(await page.locator(".sub.paused").count(), 0, "a window opened afresh starts with both Claudes listening");
 	eq(await statusOf(page, "T19 sent after"), "held", "the message is waiting, held");
 	assert((await page.locator(".msg").count()) >= 15, "history is back");
 	eq(await page.textContent("#cap-value"), "60", "the remembered cap was applied again");

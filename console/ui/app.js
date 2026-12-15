@@ -54,6 +54,7 @@
 		readerBody: $("reader-body"),
 		readerCopy: $("reader-copy"),
 		readerClose: $("reader-close"),
+		pauses: [...document.querySelectorAll(".sub .pause")],
 	};
 
 	const state = {
@@ -87,6 +88,15 @@
 		build: null,
 		// The relay's version from its hello: "" when it does not say.
 		relayVersion: "",
+		// Whether the relay can pause one Claude (relays before 1.5 cannot).
+		canPause: false,
+		// The Claudes paused from this window, so a reconnect keeps them paused.
+		// A console opened afresh starts with none: both Claudes get their messages.
+		wantPaused: new Set(),
+		// Counts for the tray: { held, asks }.
+		counts: { held: 0, asks: 0 },
+		// What the tray icon was last told, to tell it only of changes.
+		trayKey: "",
 	};
 
 	const shortClock = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
@@ -113,6 +123,7 @@
 				}
 				state.turnedOff = false;
 				state.gate = m.gate;
+				state.wantPaused = new Set(m.gate.paused || []);
 				noteBusy(m.presence);
 				state.presence = m.presence;
 				if (m.now) state.skew = Date.now() - m.now;
@@ -220,6 +231,9 @@
 		state.relayVersion = typeof m.version === "string" ? m.version : "";
 		if (state.linkInfo) renderLink(state.linkInfo);
 		if (m.names) applyNames(m.names);
+		// The Claudes this window had paused before the connection was made again.
+		const repause = [...state.wantPaused].filter((claude) => claude && (claude === state.names.a || claude === state.names.b));
+		state.canPause = Array.isArray(m.gate.paused);
 		state.gate = m.gate;
 		state.presence = m.presence;
 		if (m.now) state.skew = Date.now() - m.now;
@@ -242,6 +256,8 @@
 
 		// The relay starts every console connection at its default cap.
 		if (state.pref && state.pref !== m.gate.limit) send({ type: "limit", per_minute: state.pref });
+		// And with nobody paused. Within one window a pause holds through a reconnect.
+		if (state.canPause) for (const claude of repause) if (!m.gate.paused.includes(claude)) send({ type: "pause", claude, paused: true });
 		// A new connection starts with the switch off. If the link was down only briefly
 		// in this same window, put the switch back the way it was. A console opened
 		// fresh never gets here with droppedOpenAt set, so it always starts off.
@@ -526,19 +542,81 @@
 			const between = state.online && !connected && !!p?.between_until && p.between_until + state.skew > now;
 			const handingOver = between && (!p.stopped_at || now - (p.stopped_at + state.skew) < steadyMs);
 			const listening = connected || handingOver;
+			const paused = state.online && !!p?.paused;
 			part.classList.toggle("listening", listening);
 			part.classList.toggle("handing-over", handingOver);
+			part.classList.toggle("paused", paused);
 			const words = part.querySelector(".presence");
 			if (words) {
 				// When it last listened, as a time of day, so a Claude that stopped is easy to spot.
 				const since = state.online && !listening && p?.stopped_at ? ` since ${shortClock.format(new Date(p.stopped_at + state.skew))}` : "";
-				words.textContent = listening ? "listening" : `not listening${since}`;
+				words.textContent = paused ? (listening ? "paused" : "paused, not listening") : listening ? "listening" : `not listening${since}`;
 				const facts = [];
+				if (paused) facts.push(`You paused ${part.dataset.claude}. Nothing reaches it until you resume it`);
 				if (p?.session) facts.push(`session ${p.session}`);
 				if (handingOver) facts.push("its listener just handed it a message and is being started again");
 				else if (state.online && !listening && p?.stopped_at) facts.push(`its listener stopped at ${clock.format(new Date(p.stopped_at + state.skew))}${stopHow(p)}`);
 				words.title = facts.join(", ");
 			}
+			const pause = part.querySelector(".pause");
+			if (pause) {
+				pause.hidden = !state.canPause || !part.dataset.claude;
+				pause.disabled = !state.online;
+				pause.textContent = paused ? "Resume" : "Pause";
+				pause.title = paused
+					? `Resume ${part.dataset.claude}: it gets what waited for it, and new messages again`
+					: `Pause ${part.dataset.claude}: nothing reaches it, so it is not woken, until you resume it. Its listener keeps running`;
+				pause.setAttribute("aria-label", `${paused ? "Resume" : "Pause"} ${part.dataset.claude}`);
+			}
+		}
+		renderTray();
+	}
+
+	/** Pause one Claude, or resume it. The tray menu does the same. */
+	function setPaused(claude, paused) {
+		if (!state.online || !state.canPause || !claude) return;
+		if (!!state.presence[claude]?.paused === paused) return;
+		send({ type: "pause", claude, paused });
+		if (paused) state.wantPaused.add(claude);
+		else state.wantPaused.delete(claude);
+		const at = clock.format(new Date());
+		switchNote(paused ? `You paused ${claude} at ${at}. Nothing reaches it until you resume it.` : `You resumed ${claude} at ${at}.`);
+	}
+
+	/**
+	 * The icon in the Windows notification area: the switch, each Claude's
+	 * lamp, and its menu. Told only when something it shows changed.
+	 */
+	function renderTray() {
+		const claudes = [];
+		for (const side of ["a", "b"]) {
+			const end = ui.channel.querySelector(`.end-${side}`);
+			const name = end.dataset.claude;
+			if (!name) continue;
+			claudes.push({ name, listening: state.online && end.classList.contains("listening"), paused: state.online && !!state.presence[name]?.paused });
+		}
+		const view = {
+			online: state.online,
+			link: state.link,
+			open: state.online && state.gate.open,
+			can_pause: state.online && state.canPause,
+			claudes,
+			held: state.counts.held,
+			asks: state.counts.asks,
+		};
+		const key = JSON.stringify(view);
+		if (key === state.trayKey) return;
+		state.trayKey = key;
+		invoke("tray_state", { view }).catch(() => {});
+	}
+
+	/** A choice in the tray menu. The window does what its own buttons do. */
+	function onTray(t) {
+		if (!t || !state.online) return;
+		if (t.action === "switch") return flipSwitch();
+		if (t.action === "pause") return setPaused(t.claude, t.paused === true);
+		if (t.action === "pause_all") {
+			for (const claude of [state.names.a, state.names.b]) setPaused(claude, t.paused === true);
 		}
 	}
 
@@ -1113,16 +1191,22 @@
 			if (label === "queued") queued++;
 			if (label === "asks you") asks++;
 		}
+		// Of those queued, the ones waiting because you paused their Claude.
+		let paused = 0;
+		for (const m of state.messages.values()) if (labelOf(m) === "queued" && state.presence[m.to]?.paused) paused++;
 		const parts = [];
 		if (held) parts.push(`${held} held`);
 		if (asks) parts.push(asks === 1 ? "1 ask for you" : `${asks} asks for you`);
-		if (queued) parts.push(`${queued} queued for a Claude that is not listening`);
+		if (queued - paused) parts.push(`${queued - paused} queued for a Claude that is not listening`);
+		if (paused) parts.push(`${paused} waiting for a Claude you paused`);
+		state.counts = { held, asks };
 		ui.heldText.textContent = parts.length ? parts.join(", ") : "Nothing is held";
 		ui.strip.classList.toggle("has-held", held + asks > 0);
 		const waiting = held + queued;
 		ui.discardAll.hidden = waiting === 0 || !state.online;
 		ui.discardAll.dataset.count = String(waiting);
 		if (waiting === 0) disarmDiscardAll();
+		renderTray();
 	}
 
 	const nearEnd = () => ui.log.scrollHeight - ui.log.scrollTop - ui.log.clientHeight < 96;
@@ -1167,15 +1251,25 @@
 		setTimeout(() => row.classList.remove("flash"), 1400);
 	}
 
-	ui.sw.addEventListener("click", (event) => {
+	function flipSwitch() {
 		if (!state.online) return;
 		state.turnedOff = state.gate.open;
 		send({ type: "gate", open: !state.gate.open });
+	}
+	ui.sw.addEventListener("click", (event) => {
+		flipSwitch();
 		// A mouse click leaves focus on the switch, where a later Space or Enter typed
 		// for something else would flip it. Move focus away; the keyboard can still
 		// reach it with Tab.
 		if (event.detail > 0) ui.sw.blur();
 	});
+	for (const button of ui.pauses) {
+		button.addEventListener("click", (event) => {
+			const claude = button.closest(".sub").dataset.claude;
+			setPaused(claude, !state.presence[claude]?.paused);
+			if (event.detail > 0) button.blur();
+		});
+	}
 	ui.capDown.addEventListener("click", () => setCap(state.gate.limit - 1));
 	ui.capUp.addEventListener("click", () => setCap(state.gate.limit + 1));
 	ui.blockerAction.addEventListener("click", () => {
@@ -1558,6 +1652,7 @@
 		renderCompose();
 		await T.event.listen("relay", (event) => onRelay(event.payload));
 		await T.event.listen("link", (event) => onLink(event.payload));
+		await T.event.listen("tray", (event) => onTray(event.payload));
 		const start = await invoke("start");
 		state.pref = start.rate_per_minute || null;
 		state.build = { version: start.version, commit: start.commit || "" };

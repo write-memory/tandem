@@ -233,6 +233,17 @@ button:not(:disabled) { cursor: pointer; }
 @media (prefers-reduced-motion: reduce) { .typing i { animation: none; opacity: .8; } }
 .sub-b .presence { text-align: right; }
 .sub.listening .presence { color: var(--paper); font-weight: 560; }
+/* Paused: the operator keeps everything from that Claude until it is resumed.
+ * Its lamp and word turn amber, whether or not its listener is connected. */
+.sub.paused .presence { color: var(--hold); font-weight: 600; }
+.end.paused .lamp {
+	border-color: var(--hold);
+	background: var(--hold);
+	box-shadow: 0 0 0 3px rgba(255, 178, 36, .2);
+}
+.sub .pause { flex: none; height: 20px; padding: 0 9px; border-width: 1px; font-size: 11.5px; }
+.sub .pause[hidden] { display: none; }
+.sub.paused .pause { border-color: var(--hold); color: var(--hold); }
 /* Between messages: its listener handed over a message a moment ago and has
  * not started again yet. The lamp keeps its color as a ring. */
 
