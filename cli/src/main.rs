@@ -598,8 +598,17 @@ fn timed_out(client: &str, timeout: Option<u64>) -> i32 {
     EXIT_TIMEOUT
 }
 
-/// The last lines of a run that delivered something.
-fn footer(client: &str, printed: u64) {
+/// The last lines of a run that delivered something: messages, or only
+/// subjects the other Claude closed.
+fn footer(client: &str, printed: u64, closes: u64) {
+    if printed == 0 {
+        println!(
+            "\n[tandem] no message in this run, only {} above. Start the listener again now, before anything else, so nothing waits for you.",
+            if closes == 1 { "the closed subject" } else { "the closed subjects" }
+        );
+        let _ = std::io::stdout().flush();
+        return;
+    }
     println!(
         "\n[tandem] {} delivered in this run. Start the listener again now, before anything else, so nothing waits for you. To answer one: tandem typing --as {client} when you start writing, then tandem send --as {client} --reply-to <id> --file <path>  (one reply per message; add --reply-wanted if you need an answer back, or --close to end the subject).",
         plural(printed, "message", "messages")
@@ -615,6 +624,9 @@ async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>, f
     let until = deadline.unwrap_or(far);
     // Messages printed so far in this run.
     let mut printed = 0u64;
+    // Subjects the other Claude closed, printed so far in this run. A close
+    // that ended a question between the two Claudes comes even with no message.
+    let mut closes = 0u64;
     // Once something has arrived: exit when it has been quiet until `.0`, and at `.1` regardless.
     let mut settle: Option<(Instant, Instant)> = None;
 
@@ -625,22 +637,22 @@ async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>, f
         };
         tokio::select! {
             why = signals.recv() => {
-                if printed > 0 {
-                    footer(client, printed);
+                if printed + closes > 0 {
+                    footer(client, printed, closes);
                     let _ = net::send_json(socket, &json!({ "type": "done" })).await;
                 }
                 net::close(socket).await;
-                if printed > 0 {
+                if printed + closes > 0 {
                     return Outcome::Delivered;
                 }
                 return Outcome::Stopped(why);
             }
             _ = tokio::time::sleep_until(wake) => {
-                if printed == 0 {
+                if printed + closes == 0 {
                     net::close(socket).await;
                     return Outcome::TimedOut;
                 }
-                footer(client, printed);
+                footer(client, printed, closes);
                 // Tell the relay everything taken has been handed over, then leave.
                 let _ = net::send_json(socket, &json!({ "type": "done" })).await;
                 net::close(socket).await;
@@ -657,9 +669,9 @@ async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>, f
             incoming = net::next(socket) => match incoming {
                 Incoming::Pong | Incoming::Other => heard = Instant::now(),
                 Incoming::Closed { code, reason } => {
-                    if printed > 0 {
+                    if printed + closes > 0 {
                         // What arrived has been printed. Hand it over rather than reconnect.
-                        footer(client, printed);
+                        footer(client, printed, closes);
                         return Outcome::Delivered;
                     }
                     if code == net::CLOSE_REPLACED {
@@ -677,26 +689,35 @@ async fn session(socket: &mut Socket, client: &str, deadline: Option<Instant>, f
                         continue;
                     }
                     let messages = value["messages"].as_array().cloned().unwrap_or_default();
-                    if messages.is_empty() {
+                    let closed = value["closed_by_peer"].as_array().cloned().unwrap_or_default();
+                    if messages.is_empty() && closed.is_empty() {
                         continue;
                     }
                     // Acknowledge, then print at once. If the acknowledgement is lost the
                     // relay delivers the same ids again, which the instructions say to ignore.
+                    // The closes are acknowledged too, so the relay tells each one once.
                     let ids: Vec<Value> = messages.iter().map(|m| m["id"].clone()).collect();
-                    let _ = net::send_json(socket, &json!({ "type": "ack", "ids": ids })).await;
+                    let threads: Vec<Value> = closed.iter().map(|c| c["thread"].clone()).collect();
+                    let _ = net::send_json(socket, &json!({ "type": "ack", "ids": ids, "closes": threads })).await;
                     let operator = operator_in(&value);
-                    if printed == 0 {
+                    if printed == 0 && !messages.is_empty() {
                         println!(
-                            "[tandem] messages for {client}. Each header says who sent the message. The relay writes that line, and no message text can change it."
+                            "{}[tandem] messages for {client}. Each header says who sent the message. The relay writes that line, and no message text can change it.",
+                            if closes > 0 { "\n" } else { "" }
                         );
                     }
-                    for c in value["closed_by_peer"].as_array().cloned().unwrap_or_default() {
+                    for c in &closed {
                         let by = one_line(c["by"].as_str().unwrap_or("the other Claude"));
                         let what = match c["subject"].as_str() {
                             Some(subject) => format!("the subject {}", subject_line(subject, &c["thread"])),
                             None => format!("the subject that starts with message {}", one_line(c["thread"].as_str().unwrap_or("?"))),
                         };
-                        println!("\n[tandem] {by} closed {what} at {}. Nothing in it waits for an answer any more.", local_time(c["at"].as_i64().unwrap_or(0)));
+                        println!(
+                            "{}[tandem] {by} closed {what} at {}. Nothing in it waits for an answer any more.",
+                            if printed + closes > 0 || !messages.is_empty() { "\n" } else { "" },
+                            local_time(c["at"].as_i64().unwrap_or(0))
+                        );
+                        closes += 1;
                     }
                     print!("{}", render(&operator, &messages, full));
                     let _ = std::io::stdout().flush();
@@ -1082,7 +1103,13 @@ async fn close(client: &str, session: Option<String>, id: &str) -> Result<i32> {
     if answer["already"].as_bool().unwrap_or(false) {
         println!("[tandem] the subject that starts with message {thread} was already closed.");
     } else {
-        println!("[tandem] closed the subject that starts with message {thread}. Nothing in it waits for an answer any more.");
+        let peer = one_line(answer["peer"].as_str().unwrap_or("the other Claude"));
+        let told = match answer["tell"].as_str() {
+            Some("now") => format!(" A question between you was open in it, so {peer} is told on its own, without waiting for a message."),
+            Some("next") => format!(" {peer} is told with the next message it gets, so it is not woken for this alone."),
+            _ => String::new(),
+        };
+        println!("[tandem] closed the subject that starts with message {thread}. Nothing in it waits for an answer any more.{told}");
     }
     Ok(0)
 }
