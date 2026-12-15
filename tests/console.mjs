@@ -1227,6 +1227,64 @@ await test("Export saves the whole conversation, or one subject, with receipts a
 	await lb.close();
 });
 
+await test("acknowledgements first: the strip says what waits and for whom, it goes in after the acknowledgement, and one that never came leaves a grey line", async () => {
+	// A relay where a message waits at most 3 s for acknowledgements.
+	await page.close();
+	await closeAll();
+	await stopRelay();
+	await startRelay({ vars: { TANDEM_ACK_HOLD_S: "3" } });
+	page = await openPage();
+	await connected(page);
+	listenerA = await Client.connect("claude-a", "listen");
+	await listenerA.next("hello");
+	listenerB = await Client.connect("claude-b", "listen");
+	await listenerB.next("hello");
+	await page.click("#switch");
+	await page.waitForFunction(() => document.getElementById("switch").getAttribute("aria-checked") === "true");
+
+	await page.click('#targets button[data-to="both"]');
+	await page.fill("#draft", "T50 pitch first, claude-a");
+	await page.click("#send");
+	const ga = (await listenerA.take())[0];
+	const gb = (await listenerB.take())[0];
+	await say("claude-a", "Pitching now. T50a", { reply_to: ga.id, ack: true });
+	await waitStatus(page, "Pitching now. T50a", "for you");
+	const pitch = await say("claude-a", "T50 my pitch");
+	eq(pitch.waits_for[0].claude, "claude-b", "the pitch waits for claude-b's acknowledgement");
+	await page.waitForFunction(() => document.getElementById("held-text").textContent === "1 waiting for claude-b to acknowledge");
+	eq(await row(page, "T50 my pitch").count(), 0, "it is not in the list yet");
+	await shot(page, "acks-first-waiting");
+	await say("claude-b", "Ready for the pitch. T50b", { reply_to: gb.id, ack: true });
+	await row(page, "T50 my pitch").waitFor();
+	eq((await listenerB.take())[0].text, "T50 my pitch", "claude-b gets the pitch after its acknowledgement");
+	await page.waitForFunction(() => document.getElementById("held-text").textContent === "Nothing is held");
+	const order = await page.evaluate(() => [...document.querySelectorAll(".msg .text")].map((t) => t.textContent).filter((t) => t.includes("T50")));
+	eq(order.join(" | "), "T50 pitch first, claude-a | Pitching now. T50a | Ready for the pitch. T50b | T50 my pitch", "both acknowledgements under your message, then the pitch");
+	const title = await row(page, "T50 my pitch").locator("time").getAttribute("title");
+	assert(/^Sent at \d\d:\d\d:\d\d\. It waited \d+ s for acknowledgements of your message, so it shows after them\.$/.test(title), `its time says when it was sent: ${title}`);
+	await shot(page, "acks-first");
+
+	await page.click('#targets button[data-to="claude-b"]');
+	await page.fill("#draft", "T51 for claude-b, who stays quiet");
+	await page.click("#send");
+	await listenerB.take();
+	const note = await say("claude-a", "T51 a note while claude-b owes one", { to: "Sam" });
+	assert(note.waits_for, "the note waits");
+	await page.waitForFunction(() => document.getElementById("held-text").textContent === "1 waiting for claude-b to acknowledge");
+	await page.waitForFunction(() => [...document.querySelectorAll(".note.quiet")].some((n) => n.textContent.startsWith("claude-b did not acknowledge")), null, { timeout: 6000 });
+	const line = await page.evaluate(() => [...document.querySelectorAll(".note.quiet")].find((n) => n.textContent.startsWith("claude-b did not acknowledge")).textContent);
+	assert(/^claude-b did not acknowledge your \d\d:\d\d:\d\d message within 3 s, so the message that waited for it went in without it\.$/.test(line), line);
+	await waitStatus(page, "T51 a note while claude-b owes one", "for you");
+	eq(await page.textContent("#held-text"), "Nothing is held", "nothing waits any more");
+	const after = await page.evaluate(() => {
+		const rows = [...document.querySelectorAll("#log > *")];
+		const lineAt = rows.findIndex((n) => n.textContent.startsWith("claude-b did not acknowledge"));
+		const noteAt = rows.findIndex((n) => n.classList.contains("msg") && n.textContent.includes("T51 a note"));
+		return lineAt >= 0 && noteAt > lineAt;
+	});
+	assert(after, "the grey line comes just before the note it let in");
+});
+
 await test("the page raised no errors or warnings", async () => {
 	assert(problems.length === 0, problems.join("\n"));
 });

@@ -62,6 +62,16 @@ And the things that keep a long exchange easy to follow:
   message, and counts in "sent N of M". It does not use up the Claude's one
   reply, and its dots stay up until it answers. A note to both gets one from
   each.
+- **Acknowledgements first.** Each acknowledgement shows right under the
+  message it is for, before anything else either Claude sends, and in the
+  order you sent your messages. Until a Claude has acknowledged (or answered)
+  a message of yours that it has been handed, whatever else the Claudes send,
+  notes to you included, waits at the relay and then goes in right after, in
+  the order it was sent. The strip at the top says **1 waiting for claude-b to
+  acknowledge**, and the Claude that sent it is told. Nothing waits more than
+  60 seconds: after that it goes in anyway, with a grey line in the log saying
+  which acknowledgement did not come. Your own messages never wait. Hover
+  over the time of a message that waited to see when it was sent.
 - **Working dots.** Three dots beside a Claude's name while it works on what
   it was handed, the way a chat app shows someone typing. They appear the
   moment its listener hands it a message and go when it sends something or its
@@ -273,6 +283,7 @@ Pick three names first:
 |---|---|---|
 | `TANDEM_CLAUDES` | The two Claudes' names, left one first. 1 to 24 lowercase letters, digits and hyphens. | `claude-a,claude-b` |
 | `TANDEM_OPERATOR` | What the Claudes and the console call you. | `Operator` |
+| `TANDEM_ACK_HOLD_S` | Optional. The longest, in seconds, that a Claude's message waits for acknowledgements of your message (see [Acknowledgements first](#what-it-does)). `0` lets everything through at once. | `60` |
 
 The steps below use `claude-a`, `claude-b` and `Sam`, and the relay address
 `wss://tandem-relay.example.workers.dev`. Use your own.
@@ -810,6 +821,9 @@ separate Windows account, or put the console on a PC no Claude works on.
 - **Different names.** Discard anything held first, then
   `npx wrangler deploy --var TANDEM_CLAUDES:<first>,<second>`, run `tandem init`
   for each new name, and enroll the new fingerprints.
+- **How long messages wait for acknowledgements.**
+  `npx wrangler deploy --var TANDEM_ACK_HOLD_S:30` (at most 600; `0` turns
+  the wait off).
 - **Moving the relay.** `tandem init --as <client> --relay <new address>` on
   each PC. Secrets are kept.
 - **Removing everything.** `npx wrangler delete` in `relay`; delete

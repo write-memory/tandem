@@ -48,6 +48,25 @@ const SEND_NOTES: &str = concat!(
 );
 
 
+/// Who a message waits for, from the relay's `waits_for`: ("claude-b", "has")
+/// or ("claude-a and claude-b", "have"). None when it went in at once.
+fn waits_for(reply: &Value) -> Option<(String, &'static str)> {
+    let mut names: Vec<String> = Vec::new();
+    for w in reply["waits_for"].as_array()? {
+        if let Some(name) = w["claude"].as_str() {
+            let name = one_line(name);
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    match names.len() {
+        0 => None,
+        1 => Some((names.remove(0), "has")),
+        _ => Some((names.join(" and "), "have")),
+    }
+}
+
 /// How long a listener waits by default before it ends with exit code 3. Claude
 /// Code stops background commands after a time limit (30 minutes by default),
 /// without a word; ending cleanly before that wakes the Claude to start it again.
@@ -1205,9 +1224,19 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
         let closed = reply["channel"] == "no_console";
         let now = reply["now"].as_i64().unwrap_or(0);
         let original = one_line(reply["reply_to"].as_str().unwrap_or("?"));
+        // Acknowledgements first: while a Claude has not acknowledged a message of
+        // the operator's that it was handed, what else is sent waits at the relay.
+        let waits = waits_for(&reply);
+        let wait_until = reply["waits_until"].as_i64().map(|at| format!(", by {} at the latest", local_time(at))).unwrap_or_default();
         let line = if to_operator && how.ack && reply["ack"].as_bool() == Some(true) {
+            let shows = match &waits {
+                Some((who, has)) => format!(
+                    "It waits at the relay until {who} {has} acknowledged {operator}'s earlier message{wait_until}, then shows in the Tandem console right after"
+                ),
+                None => "It shows in the Tandem console now".to_string(),
+            };
             format!(
-                "acknowledged {operator}'s message {original} (id {id}). It shows in the Tandem console now. Your one reply to it is still free: answer with tandem send --as {client} --reply-to {original} when you have something."
+                "acknowledged {operator}'s message {original} (id {id}). {shows}. Your one reply to it is still free: answer with tandem send --as {client} --reply-to {original} when you have something."
             )
         } else if to_operator && how.ack {
             // A relay from before tandem ack takes it as an ordinary reply.
@@ -1241,6 +1270,7 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
             };
             let paused = reply["peer_paused"].as_bool().unwrap_or(false);
             match (reply["state"].as_str(), reply["peer_state"].as_str()) {
+                _ if waits.is_some() => format!("accepted for {peer} (id {id}), not delivered yet."),
                 (Some("queued"), _) if paused => format!(
                     "queued for {peer} (id {id}). {operator} has paused {peer} in the Tandem console, so nothing reaches it until {operator} resumes it. It is kept, not lost. Do not resend."
                 ),
@@ -1261,6 +1291,11 @@ async fn send(client: &str, how: Outgoing, file: Option<PathBuf>, words: Vec<Str
             }
         };
         println!("[tandem] {line}");
+        if let Some((who, has)) = waits.as_ref().filter(|_| !(how.ack && reply["ack"].as_bool() == Some(true))) {
+            println!(
+                "[tandem] it waits at the relay until {who} {has} acknowledged {operator}'s message{wait_until}, then goes in right after: {operator} sees acknowledgements first. It is not lost. Do not resend."
+            );
+        }
         if let Some(original) = reply["reply_to"].as_str().filter(|_| !how.ack) {
             let ends = if reply["closes"].as_bool().unwrap_or(false) { ". The subject is closed" } else { "" };
             println!("[tandem] in reply to {}{ends}", one_line(original));
@@ -1825,6 +1860,13 @@ async fn receipt(client: &str, id: &str) -> Result<i32> {
         match r["state"].as_str() {
             Some("delivered") => format!("delivered {}", when(&r["resolved_at"])),
             Some("discarded") => format!("discarded by {operator} {}. It was not delivered", when(&r["resolved_at"])),
+            Some("waiting") => {
+                let who = waits_for(&r).map(|(who, _)| format!(" from {who}")).unwrap_or_default();
+                let until = r["waits_until"].as_i64().map(|at| format!(", by {} at the latest", local_time(at))).unwrap_or_default();
+                format!(
+                    "waiting: an acknowledgement{who} of a message from {operator} is still due, and nothing goes in ahead of it. It goes in once that comes{until}. It is not lost"
+                )
+            }
             Some("held") if r["cleared"].as_bool().unwrap_or(false) && r["recipient_paused"].as_bool().unwrap_or(false) => format!(
                 "queued: cleared to go, but {operator} has paused {to} in the Tandem console. {to} gets it when {operator} resumes it. It is not lost"
             ),

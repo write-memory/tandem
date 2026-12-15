@@ -74,6 +74,9 @@
 		rows: new Map(), // id -> <article>. The two copies of a note to both share one.
 		groups: new Map(), // group -> <article>, for notes to both
 		limits: { rate_ceiling: 60 },
+		// The Claudes' messages that wait at the relay for acknowledgements of
+		// yours (acknowledgements first): { id, from, to, for: [claudes], until }.
+		waiting: [],
 		pref: null, // saved cap, if any
 		target: "",
 		editing: null,
@@ -151,6 +154,11 @@
 				return;
 			case "notice":
 				return onNotice(m);
+			case "waiting":
+				state.waiting = Array.isArray(m.waiting) ? m.waiting : [];
+				return renderHeld();
+			case "ack_late":
+				return onAckLate(m);
 			case "error":
 				return toast(errorText(m.error));
 		}
@@ -240,6 +248,7 @@
 		state.presence = m.presence;
 		if (m.now) state.skew = Date.now() - m.now;
 		state.limits = m.limits || state.limits;
+		state.waiting = Array.isArray(m.waiting) ? m.waiting : [];
 
 		// Start the log again from the relay's history.
 		for (const row of state.rows.values()) row.remove();
@@ -355,6 +364,26 @@
 		const item = { at: m.at, closed: kind === "closed" ? state.messages.get(m.id) : null };
 		const key = `${kind} ${m.client} ${m.limit ?? m.max ?? ""}`;
 		logLine(key, !["rate", "backlog"].includes(kind), item, (items) => noticeText(m, kind, items));
+	}
+
+	/**
+	 * A Claude did not acknowledge your message in time, so what waited for
+	 * its acknowledgement went in without it. Only for the record: it is grey.
+	 */
+	function onAckLate(m) {
+		const item = { at: m.at, sent: m.sent, count: m.count || 1 };
+		logLine(`ack_late ${m.claude}`, true, item, (items) => {
+			const who = person(m.claude);
+			const n = items.reduce((sum, i) => sum + i.count, 0);
+			const what = n === 1 ? "the message that waited for it" : `the ${n} messages that waited for it`;
+			if (items.length === 1) {
+				return {
+					text: `${who} did not acknowledge your ${clock.format(new Date(m.sent))} message within ${m.hold_s} s, so ${what} went in without it.`,
+					title: "Acknowledgements first: while a Claude has not acknowledged your message, what else the Claudes send waits, but never longer than this.",
+				};
+			}
+			return { text: `${who} did not acknowledge ${items.length} of your messages within ${m.hold_s} s, so ${what} went in without it.` };
+		});
 	}
 
 	/** A notice's words. Several of the same kind in a row are counted in one line. */
@@ -914,6 +943,7 @@
 			if (m.verdict) facts.push(`answer: ${m.verdict}`);
 			if (m.closes) facts.push("closes the subject");
 			if (m.edited) facts.push(`edited by ${state.names.operator} before it went`);
+			if (m.sent_at) facts.push(`sent ${stamp(m.sent_at)}, waited ${seconds(m.at - m.sent_at)} for acknowledgements`);
 			for (const c of copies) {
 				const who = person(c.to);
 				if (isOperator(c.to)) continue;
@@ -1183,6 +1213,8 @@
 		const time = document.createElement("time");
 		time.dateTime = new Date(m.at).toISOString();
 		time.textContent = clock.format(new Date(m.at));
+		// Sent earlier, it waited for acknowledgements of your message, so it shows after them.
+		if (m.sent_at) time.title = `Sent at ${clock.format(new Date(m.sent_at))}. It waited ${seconds(m.at - m.sent_at)} for acknowledgements of your message, so it shows after them.`;
 		meta.append(from, acts, status, time);
 
 		const body = document.createElement("div");
@@ -1327,6 +1359,11 @@
 		for (const m of state.messages.values()) if (labelOf(m) === "queued" && state.presence[m.to]?.paused) paused++;
 		const head = held ? `${held} held` : "";
 		const tail = [];
+		// Acknowledgements first: what the Claudes sent that waits for their acknowledgements.
+		if (state.waiting.length) {
+			const who = [...new Set(state.waiting.flatMap((w) => w.for || []))].map(person);
+			tail.push(`${state.waiting.length} waiting for ${who.length ? who.join(" and ") : "an acknowledgement"}${who.length ? " to acknowledge" : ""}`);
+		}
 		if (queued - paused) tail.push(`${queued - paused} queued for a Claude that is not listening`);
 		if (paused) tail.push(`${paused} waiting for a Claude you paused`);
 		// One line, "2 held, 3 asks for you, ...". The asks part is a button

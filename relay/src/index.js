@@ -29,12 +29,22 @@
 // they stay queued here, where the operator can still discard them. They
 // count as read only once the chat has them.
 //
+// Acknowledgements first: once a Claude has been handed one of the operator's
+// messages, everything else either Claude sends waits here until that Claude
+// has acknowledged it (tandem ack) or answered it, for at most
+// TANDEM_ACK_HOLD_S seconds, and then goes in right after, in the order it was
+// sent. So the operator sees each acknowledgement right under the message it
+// is for, and in the order the messages were sent, however long each Claude
+// takes to write its own.
+//
 // The last 200 messages are kept so the console can show history. Nothing
 // else is stored, and nothing is logged.
 //
 // Settings, all on the Worker:
 //   TANDEM_CLAUDES    the two Claude names, left one first ("claude-a,claude-b")
 //   TANDEM_OPERATOR   what the Claudes and the console call the operator ("Operator")
+//   TANDEM_ACK_HOLD_S the longest a message waits for acknowledgements, in
+//                     seconds (60); 0 lets everything through at once
 //   TANDEM_KEY_<NAME> SHA-256 fingerprint(s) of that client's secret, one per
 //                     client: TANDEM_KEY_CONSOLE, TANDEM_KEY_CLAUDE_A, ...
 
@@ -93,6 +103,10 @@ const WORKING_MS = 5 * 60_000;
 // clients.
 const GENERATION = 3;
 const CLOSE_UPDATED = 4003;
+// Acknowledgements first (see the top): how long a message may wait for them,
+// counted from when the message to acknowledge was handed over.
+const ACK_HOLD_DEFAULT_S = 60;
+const ACK_HOLD_MAX_S = 600;
 
 // ---------------------------------------------------------------- names ----
 
@@ -113,6 +127,14 @@ function readNames(env) {
 	if (claudes[0] === claudes[1]) return { error: "the two Claude names must differ" };
 	const operator = String(env.TANDEM_OPERATOR ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 40) || DEFAULT_OPERATOR_NAME;
 	return { claudes, operator };
+}
+
+/** TANDEM_ACK_HOLD_S in milliseconds: whole seconds from 0 to ACK_HOLD_MAX_S, else the default. */
+function readAckHold(env) {
+	const raw = String(env.TANDEM_ACK_HOLD_S ?? "").trim();
+	const n = raw === "" ? NaN : Number(raw);
+	const seconds = Number.isFinite(n) ? Math.min(ACK_HOLD_MAX_S, Math.max(0, n)) : ACK_HOLD_DEFAULT_S;
+	return Math.round(seconds * 1000);
 }
 
 /** TANDEM_KEY_CLAUDE_A for claude-a. Names allow no underscores, so this never collides. */
@@ -191,8 +213,11 @@ export class TandemRoom extends DurableObject {
 		const names = readNames(env);
 		this.claudes = names.claudes || DEFAULT_CLAUDES;
 		this.operatorName = names.operator || DEFAULT_OPERATOR_NAME;
+		this.ackHoldMs = readAckHold(env);
 		// original: the text before the operator edited it, else NULL.
-		// state: held, delivered or discarded.
+		// state: held, delivered or discarded; or waiting, for a Claude's message
+		// that waits for acknowledgements (see the top). A waiting message is
+		// shown nowhere and delivered to no one until it goes in.
 		// released: 1 when the operator cleared this message regardless of the switch.
 		// resolved_at: when it was delivered or discarded.
 		// audience: 'both:<group>' on each copy of an operator's note to both
@@ -217,6 +242,10 @@ export class TandemRoom extends DurableObject {
 		// (tandem ack): its own short word, sent the moment it has the message,
 		// that it has it and what it is about to do. It answers reply_to without
 		// being the reply, so the one reply per message stays free.
+		// sent_at: when a Claude sent a message that waited for acknowledgements;
+		// created_at is then when it went in. NULL on every other message.
+		// ack_late: 1 on the operator's message once the console was told that
+		// what waited for its acknowledgement went on without it.
 		ctx.blockConcurrencyWhile(async () => {
 			this.sql.exec(`
 				CREATE TABLE IF NOT EXISTS messages (
@@ -319,6 +348,8 @@ export class TandemRoom extends DurableObject {
 				["expires_at", "INTEGER"],
 				["image", "TEXT"],
 				["acknowledges", "INTEGER"],
+				["sent_at", "INTEGER"],
+				["ack_late", "INTEGER"],
 			]) {
 				if (!columns.includes(name)) this.sql.exec(`ALTER TABLE messages ADD COLUMN ${name} ${type}`);
 			}
@@ -368,6 +399,9 @@ export class TandemRoom extends DurableObject {
 		if (mode === CONSOLE) {
 			// The switch starts OFF, and no Claude is paused, on every new console connection.
 			server.serializeAttachment({ client, mode, at: now, gen: GENERATION, open: false, limit: RATE_DEFAULT, paused: [] });
+			// What waits for acknowledgements (see the top), and from now on only changes to it.
+			const waiting = this.waitingList(now);
+			this.toldWaiting = JSON.stringify(waiting);
 			this.send(server, {
 				type: "hello",
 				you: CONSOLE,
@@ -377,10 +411,12 @@ export class TandemRoom extends DurableObject {
 				gate: this.gate(),
 				presence: this.presence(),
 				history: this.history(),
-				limits: { text_max: TEXT_MAX, backlog_max: BACKLOG_MAX, rate_ceiling: RATE_CEILING, history_max: HISTORY_MAX, image_max: IMAGE_MAX },
+				waiting,
+				limits: { text_max: TEXT_MAX, backlog_max: BACKLOG_MAX, rate_ceiling: RATE_CEILING, history_max: HISTORY_MAX, image_max: IMAGE_MAX, ack_hold_s: this.ackHoldMs / 1000 },
 			});
 			// The operator's own messages, and ones released by hand, do not wait for the switch.
 			for (const claude of this.claudes) this.flush(claude);
+			this.releaseWaiting();
 		} else {
 			const session = cleanSession(url.searchParams.get("session"));
 			// How this Claude's previous listener ended, read before this connection counts.
@@ -726,8 +762,9 @@ export class TandemRoom extends DurableObject {
 
 	// ---------------------------------------------------------- storage ----
 
+	/** Every message kept, oldest first. One that waits for acknowledgements is not in yet. */
 	history() {
-		return this.sql.exec("SELECT * FROM messages ORDER BY seq").toArray().map((row) => this.wire(row));
+		return this.sql.exec("SELECT * FROM messages WHERE state != 'waiting' ORDER BY seq").toArray().map((row) => this.wire(row));
 	}
 
 	/** A stored row as the clients see it. */
@@ -764,6 +801,8 @@ export class TandemRoom extends DurableObject {
 			image: this.imageOf(row),
 			// A Claude's acknowledgement of the operator's message (tandem ack).
 			is_ack: row.acknowledges === 1,
+			// When it was sent, if it waited for acknowledgements before it went in at `at`.
+			sent_at: row.sent_at ?? null,
 		};
 		if (row.verdict && row.reply_to) {
 			// The answer to an ask carries the ask's checksum, so it cannot be read
@@ -857,7 +896,7 @@ export class TandemRoom extends DurableObject {
 	close(thread, by) {
 		if (this.isClosed(thread)) return false;
 		this.sql.exec("INSERT INTO closed (thread, by, at) VALUES (?, ?, ?)", thread, by, Date.now());
-		const rows = this.sql.exec("SELECT * FROM messages WHERE id = ? OR thread = ? ORDER BY seq", thread, thread).toArray();
+		const rows = this.sql.exec("SELECT * FROM messages WHERE (id = ? OR thread = ?) AND state != 'waiting' ORDER BY seq", thread, thread).toArray();
 		for (const row of rows) this.tellConsole({ type: "update", message: this.wire(row) });
 		return true;
 	}
@@ -865,7 +904,7 @@ export class TandemRoom extends DurableObject {
 	/** Open a closed subject again. Tell the console about every message in it. */
 	reopen(thread) {
 		this.sql.exec("DELETE FROM closed WHERE thread = ?", thread);
-		const rows = this.sql.exec("SELECT * FROM messages WHERE id = ? OR thread = ? ORDER BY seq", thread, thread).toArray();
+		const rows = this.sql.exec("SELECT * FROM messages WHERE (id = ? OR thread = ?) AND state != 'waiting' ORDER BY seq", thread, thread).toArray();
 		for (const row of rows) this.tellConsole({ type: "update", message: this.wire(row) });
 	}
 
@@ -935,16 +974,17 @@ export class TandemRoom extends DurableObject {
 		sender,
 		recipient,
 		text,
-		{ released = false, audience = null, replyTo = null, ask = false, verdict = null, subject = null, session = null, replyWanted = false, closes = false, thread = null, sha256 = null, expiresAt = null, acknowledges = false } = {},
+		{ released = false, audience = null, replyTo = null, ask = false, verdict = null, subject = null, session = null, replyWanted = false, closes = false, thread = null, sha256 = null, expiresAt = null, acknowledges = false, waiting = false } = {},
 	) {
 		const now = Date.now();
 		const id = this.freshId();
 		this.sql.exec(
-			"INSERT INTO messages (id, sender, recipient, text, state, released, created_at, audience, reply_to, ask, verdict, subject, session, reply_wanted, closes, thread, sha256, expires_at, acknowledges) VALUES (?, ?, ?, ?, 'held', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+			"INSERT INTO messages (id, sender, recipient, text, state, released, created_at, audience, reply_to, ask, verdict, subject, session, reply_wanted, closes, thread, sha256, expires_at, acknowledges, sent_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			id,
 			sender,
 			recipient,
 			text,
+			waiting ? "waiting" : "held",
 			released ? 1 : 0,
 			now,
 			audience,
@@ -959,6 +999,7 @@ export class TandemRoom extends DurableObject {
 			sha256,
 			expiresAt,
 			acknowledges ? 1 : 0,
+			waiting ? now : null,
 		);
 		this.trim();
 		return this.row(id);
@@ -969,7 +1010,7 @@ export class TandemRoom extends DurableObject {
 		const count = this.sql.exec("SELECT COUNT(*) AS n FROM messages").one().n;
 		if (count <= HISTORY_MAX) return;
 		const gone = this.sql
-			.exec("SELECT id, seq FROM messages WHERE state != 'held' ORDER BY seq LIMIT ?", count - HISTORY_MAX)
+			.exec("SELECT id, seq FROM messages WHERE state NOT IN ('held', 'waiting') ORDER BY seq LIMIT ?", count - HISTORY_MAX)
 			.toArray();
 		if (!gone.length) return;
 		for (const row of gone) this.sql.exec("DELETE FROM messages WHERE seq = ?", row.seq);
@@ -1110,6 +1151,7 @@ export class TandemRoom extends DurableObject {
 		row = this.row(key) || now;
 		const wire = this.wireFor(row);
 		const gate = this.gate();
+		const wait = row.state === "waiting" ? this.waitingList().find((w) => w.id === row.id) : null;
 		this.send(ws, {
 			type: "receipt",
 			id: wire.id,
@@ -1141,6 +1183,8 @@ export class TandemRoom extends DurableObject {
 			recipient_presence: this.claudes.includes(row.recipient) ? this.presenceWord(row.recipient) : null,
 			recipient_paused: this.claudes.includes(row.recipient) ? this.isPaused(row.recipient, gate) : null,
 			operator: this.operatorName,
+			// A message that waits for acknowledgements: whose, and until when at the latest.
+			...(wait ? { waits_for: wait.for.map((claude) => ({ claude })), waits_until: wait.until } : {}),
 		});
 	}
 
@@ -1158,6 +1202,9 @@ export class TandemRoom extends DurableObject {
 		// The only await. Everything after it runs without a break, so nothing
 		// can slip in between the checks below and the insert.
 		const sha256 = await sha256Hex(text);
+		// Whatever has stopped waiting for acknowledgements goes in first, so
+		// nothing sent now can get ahead of it.
+		this.releaseWaiting();
 		const gate = this.gate();
 
 		// Who it is for: the other Claude unless it says otherwise. A reply goes
@@ -1250,18 +1297,35 @@ export class TandemRoom extends DurableObject {
 			thread: this.publicOf(row.thread || row.id),
 		});
 
+		// Acknowledgements first: while a Claude owes one for a message of the
+		// operator's that it has been handed, this one waits (see the top). The
+		// acknowledgement itself waits only for those of earlier messages.
+		const waitsFor = this.blockersOf(this.owedAcks(now), { sender, replyTo, sentAt: now });
+		const waits = waitsFor.length > 0;
+		const waitFacts = waits
+			? {
+					waits_for: waitsFor.map((m) => ({ claude: m.recipient, id: publicId(m), at: m.created_at })),
+					waits_until: Math.max(...waitsFor.map((m) => m.resolved_at)) + this.ackHoldMs,
+				}
+			: {};
+
 		// A note to the operator is for the console only: stored, shown, never delivered.
 		if (recipient === OPERATOR) {
-			if (reopened) this.reopen(thread);
-			const row = this.insert(sender, OPERATOR, text, { ...fields, ask, expiresAt });
-			this.sql.exec("UPDATE messages SET state = 'delivered', resolved_at = ? WHERE id = ?", Date.now(), row.id);
-			this.tellConsole({ type: "message", message: this.wire(this.row(row.id)) });
-			if (closes) this.close(thread, sender);
+			let row;
+			if (waits) {
+				row = this.insert(sender, OPERATOR, text, { ...fields, ask, expiresAt, waiting: true });
+			} else {
+				if (reopened) this.reopen(thread);
+				row = this.insert(sender, OPERATOR, text, { ...fields, ask, expiresAt });
+				this.sql.exec("UPDATE messages SET state = 'delivered', resolved_at = ? WHERE id = ?", Date.now(), row.id);
+				this.tellConsole({ type: "message", message: this.wire(this.row(row.id)) });
+				if (closes) this.close(thread, sender);
+			}
 			// After an acknowledgement the Claude goes on working on the answer, so
 			// its dots stay up; anything else it sends means it is done.
 			if (isAck) this.keepWorking(sender);
 			else this.doneWriting(sender);
-			return this.send(ws, {
+			this.send(ws, {
 				type: "accepted",
 				to: OPERATOR,
 				operator: this.operatorName,
@@ -1272,16 +1336,26 @@ export class TandemRoom extends DurableObject {
 				now: Date.now(),
 				channel: this.channelWord(),
 				...about(row),
+				...waitFacts,
 			});
+			// An acknowledgement or an answer may be what others waited for.
+			if (waits) this.waitingChanged();
+			else this.releaseWaiting();
+			return;
 		}
 
 		const waiting = this.sql.exec("SELECT COUNT(*) AS n FROM messages WHERE sender = ? AND state = 'held'", sender).one().n;
 		if (waiting >= BACKLOG_MAX) return refuse("backlog", { max: BACKLOG_MAX });
 
-		if (reopened) this.reopen(thread);
-		const row = this.insert(sender, recipient, text, fields);
-		this.tellConsole({ type: "message", message: this.wire(row) });
-		if (closes) this.close(thread, sender);
+		let row;
+		if (waits) {
+			row = this.insert(sender, recipient, text, { ...fields, waiting: true });
+		} else {
+			if (reopened) this.reopen(thread);
+			row = this.insert(sender, recipient, text, fields);
+			this.tellConsole({ type: "message", message: this.wire(row) });
+			if (closes) this.close(thread, sender);
+		}
 		this.doneWriting(sender);
 		const presence = this.presence()[recipient];
 		this.send(ws, {
@@ -1296,8 +1370,150 @@ export class TandemRoom extends DurableObject {
 			peer_paused: !!presence?.paused,
 			now: Date.now(),
 			...about(row),
+			...waitFacts,
 		});
+		if (waits) return this.waitingChanged();
 		this.flush(recipient);
+		this.releaseWaiting();
+	}
+
+	// ------------------------------------------------ acknowledgements first ----
+
+	/**
+	 * The operator's messages that a Claude has been handed and has neither
+	 * acknowledged nor answered yet, handed over less than ackHoldMs ago, in the
+	 * order the operator sent them. Nothing a Claude sends gets ahead of these
+	 * acknowledgements. rank is that order: the two copies of a note to both
+	 * share one. With `lapsed`, those whose time ran out instead.
+	 */
+	owedAcks(now = Date.now(), { lapsed = false } = {}) {
+		if (!this.ackHoldMs) return [];
+		return this.sql
+			.exec(
+				`SELECT m.*, COALESCE((SELECT MIN(g.seq) FROM messages g WHERE g.audience = m.audience), m.seq) AS rank
+				 FROM messages m
+				 WHERE m.sender = ? AND m.state = 'delivered' AND m.resolved_at IS NOT NULL
+				   AND ${lapsed ? "m.resolved_at <= ? AND m.ack_late IS NULL" : "m.resolved_at > ?"}
+				   AND NOT EXISTS (SELECT 1 FROM messages r WHERE r.reply_to = m.id AND r.sender = m.recipient AND r.state NOT IN ('discarded', 'waiting'))
+				 ORDER BY rank, m.seq`,
+				OPERATOR,
+				now - this.ackHoldMs,
+			)
+			.toArray();
+	}
+
+	/**
+	 * The owed acknowledgements a Claude's message waits for: those of the
+	 * operator's messages handed over before it was sent. When it is itself the
+	 * acknowledgement (or the answer) of one of them, only those the operator
+	 * sent earlier than that one, so acknowledgements keep the operator's order.
+	 */
+	blockersOf(owed, { sender, replyTo, sentAt }) {
+		const own = replyTo ? owed.find((m) => m.id === replyTo && m.recipient === sender) : null;
+		return owed.filter((m) => m !== own && m.resolved_at <= sentAt && (!own || m.rank < own.rank));
+	}
+
+	/** Messages that wait for acknowledgements, oldest first. */
+	waitingRows() {
+		return this.sql.exec("SELECT * FROM messages WHERE state = 'waiting' ORDER BY seq").toArray();
+	}
+
+	/** What waits, and for whom, as the console shows it. */
+	waitingList(now = Date.now()) {
+		const owed = this.owedAcks(now);
+		return this.waitingRows().map((row) => {
+			const blockers = this.blockersOf(owed, { sender: row.sender, replyTo: row.reply_to, sentAt: row.sent_at ?? row.created_at });
+			return {
+				id: row.id,
+				from: row.sender,
+				to: row.recipient,
+				sent_at: row.sent_at ?? row.created_at,
+				is_ack: row.acknowledges === 1,
+				for: [...new Set(blockers.map((m) => m.recipient))],
+				until: blockers.length ? Math.max(...blockers.map((m) => m.resolved_at)) + this.ackHoldMs : null,
+			};
+		});
+	}
+
+	/** Something started or stopped waiting: tell the console, and wake up when the next wait runs out. */
+	waitingChanged() {
+		const now = Date.now();
+		const waiting = this.waitingList(now);
+		// The console hears of a change only. The last list told lives in memory:
+		// after the room has slept it is told again, which does no harm.
+		const told = JSON.stringify(waiting);
+		if (told !== this.toldWaiting) {
+			this.toldWaiting = told;
+			this.tellConsole({ type: "waiting", now, waiting });
+		}
+		const owed = this.owedAcks(now);
+		let next = Infinity;
+		for (const row of this.waitingRows()) {
+			for (const m of this.blockersOf(owed, { sender: row.sender, replyTo: row.reply_to, sentAt: row.sent_at ?? row.created_at })) {
+				next = Math.min(next, m.resolved_at + this.ackHoldMs);
+			}
+		}
+		// A few milliseconds late, so the wait has surely run out when it wakes.
+		if (next !== Infinity) this.ctx.storage.setAlarm(next + 5);
+	}
+
+	/** The room's alarm: a wait for an acknowledgement ran out. */
+	async alarm() {
+		this.releaseWaiting();
+	}
+
+	/**
+	 * Let in, oldest first, every waiting message that has no acknowledgement
+	 * left to wait for, each right after what went in before it. One going in
+	 * may be the acknowledgement others waited for.
+	 */
+	releaseWaiting() {
+		if (!this.waitingRows().length) return;
+		const now = Date.now();
+		// Acknowledgements that did not come in time, where something waited for
+		// them: the console says so once, since what waited now goes in without them.
+		for (const m of this.owedAcks(now, { lapsed: true })) {
+			const held = this.waitingRows().filter((row) => {
+				const sent = row.sent_at ?? row.created_at;
+				const own = row.reply_to === m.id && row.sender === m.recipient;
+				return !own && sent >= m.resolved_at && sent < m.resolved_at + this.ackHoldMs;
+			});
+			if (!held.length) continue;
+			this.sql.exec("UPDATE messages SET ack_late = 1 WHERE id = ?", m.id);
+			this.tellConsole({ type: "ack_late", claude: m.recipient, id: m.id, sent: m.created_at, count: held.length, hold_s: this.ackHoldMs / 1000, at: now });
+		}
+		for (let n = 0; n < 1000; n++) {
+			const owed = this.owedAcks(now);
+			const next = this.waitingRows().find((row) => !this.blockersOf(owed, { sender: row.sender, replyTo: row.reply_to, sentAt: row.sent_at ?? row.created_at }).length);
+			if (!next) break;
+			this.letIn(next);
+		}
+		this.waitingChanged();
+	}
+
+	/**
+	 * A message that waited goes in now: it takes its place after everything
+	 * in so far, as if it had just been sent, and is shown and delivered like
+	 * any other. sent_at keeps when it was sent.
+	 */
+	letIn(row) {
+		const now = Date.now();
+		const toOperator = row.recipient === OPERATOR;
+		const seq = this.sql.exec("SELECT COALESCE(MAX(seq), 0) + 1 AS n FROM messages").one().n;
+		this.sql.exec(
+			"UPDATE messages SET seq = ?, created_at = ?, state = ?, resolved_at = ? WHERE id = ?",
+			seq,
+			now,
+			toOperator ? "delivered" : "held",
+			toOperator ? now : null,
+			row.id,
+		);
+		const thread = row.thread;
+		const reopened = row.reply_wanted === 1 && thread && this.isClosed(thread);
+		this.tellConsole({ type: "message", message: this.wire(this.row(row.id)) });
+		if (reopened) this.reopen(thread);
+		if (row.closes === 1 && thread) this.close(thread, row.sender);
+		if (!toOperator) this.flush(row.recipient);
 	}
 
 	/**

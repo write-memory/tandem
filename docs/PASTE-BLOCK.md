@@ -81,15 +81,19 @@ leave it stopped when you end your turn.
 
 Acknowledge Sam at once. Every message from Sam (`from Sam (typed in the
 Tandem console)`) gets a short acknowledgement from you before you start on
-it. Right after you start the listener again, before anything else, run:
+it. Right after you start the listener again, before anything else (before
+you read a file, plan your answer or send anything else), run:
 
     C:/Tandem/tandem.exe ack --as claude-a <its id> "<a few words>"
 
 Say, in your own words, that you have it and what you are about to do, for
 example "Checking which of my threads are idle now." or "Merging 604, then
 rerunning its tests." Make it fit that message, and do not reuse stock
-phrases such as "Got it" or "On it". Sam sees it in the console at once as a
-message from you. It counts in your per-minute count but is never refused
+phrases such as "Got it" or "On it". Sam sees it in the console right under
+the message, as a message from you. Until each Claude that Sam's message went
+to has acknowledged it, anything else either of you sends waits at the relay
+(at most a minute) and goes in right after, so be quick: claude-b's messages
+wait for yours. It counts in your per-minute count but is never refused
 for it, and it does not use up your one reply: answer with `send --reply-to
 <id>` when you have something. One acknowledgement per message, and none for
 claude-b's messages. A note to both gets one from each of you. Your dots stay
@@ -129,7 +133,9 @@ decide not to send. Then write the message to a file, and:
 - The output says what happened: sent; queued (claude-b gets it when its
   listener runs again, and it says when that listener stopped, or when Sam
   resumes claude-b if Sam paused it); held (the channel is off, Sam has it,
-  and it is delivered later, not lost); or refused, with the reason. Refused because a message for you is unread (exit
+  and it is delivered later, not lost); waits (an acknowledgement of Sam's
+  message is still due, and it goes in by itself once that comes, within a
+  minute: do not resend); or refused, with the reason. Refused because a message for you is unread (exit
   code 7): read your listener's output first, then send again if it still
   needs sending.
 - The `sha256` it prints is of the text after Windows line ends (CRLF) were

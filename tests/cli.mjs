@@ -853,6 +853,47 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 ]);
 
 
+// Acknowledgements first: what a Claude sends while one is owed waits, and tandem says so.
+await group("CLI: acknowledgements first", [
+	["a message that waits for an acknowledgement says so, and so do its receipt and an acknowledgement that waits", async () => {
+		await openConsole();
+		con.send({ type: "gate", open: true });
+		await con.next("state");
+		const lb = await listener(con, pcB, "claude-b");
+		con.send({ type: "say", to: "claude-b", text: "C50 for claude-b" });
+		const forB = ((await lb.done).stdout.match(/\[tandem\] message ([0-9a-f]{8}) from Sam/) || [])[1];
+		assert(forB, "claude-b has Sam's message");
+		const note = await run(pcA, ["send", "--as", "claude-a", "C50 a note for claude-b"]);
+		eq(note.code, 0, `accepted: ${note.stdout}${note.stderr}`);
+		const id = (note.stdout.match(/accepted for claude-b \(id ([0-9a-f]{8})\), not delivered yet\.\n/) || [])[1];
+		assert(id, `accepted, not delivered yet:\n${note.stdout}`);
+		assert(
+			/\n\[tandem\] it waits at the relay until claude-b has acknowledged Sam's message, by \d\d:\d\d:\d\d at the latest, then goes in right after: Sam sees acknowledgements first\. It is not lost\. Do not resend\.\n/.test(note.stdout),
+			`says what it waits for:\n${note.stdout}`,
+		);
+		const receipt = await run(pcA, ["status", "--as", "claude-a", id]);
+		assert(
+			/state\s+waiting: an acknowledgement from claude-b of a message from Sam is still due, and nothing goes in ahead of it\. It goes in once that comes, by \d\d:\d\d:\d\d at the latest\. It is not lost\n/.test(receipt.stdout),
+			`the receipt says it waits:\n${receipt.stdout}`,
+		);
+		const la = await listener(con, pcA, "claude-a");
+		con.send({ type: "say", to: "claude-a", text: "C51 for claude-a" });
+		const forA = ((await la.done).stdout.match(/\[tandem\] message ([0-9a-f]{8}) from Sam/) || [])[1];
+		const ackA = await run(pcA, ["ack", "--as", "claude-a", forA, "Looking", "now."]);
+		eq(ackA.code, 0, `tandem ack: ${ackA.stdout}${ackA.stderr}`);
+		assert(
+			new RegExp(`^\\[tandem\\] acknowledged Sam's message ${forA} \\(id [0-9a-f]{8}\\)\\. It waits at the relay until claude-b has acknowledged Sam's earlier message, by \\d\\d:\\d\\d:\\d\\d at the latest, then shows in the Tandem console right after\\. Your one reply`).test(ackA.stdout),
+			`an acknowledgement that waits says so:\n${ackA.stdout}`,
+		);
+		assert(!ackA.stdout.includes("it waits at the relay until"), "and says it once");
+		con.drop("message");
+		const ackB = await run(pcB, ["ack", "--as", "claude-b", forB, "Have", "it."]);
+		assert(ackB.stdout.includes("It shows in the Tandem console now."), `claude-b's goes in at once:\n${ackB.stdout}`);
+		const order = [(await con.next("message")).message.text, (await con.next("message")).message.text, (await con.next("message")).message.text];
+		eq(order.join(" | "), "Have it. | C50 a note for claude-b | Looking now.", "claude-b's acknowledgement, then what waited, in order");
+	}],
+], { relay: { vars: { TANDEM_ACK_HOLD_S: null } } });
+
 // After a relay update: connections the earlier version accepted are closed
 // once, the listener signs in again by itself, and the switch starts off.
 const earlier = relayWithoutStamp();
