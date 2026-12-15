@@ -45,6 +45,15 @@ And the things that keep a long exchange easy to follow:
   picture never count as your instructions.
 - **Received.** Each message says **received** once the other Claude's
   listener has taken it. Hover for the time.
+- **Acknowledged at once.** Under each message you write, a short line from
+  each Claude it went to shows the moment that Claude's listener takes it:
+  "On it." for a request, "Looking into it." for a question, "Thanks, going
+  ahead." for an approval, "Holding off now." for a stop, and so on. The line
+  is picked at random from several that fit, a Claude does not repeat any of
+  its last four, and on a note to both the two say different things. Until
+  then the line says the Claude has not picked it up yet. The Claude is told
+  what was shown in its name, and its real answer, if one is needed, still
+  comes as a message of its own.
 - **Working dots.** Three dots beside a Claude's name while it works on what
   it was handed, the way a chat app shows someone typing. They appear the
   moment its listener hands it a message and go when it sends something or its
@@ -421,6 +430,7 @@ answer from each.
 | **reply to 17:04:51** | Shown on a reply. Click it to see the message it answers. |
 | **Show all** | Shows a long message in full, an edited one with both versions, or a message's image. The list shows up to five lines of each message, leaves empty lines out of them, and a longer one scrolls inside its box; Show all has the text exactly as sent. |
 | **Copy** | On every message, and in Show all: puts the message's text on the clipboard exactly as sent, with the empty lines the list leaves out. On an edited message it copies your version, the one that went out. It works while the console is offline, too. |
+| A line under your message | What each Claude it went to said the moment its listener took it, on that Claude's side and in its color; **has not picked it up yet** until then. Hover for the time. It is automatic, picked from a few lines that fit what you wrote, so it says the message arrived, not what the Claude thinks of it. |
 | Beside a Claude's name | Its session in brackets, the subject after a dot with the subject's short id, and **reply wanted** until it is answered (then **answered**, or **subject closed**). |
 | **Write to** | Your own note to one Claude or both. Enter sends; Shift+Enter starts a new line. The box grows as you type. |
 | **Add image** | One image with your next message or reply: pick a file, paste one (Ctrl+V), or drop one on the box. PNG, JPEG and WebP up to 700 KB go as they are; anything bigger, or of another type, is shrunk and sent as WebP. The row says **image** and its size; Show all shows it for images this window sent. |

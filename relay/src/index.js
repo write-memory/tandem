@@ -80,6 +80,84 @@ const WORKING_MS = 5 * 60_000;
 const GENERATION = 3;
 const CLOSE_UPDATED = 4003;
 
+// ------------------------------------------------------ acknowledgements ----
+
+// When a Claude's listener takes a message the operator typed, the console
+// shows a short line from that Claude under it at once, so the operator never
+// wonders whether it arrived. The line is picked at random, when the message
+// is sent, from the lines that fit what kind of message it is. The Claude's
+// real answer, if one is needed, still comes as a message of its own.
+const ACK_LINES = {
+	approved: ["Thanks, going ahead.", "Got the go-ahead. Starting now.", "Approved, on it.", "Great, proceeding.", "Going ahead now.", "Thanks. Moving forward with it.", "Perfect, starting on it."],
+	declined: ["Understood. Not going ahead.", "Okay, leaving it there.", "Noted. I'll leave it.", "Fair enough, holding off.", "Understood, standing down on that.", "Right, I won't go ahead."],
+	stop: ["Understood, holding off.", "Holding here.", "Okay, I'll hold.", "Holding off now.", "Understood. Stopping there.", "Pausing now.", "Right, on hold."],
+	thanks: ["You're welcome.", "Happy to help.", "Anytime.", "Glad it helped.", "No problem.", "My pleasure."],
+	question: ["Looking into it.", "Checking now.", "Let me check.", "Good question. Checking.", "Finding out now.", "Digging in.", "One moment, looking.", "On it, checking."],
+	request: ["On it.", "Will do.", "On it now.", "Starting on it.", "Got it, working on it.", "Sure, on it.", "Right away.", "Picking it up now."],
+	image: ["Got the image. Looking now.", "Looking at the picture now.", "Thanks, checking the image.", "Image in. Taking a look.", "Opening the image now.", "Picture received. Having a look."],
+	note: ["Noted, thanks.", "Understood.", "Got it, thanks.", "Thanks, noted.", "Makes sense.", "Good to know.", "Thanks for the heads-up.", "Taking that on board."],
+	// A note to both: each Claude speaks for its own part.
+	question_both: ["Checking my side.", "Looking at my side now.", "Checking on my end.", "Looking into my part.", "Checking mine now.", "I'll check my end."],
+	request_both: ["Doing my part now.", "Starting on my part.", "Will do on my end.", "On it from my side.", "Taking my share now.", "My side's underway."],
+};
+// A Claude does not repeat any of the lines it said for the last this many of
+// the operator's messages, so the words keep changing.
+const ACK_FRESH = 4;
+const ACK_THANKS = /^(?:thanks|thank you|thx|ty|cheers|great|nice|perfect|awesome|excellent|brilliant|well done|good job|nice job|great job|good work|nice work|great work)\b/;
+const ACK_STOP = /^(?:stop|hold on|hold off|hold|wait|pause|cancel|abort|halt|don't|do not|never mind|nevermind|not yet)\b/;
+const ACK_YES = /^(?:yes|yep|yeah|yup|ok|okay|approved?|go ahead|go for it|sounds good|lgtm|do it|proceed|confirmed?|sure|agreed|ship it)\b/;
+const ACK_NO = /^(?:no|nope|declined?|rejected?|not now)\b/;
+const ACK_ASKED = /^(?:can|could|would|will) you\b|\bplease\b|^pls\b/;
+// Words that can come before what a message really starts with: "ok, now merge it".
+const ACK_LEAD = new Set("so and also now then next first ok okay great nice alright cool just hey hi hello".split(" "));
+const ACK_VERBS = new Set(
+	"add build bump check clean close commit compare confirm continue create delete deploy document draft explain finish fix get give go help install investigate keep let list look make merge move open plan prepare pull push put read rebase release remove rename rerun restart resume retry revert review run send set ship show start summarize tag take tell test try turn update upgrade use verify write".split(" "),
+);
+
+/**
+ * What kind of message the operator wrote, for its acknowledgement: approved,
+ * declined, stop, thanks, question, request, image or note, with _both on a
+ * question or request to both Claudes.
+ */
+function ackKind({ text, verdict, image, both }) {
+	if (verdict === "approved" || verdict === "declined") return verdict;
+	const words = String(text || "")
+		.toLowerCase()
+		.replace(/[‘’]/g, "'")
+		.replace(/[^a-z0-9'?-]+/g, " ")
+		.trim();
+	const list = words ? words.split(" ") : [];
+	const asked = words.includes("?");
+	// The message without its opening "ok", "so" or "hey".
+	const lead = list.findIndex((w) => !ACK_LEAD.has(w));
+	const rest = lead === -1 ? "" : list.slice(lead).join(" ");
+	const kind = (() => {
+		if (!list.length) return image ? "image" : "note";
+		if (!asked && list.length <= 4 && ACK_THANKS.test(words) && !list.some((w) => ACK_VERBS.has(w))) return "thanks";
+		if (/^(?:don't|do not) forget\b/.test(rest)) return "request";
+		if (ACK_STOP.test(rest)) return "stop";
+		if (ACK_ASKED.test(rest)) return "request";
+		if (asked) return "question";
+		if (list.length <= 6 && ACK_YES.test(words)) return "approved";
+		if (list.length <= 3 && ACK_NO.test(words) && !/^no (?:worries|rush|problem)/.test(words)) return "declined";
+		if (ACK_VERBS.has(rest.split(" ")[0])) return "request";
+		return "note";
+	})();
+	if (image && (kind === "request" || kind === "note")) return "image";
+	return both && (kind === "question" || kind === "request") ? `${kind}_both` : kind;
+}
+
+/**
+ * One line of that kind at random, other than the ones in `avoid`. If every
+ * line is in it, any line but the first one in `avoid`.
+ */
+function pickAck(kind, avoid = []) {
+	const lines = ACK_LINES[kind] || ACK_LINES.note;
+	const fresh = lines.filter((line) => !avoid.includes(line));
+	const pool = fresh.length ? fresh : lines.filter((line) => line !== avoid[0]);
+	return pool[Math.floor(Math.random() * pool.length)];
+}
+
 // ---------------------------------------------------------------- names ----
 
 /**
@@ -199,6 +277,8 @@ export class TandemRoom extends DurableObject {
 		// image: JSON {key, mime, bytes, sha256} of an image the operator sent with
 		// the message. The bytes are in the images table until every copy of the
 		// message is delivered or discarded, then they are deleted.
+		// ack: on a message from the operator, the line the console shows from
+		// its Claude once that Claude's listener has taken it (see ACK_LINES).
 		ctx.blockConcurrencyWhile(async () => {
 			this.sql.exec(`
 				CREATE TABLE IF NOT EXISTS messages (
@@ -286,6 +366,7 @@ export class TandemRoom extends DurableObject {
 				["sha256", "TEXT"],
 				["expires_at", "INTEGER"],
 				["image", "TEXT"],
+				["ack", "TEXT"],
 			]) {
 				if (!columns.includes(name)) this.sql.exec(`ALTER TABLE messages ADD COLUMN ${name} ${type}`);
 			}
@@ -655,6 +736,9 @@ export class TandemRoom extends DurableObject {
 			expires_at: row.expires_at ?? null,
 			ask_sha256: null,
 			image: this.imageOf(row),
+			// On the operator's message: what its Claude says the moment its
+			// listener takes it, and when that was (null until then).
+			ack: row.ack ? { text: row.ack, at: row.state === "delivered" ? row.resolved_at : null } : null,
 		};
 		if (row.verdict && row.reply_to) {
 			// The answer to an ask carries the ask's checksum, so it cannot be read
@@ -1330,9 +1414,21 @@ export class TandemRoom extends DurableObject {
 		const key = image ? crypto.randomUUID() : null;
 		const imageFacts = image ? JSON.stringify({ key, mime: image.mime, bytes: image.bytes.length, sha256: imageSha }) : null;
 		const ids = [];
+		// Each Claude's acknowledgement, picked now so the Claude can be told
+		// what it said. None of the lines that Claude said lately, and not the
+		// same line from both on a note to both.
+		const kind = ackKind({ text, verdict, image: !!image, both: targets.length > 1 });
+		const picked = [];
 		for (const recipient of targets) {
 			const row = this.insert(OPERATOR, recipient, text, { released: true, audience, replyTo, verdict, subject, thread });
 			if (imageFacts) this.sql.exec("UPDATE messages SET image = ? WHERE id = ?", imageFacts, row.id);
+			const lately = this.sql
+				.exec("SELECT ack FROM messages WHERE sender = ? AND recipient = ? AND ack IS NOT NULL ORDER BY seq DESC LIMIT ?", OPERATOR, recipient, ACK_FRESH)
+				.toArray()
+				.map((r) => r.ack);
+			const line = pickAck(kind, [...lately, ...picked]);
+			picked.push(line);
+			this.sql.exec("UPDATE messages SET ack = ? WHERE id = ?", line, row.id);
 			ids.push(row.id);
 		}
 		// Stored after the messages, so trimming the history cannot take it first.

@@ -358,6 +358,7 @@ await group(`CLI (${WINE ? "Windows build under Wine" : "Linux build"})`, [
 		assert(/\[tandem\] message [0-9a-f]{8} from Sam \(typed in the Tandem console\)\n/.test(r.stdout), "marked as Sam's");
 		assert(r.stdout.includes("| C12 a note from the console"), "text printed");
 		assert(!r.stdout.includes("also sent to"), "a note to one Claude is not marked as going to both");
+		assert(/\n\[tandem\] Sam already sees "[A-Z][^"\n]{1,79}" from you under this message, shown as your listener took it\. No need to say you have it\.\n\| C12/.test(r.stdout), `told what the console showed from it:\n${r.stdout}`);
 	}],
 	["a note to both Claudes says so to each of them", async () => {
 		const la = await listener(con, pcA, "claude-a");

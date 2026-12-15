@@ -768,6 +768,15 @@ fn render(operator: &str, messages: &[Value], full: bool) -> String {
             stamps(m["at"].as_i64().unwrap_or(0)),
             if full { secret::fingerprint(m["text"].as_str().unwrap_or("")) } else { text_hash(m["text"].as_str().unwrap_or("")) }
         ));
+        // The relay picked a short acknowledgement for the operator's message,
+        // which the console shows from this Claude as the listener takes it.
+        if let Some(ack) = m["ack"]["text"].as_str().filter(|_| from_operator) {
+            let said: String = one_line(ack).chars().take(80).collect();
+            out.push_str(&format!(
+                "[tandem] {operator} already sees {} from you under this message, shown as your listener took it. No need to say you have it.\n",
+                quoted(&said)
+            ));
+        }
         // Every line of the body is prefixed, so the body cannot imitate a [tandem] line.
         for line in text.split('\n') {
             out.push_str("| ");
